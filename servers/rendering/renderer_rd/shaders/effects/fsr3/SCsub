@@ -1,0 +1,12 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+
+if "RD_GLSL" in env["BUILDERS"]:
+    fsr3_dir = "#thirdparty/amd-fsr3upscaler"
+    gpu_dir = fsr3_dir + "/include/FidelityFX/gpu"
+    includes = Glob("*_inc.glsl") + Glob("../motion_vector_inc.glsl") + Glob(fsr3_dir + "/shaders/*.glsl")
+    includes += Glob(gpu_dir + "/*.h") + Glob(gpu_dir + "/*/*.h")
+    for shader in Glob("*_pass.glsl"):
+        env.Depends(env.RD_GLSL(str(shader)), includes + ["#glsl_builders.py"])

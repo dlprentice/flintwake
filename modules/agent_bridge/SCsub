@@ -1,0 +1,12 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+Import("env_modules")
+
+env_agent_bridge = env_modules.Clone()
+if env.msvc:
+    env_agent_bridge.Append(CCFLAGS=["/external:I", Dir("#thirdparty/flip").abspath, "/external:W0"])
+else:
+    env_agent_bridge.Append(CCFLAGS=["-isystem", Dir("#thirdparty/flip").abspath])
+env_agent_bridge.add_source_files(env.modules_sources, "*.cpp")

@@ -679,7 +679,9 @@ class BindingsGenerator {
 		StringName type_String = "String";
 		StringName type_StringName = "StringName";
 		StringName type_NodePath = "NodePath";
+		StringName type_Array = "Array";
 		StringName type_Array_generic = "Array_@generic";
+		StringName type_Dictionary = "Dictionary";
 		StringName type_Dictionary_generic = "Dictionary_@generic";
 		StringName type_at_GlobalScope = "@GlobalScope";
 		StringName enum_Error = "Error";

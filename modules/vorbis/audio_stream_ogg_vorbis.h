@@ -44,6 +44,7 @@ class AudioStreamPlaybackOggVorbis : public AudioStreamPlaybackResampled {
 
 	uint32_t frames_mixed = 0;
 	bool active = false;
+	bool stopped_explicitly = true;
 	bool looping_override = false;
 	bool looping = false;
 	int loops = 0;
@@ -80,6 +81,7 @@ class AudioStreamPlaybackOggVorbis : public AudioStreamPlaybackResampled {
 
 	int _mix_frames(AudioFrame *p_buffer, int p_frames);
 	int _mix_frames_vorbis(AudioFrame *p_buffer, int p_frames);
+	void _seek_decoder(double p_time);
 
 	// Allocates vorbis data structures. Returns true upon success, false on failure.
 	bool _alloc_vorbis();

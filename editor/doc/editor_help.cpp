@@ -3107,16 +3107,21 @@ void EditorHelp::_load_doc_thread(void *p_udata) {
 	if (cache_res.is_valid() && cache_res->get_meta("version_hash", "") == doc_version_hash) {
 		Array classes = cache_res->get_meta("classes", Array());
 		for (int i = 0; i < classes.size(); i++) {
+			if (_doc_cleaned_up.is_set()) {
+				return;
+			}
 			doc->add_doc(DocData::ClassDoc::from_dict(classes[i]));
 		}
-		if (use_script_cache) {
-			callable_mp_static(&EditorHelp::load_script_doc_cache).call_deferred();
+		if (!_doc_cleaned_up.is_set()) {
+			if (use_script_cache) {
+				callable_mp_static(&EditorHelp::load_script_doc_cache).call_deferred();
+			}
+			// Extensions' docs are not cached. Generate them now (on the main thread).
+			callable_mp_static(&EditorHelp::_gen_extensions_docs).call_deferred();
 		}
-		// Extensions' docs are not cached. Generate them now (on the main thread).
-		callable_mp_static(&EditorHelp::_gen_extensions_docs).call_deferred();
-	} else {
+	} else if (!_doc_cleaned_up.is_set()) {
 		// We have to go back to the main thread to start from scratch, bypassing any possibly existing cache.
-		callable_mp_static(&EditorHelp::generate_doc).call_deferred(false, use_script_cache);
+		callable_mp_static(&EditorHelp::_regenerate_doc_deferred).call_deferred(false, use_script_cache);
 	}
 
 	OS::get_singleton()->benchmark_end_measure("EditorHelp", vformat("Generate Documentation (Run %d)", doc_generation_count));
@@ -3148,7 +3153,7 @@ void EditorHelp::_gen_doc_thread(void *p_udata) {
 
 	// Load script docs after native ones are cached so native cache doesn't contain script docs.
 	bool use_script_cache = (bool)p_udata;
-	if (use_script_cache) {
+	if (use_script_cache && !_doc_cleaned_up.is_set()) {
 		callable_mp_static(&EditorHelp::load_script_doc_cache).call_deferred();
 	}
 
@@ -3156,6 +3161,9 @@ void EditorHelp::_gen_doc_thread(void *p_udata) {
 }
 
 void EditorHelp::_gen_extensions_docs() {
+	if (_doc_cleaned_up.is_set() || !doc) {
+		return;
+	}
 	doc->generate((DocTools::GENERATE_FLAG_SKIP_BASIC_TYPES | DocTools::GENERATE_FLAG_EXTENSION_CLASSES_ONLY));
 
 	// Append extra doc data, as it gets overridden by the generation step.
@@ -3163,11 +3171,22 @@ void EditorHelp::_gen_extensions_docs() {
 		doc->merge_from(*ext_doc);
 	}
 }
+
+void EditorHelp::_regenerate_doc_deferred(bool p_use_cache, bool p_use_script_cache) {
+	if (_doc_cleaned_up.is_set()) {
+		return;
+	}
+	generate_doc(p_use_cache, p_use_script_cache);
+}
+
 static void _load_script_doc_cache(bool p_changes) {
 	EditorHelp::load_script_doc_cache();
 }
 
 void EditorHelp::load_script_doc_cache() {
+	if (_doc_cleaned_up.is_set() || !doc || !EditorNode::get_singleton() || !EditorFileSystem::get_singleton()) {
+		return;
+	}
 	if (!ProjectSettings::get_singleton()->is_project_loaded()) {
 		print_verbose("Skipping loading script doc cache since no project is open.");
 		return;
@@ -3210,6 +3229,9 @@ void EditorHelp::_process_postponed_docs() {
 }
 
 void EditorHelp::_load_script_doc_cache_thread(void *p_udata) {
+	if (_doc_cleaned_up.is_set() || !doc) {
+		return;
+	}
 	ERR_FAIL_COND_MSG(!ProjectSettings::get_singleton()->is_project_loaded(), "Error: cannot load script doc cache without a project.");
 	ERR_FAIL_COND_MSG(!ResourceLoader::exists(get_script_doc_cache_full_path()), "Error: cannot load script doc cache from inexistent file.");
 
@@ -3217,7 +3239,9 @@ void EditorHelp::_load_script_doc_cache_thread(void *p_udata) {
 	if (script_doc_cache_res.is_null()) {
 		print_verbose("Script doc cache is corrupted. Regenerating it instead.");
 		_delete_script_doc_cache();
-		callable_mp_static(EditorHelp::regenerate_script_doc_cache).call_deferred();
+		if (!_doc_cleaned_up.is_set()) {
+			callable_mp_static(EditorHelp::regenerate_script_doc_cache).call_deferred();
+		}
 		return;
 	}
 
@@ -3242,6 +3266,9 @@ static void _regenerate_script_doc_cache(bool p_changes) {
 }
 
 void EditorHelp::regenerate_script_doc_cache() {
+	if (_doc_cleaned_up.is_set() || !doc || !EditorNode::get_singleton() || !EditorFileSystem::get_singleton()) {
+		return;
+	}
 	if (EditorFileSystem::get_singleton()->is_scanning()) {
 		// Wait until EditorFileSystem scanning is complete to use updated filesystem structure.
 		EditorFileSystem::get_singleton()->connect(SNAME("sources_changed"), callable_mp_static(_regenerate_script_doc_cache), CONNECT_ONE_SHOT);
@@ -3250,12 +3277,23 @@ void EditorHelp::regenerate_script_doc_cache() {
 
 	_wait_for_thread(worker_thread);
 	_wait_for_thread(loader_thread);
+	{
+		MutexLock lock(_doc_thread_mutex);
+		_worker_owns_loader_join = false;
+	}
 	loader_thread.start(_regen_script_doc_thread, EditorFileSystem::get_singleton()->get_filesystem());
 }
 
 // Runs on worker_thread since it writes to DocData.
 void EditorHelp::_finish_regen_script_doc_thread(void *p_udata) {
 	loader_thread.wait_to_finish();
+	{
+		MutexLock lock(_doc_thread_mutex);
+		_worker_owns_loader_join = false;
+	}
+	if (_doc_cleaned_up.is_set() || !doc) {
+		return;
+	}
 	_process_postponed_docs();
 	_script_docs_loaded.set();
 
@@ -3265,6 +3303,9 @@ void EditorHelp::_finish_regen_script_doc_thread(void *p_udata) {
 // Runs on loader_thread since _reload_scripts_documentation calls ResourceLoader::load().
 // Avoids deadlocks of worker_thread needing main thread for load task dispatching, but main thread waiting on worker_thread.
 void EditorHelp::_regen_script_doc_thread(void *p_udata) {
+	if (_doc_cleaned_up.is_set()) {
+		return;
+	}
 	OS::get_singleton()->benchmark_begin_measure("EditorHelp", "Generate Script Documentation");
 
 	EditorFileSystemDirectory *dir = static_cast<EditorFileSystemDirectory *>(p_udata);
@@ -3278,8 +3319,13 @@ void EditorHelp::_regen_script_doc_thread(void *p_udata) {
 	_reload_scripts_documentation(dir);
 
 	// All ResourceLoader::load() calls are done, so we can no longer deadlock with main thread.
-	// Switch to back to worker_thread from loader_thread to resynchronize access to DocData.
-	worker_thread.start(_finish_regen_script_doc_thread, nullptr);
+	// Switch back to worker_thread from loader_thread under _doc_thread_mutex so cleanup_doc()
+	// never races with _finish_regen_script_doc_thread() on loader_thread.wait_to_finish().
+	MutexLock lock(_doc_thread_mutex);
+	if (!_doc_cleaned_up.is_set()) {
+		_worker_owns_loader_join = true;
+		worker_thread.start(_finish_regen_script_doc_thread, nullptr);
+	}
 }
 
 void EditorHelp::_reload_scripts_documentation(EditorFileSystemDirectory *p_dir) {
@@ -3327,6 +3373,7 @@ void EditorHelp::save_script_doc_cache() {
 }
 
 void EditorHelp::generate_doc(bool p_use_cache, bool p_use_script_cache) {
+	_doc_cleaned_up.clear();
 	doc_generation_count++;
 	OS::get_singleton()->benchmark_begin_measure("EditorHelp", vformat("Generate Documentation (Run %d)", doc_generation_count));
 
@@ -3445,7 +3492,19 @@ Dictionary EditorHelp::get_state() {
 }
 
 void EditorHelp::cleanup_doc() {
-	_wait_for_thread();
+	bool worker_owns_loader = false;
+	{
+		MutexLock lock(_doc_thread_mutex);
+		_doc_cleaned_up.set();
+		worker_owns_loader = _worker_owns_loader_join;
+	}
+	if (worker_owns_loader) {
+		// _finish_regen_script_doc_thread owns joining loader_thread.
+		_wait_for_thread(worker_thread);
+	} else {
+		_wait_for_thread(loader_thread);
+		_wait_for_thread(worker_thread);
+	}
 	memdelete(doc);
 	doc = nullptr;
 }

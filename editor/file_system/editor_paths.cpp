@@ -40,6 +40,30 @@
 #include "main/main.h"
 
 EditorPaths *EditorPaths::singleton = nullptr;
+String EditorPaths::export_templates_dir_override;
+String EditorPaths::no_write_original_root;
+String EditorPaths::no_write_staging_root;
+
+void EditorPaths::set_export_templates_dir_override(const String &p_dir) {
+	export_templates_dir_override = p_dir;
+}
+
+String EditorPaths::get_export_templates_dir_override() {
+	return export_templates_dir_override;
+}
+
+void EditorPaths::set_no_write_project_roots(const String &p_original_root, const String &p_staging_root) {
+	no_write_original_root = p_original_root;
+	no_write_staging_root = p_staging_root;
+}
+
+String EditorPaths::get_no_write_original_root() {
+	return no_write_original_root;
+}
+
+String EditorPaths::get_no_write_staging_root() {
+	return no_write_staging_root;
+}
 
 bool EditorPaths::are_paths_valid() const {
 	return paths_valid;
@@ -74,6 +98,9 @@ String EditorPaths::get_self_contained_file() const {
 }
 
 String EditorPaths::get_export_templates_dir() const {
+	if (!export_templates_dir_override.is_empty()) {
+		return export_templates_dir_override;
+	}
 	return get_data_dir().path_join(export_templates_folder);
 }
 
@@ -213,7 +240,7 @@ EditorPaths::EditorPaths() {
 			}
 		}
 
-		if (!dir->dir_exists(export_templates_folder)) {
+		if (export_templates_dir_override.is_empty() && !dir->dir_exists(export_templates_folder)) {
 			dir->make_dir(export_templates_folder);
 		}
 	}

@@ -71,9 +71,55 @@ env.servers_sources += thirdparty_obj
 # Godot source files
 
 module_obj = []
+if env["tests"]:
+    env_effects.Append(CPPDEFINES=["TESTS_ENABLED"])
 
-env_effects.add_source_files(module_obj, "*.cpp")
+# The two SDKs define incompatible types with the same names. Keep FSR3
+# out of both the FSR2 include path and any combined translation unit.
+env_effects.add_source_files(module_obj, Glob("*.cpp", exclude=["fsr3.cpp", "upscaler_plugin.cpp", "*.gen.cpp"]))
 env.servers_sources += module_obj
 
 # Needed to force rebuilding the module files when the thirdparty library is updated.
 env.Depends(module_obj, thirdparty_obj)
+
+env_plugin = env.Clone()
+if env["vulkan"]:
+    env_plugin.Prepend(CPPPATH=["#thirdparty/vulkan", "#thirdparty/vulkan/include"])
+    env_plugin.AppendUnique(CPPDEFINES=["VMA_EXTERNAL_MEMORY_WIN32=0"])
+    if env["use_volk"]:
+        env_plugin.Prepend(CPPPATH=["#thirdparty/volk"])
+        env_plugin.AppendUnique(CPPDEFINES=["USE_VOLK"])
+env_plugin.add_source_files(env.servers_sources, "upscaler_plugin.cpp")
+
+fsr3_dir = "#thirdparty/amd-fsr3upscaler/"
+env_fsr3 = env.Clone()
+env_fsr3.Prepend(CPPPATH=[fsr3_dir + "include", fsr3_dir + "src/shared"])
+# FSR2 and FSR3 give different definitions to these C++ types. Translation
+# unit isolation alone does not prevent ODR violations under LTO. Prefix the
+# shared identifiers in the adapter and SDK alike, keeping the common C
+# assertion hooks linked to the single implementation supplied by FSR2.
+fsr3_private_types = """
+    FfxClearFloatJobDescription FfxCommandList FfxComputeJobDescription FfxConstantBuffer
+    FfxCopyJobDescription FfxCreateResourceDescription FfxDevice FfxDeviceCapabilities
+    FfxDimensions2D FfxErrorCode FfxFilterType FfxFloatCoords2D FfxGpuJobDescription
+    FfxGpuJobType FfxHeapType FfxIntCoords2D FfxPipeline FfxPipelineDescription
+    FfxPipelineState FfxRcasConstants FfxResource FfxResourceBinding FfxResourceDescription
+    FfxResourceDimension FfxResourceFlags FfxResourceInternal FfxResourceStates FfxResourceType
+    FfxResourceUsage FfxResourceViewType FfxRootSignature FfxShaderModel FfxSurfaceFormat
+""".split()
+env_fsr3.Append(CPPDEFINES=[(name, "FW3_" + name) for name in fsr3_private_types])
+env_fsr3_sdk = env_fsr3.Clone()
+if env["tests"]:
+    env_fsr3.Append(CPPDEFINES=["TESTS_ENABLED"])
+env_fsr3.add_source_files(env.servers_sources, "fsr3.cpp")
+
+# ffx_assert.cpp is already linked by FSR2.
+env_fsr3_sdk.Append(CPPDEFINES=[("ResourceBinding", "FW3_ResourceBinding")])
+env_fsr3_sdk.disable_warnings()
+env_fsr3_sdk.add_source_files(
+    env.servers_sources,
+    [
+        fsr3_dir + "src/components/fsr3upscaler/ffx_fsr3upscaler.cpp",
+        fsr3_dir + "src/shared/ffx_object_management.cpp",
+    ],
+)

@@ -454,6 +454,9 @@ bool Fog::VolumetricFog::sync_gi_dependent_sets_validity(bool p_ensure_freed) {
 
 	if (!valid && !null) {
 		gi_dependent_sets = {};
+		bound_directional_shadow_depth = RID();
+	} else if (p_ensure_freed) {
+		bound_directional_shadow_depth = RID();
 	}
 
 	return valid;
@@ -795,11 +798,23 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		RD::get_singleton()->compute_list_end();
 	}
 
+	const RID effective_dir_shadow_depth = p_settings.directional_shadow_depth.is_valid()
+			? p_settings.directional_shadow_depth
+			: texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	if (fog->bound_directional_shadow_depth != effective_dir_shadow_depth) {
+		fog->sync_gi_dependent_sets_validity(true);
+		if (fog->copy_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
+			RD::get_singleton()->free_rid(fog->copy_uniform_set);
+		}
+		fog->copy_uniform_set = RID();
+	}
+
 	bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity();
 	if (!fog->copy_uniform_set.is_null() && !RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
 		fog->copy_uniform_set = RID();
 	}
 	if (!gi_dependent_sets_valid || fog->copy_uniform_set.is_null()) {
+		fog->bound_directional_shadow_depth = effective_dir_shadow_depth;
 		//re create uniform set if needed
 		Vector<RD::Uniform> uniforms;
 		Vector<RD::Uniform> copy_uniforms;
@@ -822,11 +837,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 			u.binding = 2;
-			if (p_settings.directional_shadow_depth.is_valid()) {
-				u.append_id(p_settings.directional_shadow_depth);
-			} else {
-				u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
-			}
+			u.append_id(effective_dir_shadow_depth);
 			uniforms.push_back(u);
 			copy_uniforms.push_back(u);
 		}

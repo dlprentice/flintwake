@@ -680,11 +680,10 @@ void CopyEffects::copy_to_drawlist(RD::DrawListID p_draw_list, RD::FramebufferFo
 	ERR_FAIL_NULL(material_storage);
 
 	memset(&copy_to_fb.push_constant, 0, sizeof(CopyToFbPushConstant));
-	copy_to_fb.push_constant.luminance_multiplier = 1.0;
+	copy_to_fb.push_constant.luminance_multiplier = p_linear_luminance_multiplier;
 
 	if (p_linear) {
 		copy_to_fb.push_constant.flags |= COPY_TO_FB_FLAG_LINEAR;
-		copy_to_fb.push_constant.luminance_multiplier = p_linear_luminance_multiplier;
 	}
 
 	// setup our uniforms

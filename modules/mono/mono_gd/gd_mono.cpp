@@ -424,12 +424,13 @@ load_assembly_and_get_function_pointer_fn initialize_hostfxr_self_contained(
 
 #ifdef TOOLS_ENABLED
 using godot_plugins_initialize_fn = bool (*)(void *, bool, gdmono::PluginCallbacks *, GDMonoCache::ManagedCallbacks *, const void **, int32_t);
+using godot_plugins_run_tests_fn = int(GD_CLR_STDCALL *)(const char16_t *, const char16_t *, const char16_t *, bool);
 #else
 using godot_plugins_initialize_fn = bool (*)(void *, GDMonoCache::ManagedCallbacks *, const void **, int32_t);
 #endif
 
 #ifdef TOOLS_ENABLED
-godot_plugins_initialize_fn initialize_hostfxr_and_godot_plugins(bool &r_runtime_initialized) {
+godot_plugins_initialize_fn initialize_hostfxr_and_godot_plugins(bool &r_runtime_initialized, godot_plugins_run_tests_fn *r_run_tests_fn = nullptr) {
 	godot_plugins_initialize_fn godot_plugins_initialize = nullptr;
 
 	HostFxrCharString godot_plugins_path = str_to_hostfxr(
@@ -458,6 +459,19 @@ godot_plugins_initialize_fn initialize_hostfxr_and_godot_plugins(bool &r_runtime
 			nullptr,
 			(void **)&godot_plugins_initialize);
 	ERR_FAIL_COND_V_MSG(rc != 0, nullptr, ".NET: Failed to get GodotPlugins initialization function pointer");
+
+	if (r_run_tests_fn != nullptr) {
+		godot_plugins_run_tests_fn run_tests_ptr = nullptr;
+		int trc = load_assembly_and_get_function_pointer(get_data(godot_plugins_path),
+				HOSTFXR_STR("GodotPlugins.TestRunner, GodotPlugins"),
+				HOSTFXR_STR("RunTests"),
+				UNMANAGEDCALLERSONLY_METHOD,
+				nullptr,
+				(void **)&run_tests_ptr);
+		if (trc == 0) {
+			*r_run_tests_fn = run_tests_ptr;
+		}
+	}
 
 	return godot_plugins_initialize;
 }
@@ -652,7 +666,11 @@ void GDMono::initialize() {
 #endif
 
 	if (load_hostfxr(hostfxr_dll_handle)) {
+#ifdef TOOLS_ENABLED
+		godot_plugins_initialize = initialize_hostfxr_and_godot_plugins(runtime_initialized, &run_dotnet_tests_fn);
+#else
 		godot_plugins_initialize = initialize_hostfxr_and_godot_plugins(runtime_initialized);
+#endif
 		ERR_FAIL_NULL(godot_plugins_initialize);
 	} else {
 #if !defined(TOOLS_ENABLED)
@@ -829,6 +847,14 @@ Error GDMono::reload_project_assemblies() {
 	}
 
 	return OK;
+}
+
+int GDMono::run_dotnet_tests(const String &p_dll_path, const String &p_filter, const String &p_trx_path, bool p_allow_skip) {
+	ERR_FAIL_COND_V_MSG(!initialized || !run_dotnet_tests_fn, 1, ".NET: TestRunner entry point is not initialized (rebuild GodotPlugins assemblies).");
+	Char16String dll_u16 = p_dll_path.utf16();
+	Char16String filter_u16 = p_filter.utf16();
+	Char16String trx_u16 = p_trx_path.utf16();
+	return run_dotnet_tests_fn(dll_u16.get_data(), filter_u16.get_data(), trx_u16.get_data(), p_allow_skip);
 }
 #endif
 

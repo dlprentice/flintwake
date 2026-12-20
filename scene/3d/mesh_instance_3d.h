@@ -134,5 +134,8 @@ public:
 
 	virtual PackedStringArray get_configuration_warnings() const override;
 
+	// Exact comparison against this instance's internal mesh->changed callable_mp hook (no ClassDB exposure).
+	bool is_internal_mesh_changed_callable(const Callable &p_callable) const;
+
 	MeshInstance3D();
 };

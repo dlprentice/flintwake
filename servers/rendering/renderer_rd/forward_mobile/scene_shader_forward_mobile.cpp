@@ -85,6 +85,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	uses_particle_trails = false;
 
 	int depth_drawi = DEPTH_DRAW_OPAQUE;
+	bool depth_test_always = false;
 
 	int stencil_readi = 0;
 	int stencil_writei = 0;
@@ -112,6 +113,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 
 	actions.render_mode_values["depth_test_disabled"] = Pair<int *, int>(&depth_test_disabledi, 1);
 	actions.render_mode_values["depth_test_inverted"] = Pair<int *, int>(&depth_test_invertedi, 1);
+	actions.render_mode_flags["depth_test_always"] = &depth_test_always;
 
 	actions.render_mode_values["cull_disabled"] = Pair<int *, int>(&cull_mode, RSE::CULL_MODE_DISABLED);
 	actions.render_mode_values["cull_front"] = Pair<int *, int>(&cull_mode, RSE::CULL_MODE_FRONT);
@@ -193,7 +195,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	} else if (depth_test_invertedi) {
 		depth_test = DEPTH_TEST_ENABLED_INVERTED;
 	} else {
-		depth_test = DEPTH_TEST_ENABLED;
+		depth_test = depth_test_always ? DEPTH_TEST_ALWAYS : DEPTH_TEST_ENABLED;
 	}
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
@@ -260,6 +262,9 @@ bool SceneShaderForwardMobile::ShaderData::is_animated() const {
 }
 
 bool SceneShaderForwardMobile::ShaderData::casts_shadows() const {
+	if (depth_test == DEPTH_TEST_ALWAYS) {
+		return false;
+	}
 	bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
 	bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing)) || has_read_screen_alpha;
 	bool has_alpha = has_base_alpha || uses_blend_alpha;
@@ -422,6 +427,16 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 		} else {
 			// Unknown pipeline version.
 		}
+	}
+
+	if (depth_test == DEPTH_TEST_ALWAYS &&
+			(p_pipeline_key.version == SHADER_VERSION_COLOR_PASS ||
+					p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW ||
+					p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS ||
+					p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW)) {
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
+		depth_stencil_state.enable_depth_write = depth_draw == DEPTH_DRAW_ALWAYS || (depth_draw == DEPTH_DRAW_OPAQUE && !uses_alpha_pass(true));
 	}
 
 	// Convert the specialization from the key to pipeline specialization constants.
@@ -844,6 +859,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 
 		actions.render_mode_defines["debug_shadow_splits"] = "#define DEBUG_DRAW_PSSM_SPLITS\n";
 		actions.render_mode_defines["fog_disabled"] = "#define FOG_DISABLED\n";
+		actions.render_mode_defines["fog_blend"] = "#define FOG_BLEND_USED\n";
 
 		actions.render_mode_defines["specular_occlusion_disabled"] = "#define SPECULAR_OCCLUSION_DISABLED\n";
 

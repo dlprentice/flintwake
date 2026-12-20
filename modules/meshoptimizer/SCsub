@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+import os
+
 from misc.utility.scons_hints import *
 
 Import("env")
@@ -45,7 +47,17 @@ env.modules_sources += thirdparty_obj
 
 module_obj = []
 
-env_meshoptimizer.add_source_files(module_obj, "*.cpp")
+# Compile clusterlod.h bridge only when Forward+ RD renderer is enabled (avoids
+# unresolved symbols in mobile-only RD builds) and in a warning-disabled clone
+# so the pristine thirdparty header stays clean under -Werror.
+if env["forward_plus_renderer"]:
+    bridge_sources = ["apex_clusterlod_bridge.cpp"]
+    env_bridge = env_meshoptimizer.Clone()
+    env_bridge.disable_warnings()
+    env_bridge.add_source_files(module_obj, bridge_sources)
+
+other_sources = [f for f in Glob("*.cpp") if os.path.basename(str(f)) != "apex_clusterlod_bridge.cpp"]
+env_meshoptimizer.add_source_files(module_obj, other_sources)
 env.modules_sources += module_obj
 
 # Needed to force rebuilding the module files when the thirdparty library is updated.

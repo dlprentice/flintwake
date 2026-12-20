@@ -165,6 +165,7 @@ public:
 			DEPTH_TEST_DISABLED,
 			DEPTH_TEST_ENABLED,
 			DEPTH_TEST_ENABLED_INVERTED,
+			DEPTH_TEST_ALWAYS,
 		};
 
 		enum CullVariant {
@@ -287,13 +288,13 @@ public:
 		uint64_t last_pass = 0;
 		uint32_t index = 0;
 
-		_FORCE_INLINE_ bool uses_alpha_pass() const {
+		_FORCE_INLINE_ bool uses_alpha_pass(bool p_ignore_depth_test = false) const {
 			bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
 			bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing));
 			bool has_blend_alpha = uses_blend_alpha;
 			bool has_alpha = has_base_alpha || has_blend_alpha;
 			bool no_depth_draw = depth_draw == DEPTH_DRAW_DISABLED;
-			bool no_depth_test = depth_test != DEPTH_TEST_ENABLED;
+			bool no_depth_test = !p_ignore_depth_test && depth_test != DEPTH_TEST_ENABLED;
 			return has_alpha || has_read_screen_alpha || no_depth_draw || no_depth_test;
 		}
 

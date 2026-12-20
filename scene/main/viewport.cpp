@@ -1034,15 +1034,24 @@ void Viewport::_process_picking() {
 			}
 		} else {
 			if (camera_3d) {
-				Vector3 from = camera_3d->project_ray_origin(pos);
-				Vector3 dir = camera_3d->project_ray_normal(pos);
-				real_t depth_far = camera_3d->get_far();
+				Vector3 from, to;
+				if (camera_3d->use_custom_projection) {
+					if (!camera_3d->_custom_segment(pos, true, from, to)) {
+						continue;
+					}
+					const Transform3D xf = camera_3d->get_camera_transform();
+					from = xf.xform(from);
+					to = xf.xform(to);
+				} else {
+					from = camera_3d->project_ray_origin(pos);
+					to = from + camera_3d->project_ray_normal(pos) * camera_3d->get_far();
+				}
 
 				PhysicsDirectSpaceState3D *space = PhysicsServer3D::get_singleton()->space_get_direct_state(find_world_3d()->get_space());
 				if (space) {
 					PS3DT::RayParameters ray_params;
 					ray_params.from = from;
-					ray_params.to = from + dir * depth_far;
+					ray_params.to = to;
 					ray_params.collide_with_areas = true;
 					ray_params.pick_ray = true;
 
@@ -1327,6 +1336,16 @@ void Viewport::set_transparent_background(bool p_enable) {
 bool Viewport::has_transparent_background() const {
 	ERR_READ_THREAD_GUARD_V(false);
 	return transparent_bg;
+}
+
+void Viewport::_flintwake_meta_changed(const StringName &p_name, const Variant &p_value) {
+	Node::_flintwake_meta_changed(p_name, p_value);
+	if (p_name == SNAME("flintwake_raw_display_bypass")) {
+		RS::get_singleton()->viewport_set_raw_display_bypass(viewport, p_value.get_type() == Variant::BOOL && bool(p_value));
+	} else if (p_name == SNAME("flintwake_directional_shadow_mode")) {
+		const bool disable_dir_shadows = (p_value.get_type() == Variant::STRING || p_value.get_type() == Variant::STRING_NAME) && String(p_value) == "off";
+		RS::get_singleton()->viewport_set_directional_shadows_enabled(viewport, !disable_dir_shadows);
+	}
 }
 
 void Viewport::set_use_hdr_2d(bool p_enable) {

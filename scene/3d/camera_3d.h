@@ -64,6 +64,10 @@ private:
 	Viewport *viewport = nullptr;
 
 	ProjectionType mode = PROJECTION_PERSPECTIVE;
+	bool use_custom_projection = false;
+	Projection custom_projection;
+	Projection custom_inverse;
+	bool _custom_segment(const Point2 &p_pos, bool p_camera_coords, Vector3 &r_a, Vector3 &r_b) const;
 
 	InterpolatedProperty<real_t> fov = 75.0;
 	InterpolatedProperty<real_t> size = 1.0;
@@ -124,6 +128,7 @@ protected:
 	virtual void fti_update_servers_xform() override;
 
 	void _notification(int p_what);
+	void _flintwake_meta_changed(const StringName &p_name, const Variant &p_value) override;
 	void _validate_property(PropertyInfo &p_property) const;
 
 	static void _bind_methods();
@@ -147,6 +152,7 @@ public:
 	bool is_current() const;
 
 	RID get_camera() const;
+	bool has_custom_projection() const { return use_custom_projection; }
 
 	real_t get_fov() const;
 	real_t get_size() const;

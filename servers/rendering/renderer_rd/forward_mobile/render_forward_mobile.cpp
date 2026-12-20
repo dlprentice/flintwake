@@ -815,6 +815,9 @@ void RenderForwardMobile::_pre_opaque_render(RenderDataRD *p_render_data) {
 			RID base = light_storage->light_instance_get_base_light(li);
 
 			if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
+				if (!p_render_data->use_directional_shadows) {
+					continue;
+				}
 				p_render_data->directional_shadows.push_back(i);
 			} else if (light_storage->light_get_type(base) == RSE::LIGHT_OMNI && light_storage->light_omni_get_shadow_mode(base) == RSE::LIGHT_OMNI_SHADOW_CUBE) {
 				p_render_data->cube_shadows.push_back(i);
@@ -847,6 +850,9 @@ void RenderForwardMobile::_pre_opaque_render(RenderDataRD *p_render_data) {
 		//render directional shadows
 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
 			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, p_render_data->scene_data->cam_transform);
+		}
+		if (p_render_data->render_info) {
+			p_render_data->render_info->directional_shadow_passes += int(p_render_data->directional_shadows.size());
 		}
 		//render positional shadows
 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
@@ -891,6 +897,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	bool supports_depth_resolve = RenderingDevice::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 
 	RID render_target = rb->get_render_target();
+	const bool raw_display = !is_reflection_probe && render_target.is_valid() && texture_storage->render_target_is_raw_display_bypass(render_target);
 	if (render_target.is_valid()) {
 		p_render_data->scene_data->calculate_motion_vectors = texture_storage->render_target_get_override_velocity(render_target).is_valid();
 		has_depth_texture_override = texture_storage->render_target_get_override_depth(render_target).is_valid();
@@ -959,7 +966,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	// Update light and decal buffer first so we know what lights and decals are safe to pair with.
 	uint32_t directional_light_count = 0;
 	uint32_t positional_light_count = 0;
-	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows);
+	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows, p_render_data->use_directional_shadows);
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 
 	p_render_data->directional_light_count = directional_light_count;
@@ -1130,10 +1137,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 				if (!p_render_data->transparent_bg && environment_get_fog_enabled(p_render_data->environment)) {
 					draw_sky_fog_only = true;
-					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
+					const Variant fog_cc = raw_display ? Variant(Vector4(clear_color.r, clear_color.g, clear_color.b, clear_color.a)) : Variant(clear_color);
+					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", fog_cc);
 				}
 
-				clear_color = clear_color.srgb_to_linear();
+				clear_color = raw_display ? clear_color : clear_color.srgb_to_linear();
 				clear_color.r *= bg_energy_multiplier;
 				clear_color.g *= bg_energy_multiplier;
 				clear_color.b *= bg_energy_multiplier;
@@ -1181,10 +1189,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		}
 
 		if (bg_mode != RSE::ENV_BG_CLEAR_COLOR && bg_mode != RSE::ENV_BG_COLOR) {
-			clear_color = clear_color.srgb_to_linear();
+			clear_color = raw_display ? clear_color : clear_color.srgb_to_linear();
 		}
 	} else {
-		clear_color = p_default_bg_color.srgb_to_linear();
+		clear_color = raw_display ? p_default_bg_color : p_default_bg_color.srgb_to_linear();
 	}
 
 	// After this point clear_color has linear encoding.
@@ -1194,7 +1202,17 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 	_pre_opaque_render(p_render_data);
 
+	if (p_render_data->directional_shadows.size() > 0) {
+		// Mobile runs update_light_buffers() before _pre_opaque_render(); refresh shadow matrices
+		// now that _render_shadow_pass() has assigned fresh cascade atlas rects (fixes frame-0 on
+		// a new sun or off -> default transition).
+		light_storage->refresh_directional_shadow_matrices(*p_render_data->lights, p_render_data->scene_data->cam_transform, using_shadows, p_render_data->use_directional_shadows);
+	}
+
 	SceneShaderForwardMobile::ShaderSpecialization base_specialization = scene_shader.default_specialization;
+	if (raw_display) {
+		base_specialization.use_material_debanding = false;
+	}
 
 	{
 		base_specialization.use_directional_soft_shadows = p_render_data->directional_light_count > 0 ? p_render_data->directional_light_soft_shadows : false;
@@ -1274,7 +1292,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			RENDER_TIMESTAMP("Render Opaque");
 		}
 
-		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, true);
+		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, p_render_data->use_directional_shadows);
 
 		// Set clear colors.
 		Vector<Color> c;
@@ -1303,9 +1321,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				WARN_PRINT_ONCE("Canvas background is not supported in multiview!");
 			} else {
 				RID texture = RendererRD::TextureStorage::get_singleton()->render_target_get_rd_texture(rb->get_render_target());
-				bool convert_to_linear = !hdr_render_target;
+				bool convert_to_linear = !raw_display && !hdr_render_target;
 
-				copy_effects->copy_to_drawlist(draw_list, fb_format, texture, convert_to_linear, 2.0f);
+				copy_effects->copy_to_drawlist(draw_list, fb_format, texture, convert_to_linear, rb->get_luminance_multiplier());
 			}
 		}
 
@@ -1335,7 +1353,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 				RD::get_singleton()->draw_command_begin_label("Render Transparent");
 
-				rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+				rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, p_render_data->use_directional_shadows);
 
 				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
 				render_list_params.framebuffer_format = fb_format;
@@ -1401,7 +1419,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
 				RENDER_TIMESTAMP("Render Transparent");
 
-				rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+				rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, p_render_data->use_directional_shadows);
 
 				// this may be needed if we re-introduced steps that change info, not sure which do so in the previous implementation
 				//_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);

@@ -536,6 +536,7 @@ public:
 	virtual void camera_set_perspective(RID p_camera, float p_fovy_degrees, float p_z_near, float p_z_far) = 0;
 	virtual void camera_set_orthogonal(RID p_camera, float p_size, float p_z_near, float p_z_far) = 0;
 	virtual void camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far) = 0;
+	virtual void camera_set_custom_projection(RID p_camera, Projection p_projection, bool p_enabled) = 0;
 	virtual void camera_set_xr_projections(RID p_camera, TypedArray<Projection> p_projections, TypedArray<Transform3D> p_offsets = TypedArray<Transform3D>()) = 0;
 	virtual void camera_set_transform(RID p_camera, const Transform3D &p_transform) = 0;
 	virtual void camera_set_cull_mask(RID p_camera, uint32_t p_layers) = 0;
@@ -570,6 +571,7 @@ public:
 	virtual RSE::ViewportUpdateMode viewport_get_update_mode(RID p_viewport) const = 0;
 
 	virtual void viewport_set_clear_mode(RID p_viewport, RSE::ViewportClearMode p_clear_mode) = 0;
+	virtual RSE::ViewportClearMode viewport_get_clear_mode(RID p_viewport) const = 0;
 
 	virtual RID viewport_get_render_target(RID p_viewport) const = 0;
 	virtual RID viewport_get_texture(RID p_viewport) const = 0;
@@ -586,6 +588,13 @@ public:
 	virtual void viewport_set_transparent_background(RID p_viewport, bool p_enabled) = 0;
 	virtual void viewport_set_use_hdr_2d(RID p_viewport, bool p_use_hdr) = 0;
 	virtual bool viewport_is_using_hdr_2d(RID p_viewport) const = 0;
+	virtual void viewport_set_raw_display_bypass(RID p_viewport, bool p_enabled) = 0;
+	virtual bool viewport_is_raw_display_bypass(RID p_viewport) const = 0;
+	virtual void viewport_set_directional_shadows_enabled(RID p_viewport, bool p_enabled) = 0;
+	virtual bool viewport_is_directional_shadows_enabled(RID p_viewport) const = 0;
+	virtual Size2i viewport_get_internal_render_size(RID p_viewport) const = 0;
+	virtual int viewport_get_directional_shadow_passes(RID p_viewport) const = 0;
+	virtual int viewport_get_positional_shadow_atlas_size(RID p_viewport) const = 0;
 	virtual void viewport_set_snap_2d_transforms_to_pixel(RID p_viewport, bool p_enabled) = 0;
 	virtual void viewport_set_snap_2d_vertices_to_pixel(RID p_viewport, bool p_enabled) = 0;
 
@@ -977,6 +986,9 @@ public:
 	virtual void request_frame_drawn_callback(const Callable &p_callable) = 0;
 
 	virtual void draw(bool p_swap_buffers = true, double frame_step = 0.0) = 0;
+	typedef void (*ForceDrawPreCallback)();
+	static void set_force_draw_pre_callback(ForceDrawPreCallback p_callback);
+	void _force_draw(bool p_swap_buffers = true, double p_frame_step = 0.0);
 	virtual void sync() = 0;
 	virtual bool has_changed() const = 0;
 	virtual void init();

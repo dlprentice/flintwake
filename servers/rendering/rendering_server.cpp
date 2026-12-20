@@ -3584,7 +3584,7 @@ void RenderingServer::_bind_methods() {
 	ADD_SIGNAL(MethodInfo("frame_post_draw"));
 
 	ClassDB::bind_method(D_METHOD("force_sync"), &RenderingServer::sync);
-	ClassDB::bind_method(D_METHOD("force_draw", "swap_buffers", "frame_step"), &RenderingServer::draw, DEFVAL(true), DEFVAL(0.0));
+	ClassDB::bind_method(D_METHOD("force_draw", "swap_buffers", "frame_step"), &RenderingServer::_force_draw, DEFVAL(true), DEFVAL(0.0));
 #ifdef RD_ENABLED
 	ClassDB::bind_method(D_METHOD("get_rendering_device"), &RenderingServer::get_rendering_device);
 	ClassDB::bind_method(D_METHOD("create_local_rendering_device"), &RenderingServer::create_local_rendering_device);
@@ -3599,6 +3599,22 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::FEATURE_SHADERS);
 	BIND_ENUM_CONSTANT(RSE::FEATURE_MULTITHREADED);
 #endif
+}
+
+static RenderingServer::ForceDrawPreCallback g_force_draw_pre_callback = nullptr;
+
+void RenderingServer::set_force_draw_pre_callback(ForceDrawPreCallback p_callback) {
+	g_force_draw_pre_callback = p_callback;
+}
+
+void RenderingServer::_force_draw(bool p_swap_buffers, double p_frame_step) {
+	static thread_local bool in_pre_draw_flush = false;
+	if (Thread::is_main_thread() && !in_pre_draw_flush && g_force_draw_pre_callback != nullptr) {
+		in_pre_draw_flush = true;
+		g_force_draw_pre_callback();
+		in_pre_draw_flush = false;
+	}
+	draw(p_swap_buffers, p_frame_step);
 }
 
 void RenderingServer::mesh_add_surface_from_mesh_data(RID p_mesh, const Geometry3D::MeshData &p_mesh_data) {

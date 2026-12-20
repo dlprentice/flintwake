@@ -53,6 +53,8 @@
 #define FSR2_UBO_RING_BUFFER_SIZE (FSR2_MAX_BUFFERED_DESCRIPTORS * FSR2_MAX_UNIFORM_BUFFERS)
 
 namespace RendererRD {
+struct TemporalUpscalerParameters;
+
 class FSR2Context {
 public:
 	enum ResourceID : uint32_t {
@@ -119,7 +121,8 @@ public:
 
 	Scratch scratch;
 	FfxFsr2Context fsr_context;
-	FfxFsr2ContextDescription fsr_desc;
+	FfxFsr2ContextDescription fsr_desc = {};
+	bool initialized = false;
 
 	~FSR2Context();
 };
@@ -153,29 +156,10 @@ public:
 		RID linear_clamp_sampler;
 	};
 
-	struct Parameters {
-		FSR2Context *context;
-		Size2i internal_size;
-		RID color;
-		RID depth;
-		RID velocity;
-		RID reactive;
-		RID exposure;
-		RID output;
-		float z_near = 0.0f;
-		float z_far = 0.0f;
-		float fovy = 0.0f;
-		Vector2 jitter;
-		float delta_time = 0.0f;
-		float sharpness = 0.0f;
-		bool reset_accumulation = false;
-		Projection reprojection;
-	};
-
 	FSR2Effect();
 	~FSR2Effect();
 	FSR2Context *create_context(Size2i p_internal_size, Size2i p_target_size);
-	void upscale(const Parameters &p_params);
+	bool upscale(FSR2Context *p_context, const TemporalUpscalerParameters &p_params);
 
 private:
 	struct {

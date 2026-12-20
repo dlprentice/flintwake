@@ -31,6 +31,7 @@
 #include "print_string.h"
 
 #include "core/core_globals.h"
+#include "core/error/error_pipe.h"
 #include "core/os/os.h"
 
 #include <cstdio>
@@ -348,6 +349,10 @@ void print_raw(const String &p_string) {
 }
 
 void print_error(const String &p_string) {
+	if (!is_printing) {
+		ErrorPipe::emit_printerr(p_string);
+	}
+
 	if (!CoreGlobals::print_error_enabled) {
 		return;
 	}

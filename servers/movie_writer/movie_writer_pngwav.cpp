@@ -125,6 +125,7 @@ Error MovieWriterPNGWAV::write_begin(const Size2i &p_movie_size, uint32_t p_fps,
 	int blockalign = bits_per_sample / 8 * channels;
 	int bytes_per_sec = mix_rate * blockalign;
 
+	audio_block_align = uint32_t(blockalign);
 	audio_block_size = (mix_rate / fps) * blockalign;
 
 	f_wav->store_32(bytes_per_sec);
@@ -148,7 +149,8 @@ Error MovieWriterPNGWAV::write_frame(const Ref<Image> &p_image, const int32_t *p
 
 	Ref<FileAccess> fi = FileAccess::open(base_path + zeros_str(frame_count) + ".png", FileAccess::WRITE);
 	fi->store_buffer(png_buffer.ptr(), png_buffer.size());
-	f_wav->store_buffer((const uint8_t *)p_audio_data, audio_block_size);
+	const uint64_t frame_audio_bytes = uint64_t(get_current_frame_audio_frames()) * uint64_t(audio_block_align);
+	f_wav->store_buffer((const uint8_t *)p_audio_data, frame_audio_bytes);
 
 	frame_count++;
 

@@ -184,6 +184,13 @@ opts.Add(
     )
 )
 opts.Add(BoolVariable("production", "Set defaults to build Godot for use in production", False))
+opts.Add(
+    BoolVariable(
+        "release_profile",
+        "Enable Flintwake profiled release build (RELEASE_PROFILE_ENABLED, debug symbols, frame pointers, path overrides, agent_bridge)",
+        False,
+    )
+)
 opts.Add(BoolVariable("threads", "Enable threading support", True))
 
 # Components
@@ -642,6 +649,15 @@ if env.GetOption("num_jobs") == altered_num_jobs:
             )
             env.SetOption("num_jobs", safer_cpu_count)
 
+if env["release_profile"]:
+    if env["target"] != "template_release":
+        print_error("`release_profile=yes` is only valid with `target=template_release`.")
+        Exit(255)
+    if "extra_suffix" not in ARGUMENTS and env["extra_suffix"] == "":
+        env["extra_suffix"] = "profile"
+    if "object_prefix" not in ARGUMENTS and env["object_prefix"] == "":
+        env["object_prefix"] = "profile_"
+
 env.extra_suffix = ""
 
 if env["extra_suffix"] != "":
@@ -693,6 +709,11 @@ if env["production"]:
         env["swappy"] = methods.get_cmdline_bool("swappy", True)
     # LTO "auto" means we handle the preferred option in each platform detect.py.
     env["lto"] = ARGUMENTS.get("lto", "auto")
+if env["release_profile"]:
+    env["debug_symbols"] = methods.get_cmdline_bool("debug_symbols", True)
+    env["disable_path_overrides"] = methods.get_cmdline_bool("disable_path_overrides", False)
+    env["lto"] = ARGUMENTS.get("lto", "none")
+    env.Append(CPPDEFINES=["RELEASE_PROFILE_ENABLED"])
 
 if env["strict_checks"]:
     env.Append(CPPDEFINES=["STRICT_CHECKS"])
@@ -893,6 +914,10 @@ else:
     # Linker needs optimization flags too, at least for Emscripten.
     # For other toolchains, this _may_ be useful for LTO too to disambiguate.
     env.AppendUnique(LINKFLAGS=["$OPTIMIZELEVEL"])
+    if env["release_profile"]:
+        env.AppendUnique(CCFLAGS=["-fno-omit-frame-pointer"])
+        if env["arch"] in ("x86_64", "x86_32", "arm64"):
+            env.AppendUnique(CCFLAGS=["-mno-omit-leaf-frame-pointer"])
 
     if env["optimize"] == "speed":
         env["OPTIMIZELEVEL"] = "-O3"

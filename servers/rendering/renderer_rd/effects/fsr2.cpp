@@ -30,6 +30,9 @@
 
 #include "fsr2.h"
 
+#include "fsr3.h"
+
+#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
@@ -179,6 +182,12 @@ static FfxErrorCode create_backend_context_rd(FfxFsr2Interface *p_backend_interf
 	for (uint32_t i = 0; i < FSR2_UBO_RING_BUFFER_SIZE; i++) {
 		scratch.ubo_ring_buffer[i] = RD::get_singleton()->uniform_buffer_create(FFX_MAX_CONST_SIZE * sizeof(uint32_t));
 		ERR_FAIL_COND_V(scratch.ubo_ring_buffer[i].is_null(), FFX_ERROR_BACKEND_API_ERROR);
+#ifdef TESTS_ENABLED
+		// Exercise cleanup of a partially allocated backend.
+		if (i == 0 && OS::get_singleton()->get_environment("FLINTWAKE_TEST_FAIL_FSR2") == "1") {
+			return FFX_ERROR_BACKEND_API_ERROR;
+		}
+#endif
 	}
 
 	return FFX_OK;
@@ -231,6 +240,9 @@ static FfxErrorCode create_resource_rd(FfxFsr2Interface *p_backend_interface, co
 	texture_format.texture_type = ffx_resource_type_to_rd_texture_type(res_desc.type);
 	texture_format.format = ffx_surface_format_to_rd_format(res_desc.format);
 	texture_format.usage_bits = ffx_usage_to_rd_usage_flags(p_create_resource_description->usage);
+	if (texture_format.format == RD::DATA_FORMAT_R32_UINT && (texture_format.usage_bits & RD::TEXTURE_USAGE_STORAGE_BIT)) {
+		texture_format.usage_bits |= RD::TEXTURE_USAGE_STORAGE_ATOMIC_BIT;
+	}
 	texture_format.width = res_desc.width;
 	texture_format.height = res_desc.height;
 	texture_format.depth = res_desc.depth;
@@ -510,7 +522,22 @@ static FfxResource get_resource_rd(RID *p_rid, const wchar_t *p_name) {
 }
 
 FSR2Context::~FSR2Context() {
-	ffxFsr2ContextDestroy(&fsr_context);
+	if (initialized) {
+		ffxFsr2ContextDestroy(&fsr_context);
+		return;
+	}
+	// An incomplete SDK context has no valid resource table to destroy.
+	// Only resources allocated by the creation callbacks can exist here.
+	for (RID texture : scratch.resources.rids) {
+		if (texture.is_valid()) {
+			RD::get_singleton()->free_rid(texture);
+		}
+	}
+	for (RID buffer : scratch.ubo_ring_buffer) {
+		if (buffer.is_valid()) {
+			RD::get_singleton()->free_rid(buffer);
+		}
+	}
 }
 
 FSR2Effect::FSR2Effect() {
@@ -802,7 +829,7 @@ FSR2Effect::~FSR2Effect() {
 
 FSR2Context *FSR2Effect::create_context(Size2i p_internal_size, Size2i p_target_size) {
 	FSR2Context *context = memnew(RendererRD::FSR2Context);
-	context->fsr_desc.flags = FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE | FFX_FSR2_ENABLE_DEPTH_INVERTED;
+	context->fsr_desc.flags = FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE | FFX_FSR2_ENABLE_DEPTH_INVERTED | FFX_FSR2_ENABLE_AUTO_EXPOSURE;
 	context->fsr_desc.maxRenderSize.width = p_internal_size.x;
 	context->fsr_desc.maxRenderSize.height = p_internal_size.y;
 	context->fsr_desc.displaySize.width = p_target_size.x;
@@ -827,6 +854,7 @@ FSR2Context *FSR2Effect::create_context(Size2i p_internal_size, Size2i p_target_
 
 	FfxErrorCode result = ffxFsr2ContextCreate(&context->fsr_context, &context->fsr_desc);
 	if (result == FFX_OK) {
+		context->initialized = true;
 		return context;
 	} else {
 		memdelete(context);
@@ -834,21 +862,22 @@ FSR2Context *FSR2Effect::create_context(Size2i p_internal_size, Size2i p_target_
 	}
 }
 
-void FSR2Effect::upscale(const Parameters &p_params) {
+bool FSR2Effect::upscale(FSR2Context *p_context, const TemporalUpscalerParameters &p_params) {
+	if (!p_context) {
+		return false;
+	}
 	// TODO: Transparency & Composition mask is not implemented.
 	FfxFsr2DispatchDescription dispatch_desc = {};
 	RID color = p_params.color;
 	RID depth = p_params.depth;
 	RID velocity = p_params.velocity;
 	RID reactive = p_params.reactive;
-	RID exposure = p_params.exposure;
 	RID output = p_params.output;
 	dispatch_desc.commandList = nullptr;
 	dispatch_desc.color = get_resource_rd(&color, L"color");
 	dispatch_desc.depth = get_resource_rd(&depth, L"depth");
 	dispatch_desc.motionVectors = get_resource_rd(&velocity, L"velocity");
 	dispatch_desc.reactive = get_resource_rd(&reactive, L"reactive");
-	dispatch_desc.exposure = get_resource_rd(&exposure, L"exposure");
 	dispatch_desc.transparencyAndComposition = {};
 	dispatch_desc.output = get_resource_rd(&output, L"output");
 	dispatch_desc.colorOpaqueOnly = {};
@@ -856,16 +885,16 @@ void FSR2Effect::upscale(const Parameters &p_params) {
 	dispatch_desc.jitterOffset.y = p_params.jitter.y;
 	dispatch_desc.motionVectorScale.x = float(p_params.internal_size.width);
 	dispatch_desc.motionVectorScale.y = float(p_params.internal_size.height);
-	dispatch_desc.reset = p_params.reset_accumulation;
+	dispatch_desc.reset = p_params.reset;
 	dispatch_desc.renderSize.width = p_params.internal_size.width;
 	dispatch_desc.renderSize.height = p_params.internal_size.height;
 	dispatch_desc.enableSharpening = (p_params.sharpness > 1e-6f);
 	dispatch_desc.sharpness = p_params.sharpness;
-	dispatch_desc.frameTimeDelta = p_params.delta_time;
-	dispatch_desc.preExposure = 1.0f;
-	dispatch_desc.cameraNear = p_params.z_near;
-	dispatch_desc.cameraFar = p_params.z_far;
-	dispatch_desc.cameraFovAngleVertical = p_params.fovy;
+	dispatch_desc.frameTimeDelta = p_params.delta_ms;
+	dispatch_desc.preExposure = p_params.pre_exposure;
+	dispatch_desc.cameraNear = p_params.z_far; // Reverse-Z.
+	dispatch_desc.cameraFar = p_params.z_near;
+	dispatch_desc.cameraFovAngleVertical = p_params.fovy_rad;
 	dispatch_desc.viewSpaceToMetersFactor = 1.0f;
 	dispatch_desc.enableAutoReactive = false;
 	dispatch_desc.autoTcThreshold = 1.0f;
@@ -875,6 +904,5 @@ void FSR2Effect::upscale(const Parameters &p_params) {
 
 	RendererRD::MaterialStorage::store_camera(p_params.reprojection, dispatch_desc.reprojectionMatrix);
 
-	FfxErrorCode result = ffxFsr2ContextDispatch(&p_params.context->fsr_context, &dispatch_desc);
-	ERR_FAIL_COND(result != FFX_OK);
+	return ffxFsr2ContextDispatch(&p_context->fsr_context, &dispatch_desc) == FFX_OK;
 }

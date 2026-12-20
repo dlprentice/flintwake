@@ -30,6 +30,7 @@
 
 #include "csharp_script.h"
 
+#include "glue/runtime_interop.h"
 #include "godotsharp_defs.h"
 #include "godotsharp_dirs.h"
 #include "mono_gd/gd_mono_cache.h"
@@ -56,6 +57,7 @@
 #include "core/config/project_settings.h"
 #include "core/debugger/engine_debugger.h"
 #include "core/debugger/script_debugger.h"
+#include "core/error/error_pipe.h"
 #include "core/io/file_access.h"
 #include "core/object/class_db.h"
 #include "core/os/mutex.h"
@@ -125,6 +127,8 @@ void CSharpLanguage::init() {
 	EditorNode::add_init_callback(&_editor_init_callback);
 #endif
 
+	godotsharp::set_runtime_shutting_down(false);
+
 	gdmono = memnew(GDMono);
 
 	// Initialize only if the project uses C#.
@@ -137,6 +141,28 @@ void CSharpLanguage::finish() {
 	finalize();
 }
 
+#ifdef TOOLS_ENABLED
+int CSharpLanguage::run_dotnet_tests(const String &p_dll_path, const String &p_filter, const String &p_trx_path, bool p_allow_skip) {
+	CSharpLanguage *lang = CSharpLanguage::get_singleton();
+	ERR_FAIL_NULL_V_MSG(lang, 1, ".NET: CSharpLanguage singleton is unavailable.");
+	GDMono *mono = lang->gdmono;
+	ERR_FAIL_NULL_V_MSG(mono, 1, ".NET: GDMono is not initialized.");
+	int rc = mono->run_dotnet_tests(p_dll_path, p_filter, p_trx_path, p_allow_skip);
+	if (rc >= 0 && ErrorPipe::is_enabled()) {
+		const String esc_dll = ErrorPipe::json_escape(p_dll_path);
+		const String esc_filter = ErrorPipe::json_escape(p_filter);
+		const String esc_trx = ErrorPipe::json_escape(p_trx_path);
+		String fields = String("\"dll\":") + esc_dll +
+				String(",\"filter\":") + esc_filter +
+				String(",\"trx\":") + esc_trx +
+				String(",\"allow_skip\":") + (p_allow_skip ? "true" : "false") +
+				String(",\"exit_code\":") + itos(rc);
+		ErrorPipe::emit_event("dotnet_test_summary", rc == 0 ? "info" : "error", fields.utf8().get_data());
+	}
+	return rc;
+}
+#endif
+
 void CSharpLanguage::finalize() {
 	if (finalized) {
 		return;
@@ -146,7 +172,30 @@ void CSharpLanguage::finalize() {
 		GDMonoCache::managed_callbacks.DisposablesTracker_OnGodotShuttingDown();
 	}
 
+	// Close native teardown interop admission and wait for any already-admitted finalizers
+	// to exit before freeing script_bindings / GCHandles. If an in-flight finalizer exceeds
+	// the grace timeout, skip tearing down native script_bindings so it cannot UAF at exit.
+	const bool interop_drained = godotsharp::begin_shutdown_and_wait(1500);
+	const uint64_t late_finalizers = godotsharp::get_late_finalizer_count();
+
+	if (ErrorPipe::is_enabled()) {
+		char fields[256];
+		snprintf(fields, sizeof(fields),
+				"\"strict\":%s,\"interop_drained\":%s,\"late_finalizers\":%llu,\"remaining_script_bindings\":%u",
+				(Engine::get_singleton() && Engine::get_singleton()->is_lifetime_strict_enabled()) ? "true" : "false",
+				interop_drained ? "true" : "false",
+				static_cast<unsigned long long>(late_finalizers),
+				static_cast<unsigned int>(script_bindings.size()));
+		ErrorPipe::emit_event("csharp_shutdown_drain", interop_drained ? "info" : "warning", fields);
+	}
+
 	finalizing = true;
+
+	if (!interop_drained) {
+		ERR_PRINT("Flintwake: timed out waiting for in-flight C# teardown interop; preserving bindings until process exit.");
+		finalized = true;
+		return;
+	}
 
 	// Make sure all script binding gchandles are released before finalizing GDMono.
 	for (KeyValue<Object *, CSharpScriptBinding> &E : script_bindings) {

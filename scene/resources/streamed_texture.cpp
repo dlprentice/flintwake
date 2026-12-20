@@ -65,11 +65,11 @@ void StreamedTexture2D::_requested_normal(void *p_ud) {
 	request_normal_callback(ctex);
 }
 
-void StreamedTexture2D::texture_reload(uint8_t p_mip_level) {
+bool StreamedTexture2D::texture_reload(uint8_t p_mip_level) {
 	GodotProfileZone("StreamedTexture2D::texture_reload");
 
-	ERR_FAIL_COND(texture.is_null());
-	ERR_FAIL_COND(path_to_file.is_empty());
+	ERR_FAIL_COND_V(texture.is_null(), false);
+	ERR_FAIL_COND_V(path_to_file.is_empty(), false);
 
 	const bool verbose_logging = OS::get_singleton()->is_stdout_verbose();
 	uint64_t start_time = 0;
@@ -87,30 +87,35 @@ void StreamedTexture2D::texture_reload(uint8_t p_mip_level) {
 
 	// If the requested mip level is the same as the current, do nothing.
 	if (current_mip == new_mip) {
-		return;
+		return true;
 	}
 
-	_current_mip.store((uint8_t)new_mip); // Atomic store
-
-	// Recreate the texture at the new mip level.
+	// Recreate the texture at the new mip level before updating _current_mip
+	// so allocation or I/O failures preserve the currently resident mip intact.
 	StreamedTexture2DLoadData load_data;
 	load_data.image.instantiate();
-	Error err = _load_data(path_to_file, _current_mip.load(), load_data);
+	Error err = _load_data(path_to_file, (uint8_t)new_mip, load_data);
 	if (err != OK) {
-		ERR_PRINT(vformat("Failed to load texture data for %s. Falling back to full reload.", path_to_file));
-		_load_internal(path_to_file, false);
-		return;
+		ERR_PRINT(vformat("Failed to load texture data for %s at mip %d; preserving resident mip %d.", path_to_file, int(new_mip), int(current_mip)));
+		return false;
 	}
 
 	RID new_texture = RS::get_singleton()->texture_2d_create(load_data.image);
 	if (new_texture.is_null()) {
-		ERR_PRINT(vformat("Failed to create new texture for %s. Falling back to full reload.", path_to_file));
-		_load_internal(path_to_file, false);
-		return;
+		ERR_PRINT(vformat("Failed to allocate GPU texture for %s at mip %d; preserving resident mip %d.", path_to_file, int(new_mip), int(current_mip)));
+		return false;
+	}
+	// RenderingServer::texture_2d_create() allocates a server RID before RD creation;
+	// verify the underlying RD texture actually initialized before replacing or advancing _current_mip.
+	if (RS::get_singleton()->texture_get_rd_texture(new_texture).is_null()) {
+		RS::get_singleton()->free_rid(new_texture);
+		ERR_PRINT(vformat("Failed to initialize RD texture for %s at mip %d; preserving resident mip %d.", path_to_file, int(new_mip), int(current_mip)));
+		return false;
 	}
 
 	RenderingServer::get_singleton()->texture_set_path(new_texture, path_to_file);
 	RS::get_singleton()->texture_replace_compatible(texture, new_texture);
+	_current_mip.store((uint8_t)new_mip);
 
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 	// Re-attach streaming state after texture replacement if streaming is active.
@@ -123,6 +128,7 @@ void StreamedTexture2D::texture_reload(uint8_t p_mip_level) {
 		const uint64_t end_time = OS::get_singleton()->get_ticks_msec();
 		print_verbose(vformat("Streamed texture %s reloaded (%dx%d) in %d ms (start=%d, end=%d)", path_to_file, w, h, end_time - start_time, start_time, end_time));
 	}
+	return true;
 }
 
 Error StreamedTexture2D::_parse_header(const String &p_path, StreamedTextureFileHeader &r_header, Ref<FileAccess> &r_file) {

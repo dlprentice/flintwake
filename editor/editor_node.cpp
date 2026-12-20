@@ -32,6 +32,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/error/error_pipe.h"
 #include "core/extension/gdextension_manager.h"
 #include "core/input/input.h"
 #include "core/io/config_file.h"
@@ -941,7 +942,7 @@ void EditorNode::_notification(int p_what) {
 		} break;
 
 		case NOTIFICATION_POSTINITIALIZE: {
-			EditorHelp::generate_doc();
+			EditorHelp::generate_doc(true, !cmdline_mode);
 #if defined(MODULE_GDSCRIPT_ENABLED) || defined(MODULE_MONO_ENABLED)
 			EditorHelpHighlighter::create_singleton();
 #endif
@@ -1435,10 +1436,24 @@ void EditorNode::_fs_changed() {
 			}
 		} else {
 			Ref<EditorExportPlatform> platform = export_preset->get_platform();
-			const String export_path = export_defer.path.is_empty() ? export_preset->get_export_path() : export_defer.path;
+			String export_path = export_defer.path.is_empty() ? export_preset->get_export_path() : export_defer.path;
+			const String nw_orig = EditorPaths::get_no_write_original_root();
+			const String nw_stage = EditorPaths::get_no_write_staging_root();
+			if (!nw_stage.is_empty() && !export_path.is_empty()) {
+				if (export_path.begins_with("res://")) {
+					export_path = nw_orig.path_join(export_path.substr(6)).simplify_path();
+				} else if (export_path.is_relative_path()) {
+					export_path = nw_orig.path_join(export_path).simplify_path();
+				} else {
+					export_path = export_path.simplify_path();
+				}
+			}
 			if (export_path.is_empty()) {
 				err = FAILED;
 				export_error = vformat("Export preset \"%s\" doesn't have a default export path, and none was specified.", preset_name);
+			} else if (!nw_stage.is_empty() && (export_path == nw_stage || export_path.begins_with(nw_stage.trim_suffix("/") + "/"))) {
+				err = FAILED;
+				export_error = vformat("Export path \"%s\" resolves inside ephemeral --no-write-project staging dir \"%s\".", export_path, nw_stage);
 			} else if (platform.is_null()) {
 				err = FAILED;
 				export_error = vformat("Export preset \"%s\" doesn't have a matching platform.", preset_name);
@@ -1477,8 +1492,21 @@ void EditorNode::_fs_changed() {
 				}
 				if (err != OK) {
 					export_error = vformat("Project export for preset \"%s\" failed.", preset_name);
+				} else if (platform->get_worst_message_type() >= EditorExportPlatform::EXPORT_MESSAGE_ERROR) {
+					// Fail closed: export errors must never exit 0.
+					err = FAILED;
+					export_error = vformat("Project export for preset \"%s\" failed with export errors.", preset_name);
 				} else if (platform->get_worst_message_type() >= EditorExportPlatform::EXPORT_MESSAGE_WARNING) {
 					export_error = vformat("Project export for preset \"%s\" completed with warnings.", preset_name);
+				}
+				if (ErrorPipe::is_enabled()) {
+					const String fields =
+							String("\"preset\":") + ErrorPipe::json_escape(preset_name) +
+							String(",\"path\":") + ErrorPipe::json_escape(export_path) +
+							vformat(",\"ok\":%s,\"error_code\":%d,\"worst_message_type\":%d,\"message_count\":%d",
+									err == OK ? "true" : "false", int(err),
+									int(platform->get_worst_message_type()), platform->get_message_count());
+					ErrorPipe::emit_event("export_summary", err == OK ? "info" : "error", fields.utf8().get_data());
 				}
 			}
 		}
@@ -4124,7 +4152,7 @@ void EditorNode::_save_screenshot_with_embedded_process(int64_t p_w, int64_t p_h
 	ERR_FAIL_COND_MSG(img.is_null(), "Cannot get an image from a viewport texture of the editor main screen.");
 #ifdef RD_ENABLED
 	RenderingDevice *rendering_device = RD::get_singleton();
-	if (rendering_device && RenderingServer::get_singleton()->viewport_is_using_hdr_2d(viewport->get_viewport_rid())) {
+	if (rendering_device && RenderingServer::get_singleton()->viewport_is_using_hdr_2d(viewport->get_viewport_rid()) && !RenderingServer::get_singleton()->viewport_is_raw_display_bypass(viewport->get_viewport_rid())) {
 		img->linear_to_srgb();
 	}
 #endif
@@ -4152,7 +4180,7 @@ void EditorNode::_save_screenshot(const String &p_path) {
 	ERR_FAIL_COND_MSG(img.is_null(), "Cannot get an image from a viewport texture of the editor main screen.");
 #ifdef RD_ENABLED
 	RenderingDevice *rendering_device = RD::get_singleton();
-	if (rendering_device && RenderingServer::get_singleton()->viewport_is_using_hdr_2d(viewport->get_viewport_rid())) {
+	if (rendering_device && RenderingServer::get_singleton()->viewport_is_using_hdr_2d(viewport->get_viewport_rid()) && !RenderingServer::get_singleton()->viewport_is_raw_display_bypass(viewport->get_viewport_rid())) {
 		img->linear_to_srgb();
 	}
 #endif

@@ -409,6 +409,10 @@ Ref<Material> MeshInstance3D::get_active_material(int p_surface) const {
 	return m->surface_get_material(p_surface);
 }
 
+bool MeshInstance3D::is_internal_mesh_changed_callable(const Callable &p_callable) const {
+	return p_callable == callable_mp(const_cast<MeshInstance3D *>(this), &MeshInstance3D::_mesh_changed);
+}
+
 void MeshInstance3D::_mesh_changed() {
 	ERR_FAIL_COND(mesh.is_null());
 	const int surface_count = mesh->get_surface_count();

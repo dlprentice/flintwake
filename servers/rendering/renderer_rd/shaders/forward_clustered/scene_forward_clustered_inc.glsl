@@ -530,4 +530,70 @@ layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 }
 transforms;
 
+#ifdef APEX_VERTEX_PULLING
+struct ApexVertex {
+	float px;
+	float py;
+	float pz;
+	uint oct_normal;
+	uint oct_tangent;
+	uint color_rgba8;
+	float u;
+	float v;
+};
+
+struct ApexCluster {
+	vec4 sphere;
+	vec4 cone;
+	uvec4 refs;
+	uvec4 counts;
+};
+
+struct ApexVisibleCluster {
+	uint cluster_id;
+	uint draw_instance_id;
+	uint bucket_id;
+	uint pad;
+};
+
+struct ApexDrawInstance {
+	vec4 transform_r0;
+	vec4 transform_r1;
+	vec4 transform_r2;
+	vec4 prev_transform_r0;
+	vec4 prev_transform_r1;
+	vec4 prev_transform_r2;
+	vec4 color;
+	uint base_instance_index;
+	uint flags;
+	float lod_bias;
+	uint pad;
+};
+
+layout(set = 2, binding = 1, std430) restrict readonly buffer ApexVertices {
+	ApexVertex data[];
+}
+apex_vertices;
+
+layout(set = 2, binding = 2, std430) restrict readonly buffer ApexMeshletVertices {
+	uint data[];
+}
+apex_meshlet_vertices;
+
+layout(set = 2, binding = 3, std430) restrict readonly buffer ApexClusters {
+	ApexCluster data[];
+}
+apex_clusters;
+
+layout(set = 2, binding = 4, std430) restrict readonly buffer ApexVisibleClusters {
+	ApexVisibleCluster data[];
+}
+apex_visible_clusters;
+
+layout(set = 2, binding = 5, std430) restrict readonly buffer ApexDrawInstances {
+	ApexDrawInstance data[];
+}
+apex_draw_instances;
+#endif
+
 /* Set 3 User Material */

@@ -277,9 +277,9 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			}
 
 			uint32_t jitter_phase_count = 0;
-			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
-				// Implementation has been copied from ffxFsr2GetJitterPhaseCount.
-				// Also used for MetalFX Temporal scaling.
+			// Forward+ selects FSR jitter per rendered family once the backend is known.
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) {
+				// MetalFX Temporal uses the same phase count as FSR2.
 				jitter_phase_count = uint32_t(8.0f * std::pow(float(target_width) / render_width, 2.0f));
 			} else if (use_taa) {
 				// Default jitter count for TAA.
@@ -362,6 +362,7 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 			p_viewport->render_info.info[i][j] = 0;
 		}
 	}
+	p_viewport->render_info.directional_shadow_passes = 0;
 
 	if (RSG::scene->is_scenario(p_viewport->scenario)) {
 		RID environment = RSG::scene->scenario_get_environment(p_viewport->scenario);
@@ -1181,6 +1182,13 @@ void RendererViewport::viewport_set_clear_mode(RID p_viewport, RSE::ViewportClea
 	viewport->clear_mode = p_clear_mode;
 }
 
+RSE::ViewportClearMode RendererViewport::viewport_get_clear_mode(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, RSE::VIEWPORT_CLEAR_ALWAYS);
+
+	return viewport->clear_mode;
+}
+
 void RendererViewport::viewport_attach_to_screen(RID p_viewport, const Rect2 &p_rect, DisplayServerEnums::WindowID p_screen) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
@@ -1435,6 +1443,62 @@ void RendererViewport::viewport_set_msaa_3d(RID p_viewport, RSE::ViewportMSAA p_
 	}
 	viewport->msaa_3d = p_msaa;
 	_configure_3d_render_buffers(viewport);
+}
+
+void RendererViewport::viewport_set_raw_display_bypass(RID p_viewport, bool p_enabled) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+
+	if (viewport->raw_display_bypass == p_enabled || (OS::get_singleton() && OS::get_singleton()->get_current_rendering_method() == "gl_compatibility")) {
+		return;
+	}
+	viewport->raw_display_bypass = p_enabled;
+	RSG::texture_storage->render_target_set_raw_display_bypass(viewport->render_target, p_enabled);
+}
+
+bool RendererViewport::viewport_is_raw_display_bypass(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, false);
+
+	return viewport->raw_display_bypass;
+}
+
+void RendererViewport::viewport_set_directional_shadows_enabled(RID p_viewport, bool p_enabled) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+
+	viewport->directional_shadows_enabled = p_enabled;
+}
+
+bool RendererViewport::viewport_is_directional_shadows_enabled(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, true);
+
+	return viewport->directional_shadows_enabled;
+}
+
+Size2i RendererViewport::viewport_get_internal_render_size(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Size2i());
+
+	if (viewport->internal_size.x > 0 && viewport->internal_size.y > 0) {
+		return viewport->internal_size;
+	}
+	return viewport->size;
+}
+
+int RendererViewport::viewport_get_directional_shadow_passes(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, 0);
+
+	return viewport->render_info.directional_shadow_passes;
+}
+
+int RendererViewport::viewport_get_positional_shadow_atlas_size(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, 0);
+
+	return viewport->shadow_atlas_size > 0 ? int(Math::next_power_of_2((uint32_t)viewport->shadow_atlas_size)) : 0;
 }
 
 void RendererViewport::viewport_set_use_hdr_2d(RID p_viewport, bool p_use_hdr_2d) {

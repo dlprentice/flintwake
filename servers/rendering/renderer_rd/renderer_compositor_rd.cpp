@@ -35,6 +35,9 @@
 #include "core/io/dir_access.h"
 #include "core/os/os.h"
 #include "servers/display/display_server.h"
+#ifdef FORWARD_RD_ENABLED
+#include "servers/rendering/renderer_rd/apex/apex_renderer.h"
+#endif // FORWARD_RD_ENABLED
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -108,8 +111,9 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		blit.push_constant.k2 = p_render_targets[i].lens_distortion.k2;
 		blit.push_constant.upscale = p_render_targets[i].lens_distortion.upscale;
 		blit.push_constant.aspect_ratio = p_render_targets[i].lens_distortion.aspect_ratio;
-		blit.push_constant.source_is_srgb = !texture_storage->render_target_is_using_hdr(p_render_targets[i].render_target);
-		blit.push_constant.use_debanding = texture_storage->render_target_is_using_debanding(p_render_targets[i].render_target);
+		const bool raw_bypass = texture_storage->render_target_is_raw_display_bypass(p_render_targets[i].render_target);
+		blit.push_constant.source_is_srgb = raw_bypass || !texture_storage->render_target_is_using_hdr(p_render_targets[i].render_target);
+		blit.push_constant.use_debanding = !raw_bypass && texture_storage->render_target_is_using_debanding(p_render_targets[i].render_target);
 		blit.push_constant.target_color_space = color_space;
 		blit.push_constant.reference_multiplier = reference_multiplier;
 		blit.push_constant.output_max_value = output_max_value;
@@ -131,10 +135,31 @@ void RendererCompositorRD::begin_frame(double frame_step) {
 
 	canvas->set_time(time);
 	scene->set_time(time, frame_step);
+
+#ifdef FORWARD_RD_ENABLED
+	// Opt-in Apex frame hook: runs strictly BEFORE scene->update(), particles, render_probes(),
+	// SDFGI, and draw_viewports() so queued surface readbacks execute before any same-frame draws
+	// and RD async callbacks are deferred cleanly until end_frame() after swap_buffers().
+	if (RendererSceneRenderImplementation::RenderForwardClustered *fc = RendererSceneRenderImplementation::RenderForwardClustered::get_singleton()) {
+		if (scene == fc && fc->apex_on_frame_begin_check()) {
+			if (!apex_frame_defer_active) {
+				apex_frame_defer_active = true;
+				flintwake_rd_async_callback_defer_push(RD::get_singleton());
+			}
+			fc->apex_on_frame_begin(frame);
+		}
+	}
+#endif // FORWARD_RD_ENABLED
 }
 
 void RendererCompositorRD::end_frame(bool p_present) {
 	RD::get_singleton()->swap_buffers(p_present);
+#ifdef FORWARD_RD_ENABLED
+	if (apex_frame_defer_active) {
+		apex_frame_defer_active = false;
+		flintwake_rd_async_callback_defer_pop(RD::get_singleton());
+	}
+#endif // FORWARD_RD_ENABLED
 }
 
 void RendererCompositorRD::initialize() {
@@ -172,6 +197,12 @@ void RendererCompositorRD::initialize() {
 uint64_t RendererCompositorRD::frame = 1;
 
 void RendererCompositorRD::finalize() {
+#ifdef FORWARD_RD_ENABLED
+	if (apex_frame_defer_active) {
+		apex_frame_defer_active = false;
+		flintwake_rd_async_callback_defer_pop(RD::get_singleton());
+	}
+#endif // FORWARD_RD_ENABLED
 	texture_storage->_tex_blit_shader_free();
 	memdelete(scene);
 	memdelete(canvas);

@@ -134,11 +134,21 @@ class AudioStreamPlaybackResampled : public AudioStreamPlayback {
 	};
 
 	AudioFrame internal_buffer[INTERNAL_BUFFER_LEN + CUBIC_INTERP_HISTORY];
-	unsigned int internal_buffer_end = -1;
+	int64_t internal_buffer_end = -1;
 	uint64_t mix_offset = 0;
 
 protected:
 	void begin_resample();
+	bool has_buffered_samples() const {
+		if (internal_buffer_end < 0) {
+			return true;
+		}
+		return (int64_t(CUBIC_INTERP_HISTORY + uint32_t(mix_offset >> FP_BITS)) - 2) < internal_buffer_end;
+	}
+	void clear_resample_buffer() {
+		internal_buffer_end = 0;
+		mix_offset = 0;
+	}
 	// Returns the number of frames that were mixed.
 	virtual int _mix_internal(AudioFrame *p_buffer, int p_frames);
 	virtual float get_stream_sampling_rate();

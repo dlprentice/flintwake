@@ -2447,16 +2447,32 @@ void main() {
 #ifndef MODE_RENDER_DEPTH
 
 #ifndef FOG_DISABLED
-#ifndef CUSTOM_FOG_USED
-#ifndef DISABLE_FOG
+#if !defined(CUSTOM_FOG_USED) || defined(FOG_BLEND_USED)
 	// fog must be processed as early as possible and then packed.
 	// to maximize VGPR usage
+#ifdef CUSTOM_FOG_USED
+	highp vec4 custom_fog = fog;
+	custom_fog.a = clamp(custom_fog.a, 0.0, 1.0);
+	fog = vec4(0.0);
+#endif
 
+#ifndef DISABLE_FOG
 	if (scene_data_block.data.fog_enabled) {
 		fog = fog_process(vertex);
 	}
 #endif // !DISABLE_FOG
-#endif // !CUSTOM_FOG_USED
+
+#ifdef CUSTOM_FOG_USED
+	// Compose custom FOG behind env depth fog in straight-alpha space.
+	highp float out_a = fog.a + custom_fog.a * (1.0 - fog.a);
+	if (out_a > 1e-4) {
+		fog.rgb = (fog.rgb * fog.a + custom_fog.rgb * custom_fog.a * (1.0 - fog.a)) / out_a;
+	} else {
+		fog.rgb = vec3(0.0);
+	}
+	fog.a = out_a;
+#endif
+#endif // !CUSTOM_FOG_USED || FOG_BLEND_USED
 
 	uint fog_rg = packHalf2x16(fog.rg);
 	uint fog_ba = packHalf2x16(fog.ba);

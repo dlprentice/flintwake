@@ -41,6 +41,10 @@ class MovieWriter : public Object {
 	uint64_t fps = 0;
 	uint64_t mix_rate = 0;
 	uint32_t audio_channels = 0;
+	uint64_t audio_frame_accum = 0;
+	uint32_t current_audio_frames = 0;
+	bool begun = false;
+	uint64_t frames_written = 0;
 
 	// The output resolution, which can differ from the window size.
 	// Used as a base for resizing all subsequent frames if their resolution differs.
@@ -63,6 +67,8 @@ class MovieWriter : public Object {
 protected:
 	virtual uint32_t get_audio_mix_rate() const;
 	virtual AuSE::SpeakerMode get_audio_speaker_mode() const;
+	virtual bool supports_variable_audio_frame_block() const { return false; }
+	uint32_t get_current_frame_audio_frames() const { return current_audio_frames; }
 
 	virtual Error write_begin(const Size2i &p_movie_size, uint32_t p_fps, const String &p_base_path);
 	virtual Error write_frame(const Ref<Image> &p_image, const int32_t *p_audio_data);

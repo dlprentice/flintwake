@@ -157,6 +157,9 @@ private:
 		AudioStreamPlaybackBusDetails *prev_bus_details = nullptr;
 		// The next few samples are stored here so we have some time to fade audio out if it ends abruptly at the beginning of the next mix.
 		AudioFrame lookahead[AuSC::LOOKAHEAD_BUFFER_SIZE];
+		// Audio-thread-only EOF lookahead drain state so trailing samples in [buffer_size..buffer_size+63] are never dropped.
+		uint32_t eof_drain_frames = 0;
+		bool eof_reached = false;
 	};
 
 	SafeList<AudioStreamPlaybackListNode *> playback_list;
@@ -376,6 +379,8 @@ public:
 	bool is_sample_playback_active(const Ref<AudioSamplePlayback> &p_playback);
 	double get_sample_playback_position(const Ref<AudioSamplePlayback> &p_playback);
 	void update_sample_playback_pitch_scale(const Ref<AudioSamplePlayback> &p_playback, float p_pitch_scale = 0.0f);
+
+	void fw_flush_stopped_playbacks(bool p_discard_mix_buffer = false);
 
 	AudioServer();
 	virtual ~AudioServer();

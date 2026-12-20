@@ -1,0 +1,792 @@
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h
+index d0cbf9d32e..bef73d7e0e 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h
+@@ -23,7 +23,7 @@
+ #include "ffx_fsr3upscaler_resources.h"
+
+ #if defined(FFX_GPU)
+-#include "ffx_core.h"
++#include "../ffx_core.h"
+ #endif // #if defined(FFX_GPU)
+
+ #if defined(FFX_GPU)
+@@ -75,7 +75,8 @@ FfxInt32x2 RenderSize()
+
+ FfxInt32x2 PreviousFrameRenderSize()
+ {
+-    return cbFSR3Upscaler.iPreviousFrameRenderSize;
++    // Shader code divides by these dimensions before testing for a valid previous frame.
++    return cbFSR3Upscaler.fFrameIndex == 0.0f ? RenderSize() : cbFSR3Upscaler.iPreviousFrameRenderSize;
+ }
+
+ FfxInt32x2 MaxRenderSize()
+@@ -280,8 +281,9 @@ FfxUInt32x2 SPD_RenderSize()
+ }
+ #endif // #if defined(FSR3UPSCALER_BIND_CB_SPD)
+
+-layout (set = 0, binding = 1000) uniform sampler s_PointClamp;
+-layout (set = 0, binding = 1001) uniform sampler s_LinearClamp;
++// ShaderRD puts the two separate samplers after the SDK's set 0 slots (0-12).
++layout (set = 0, binding = 13) uniform sampler s_PointClamp;
++layout (set = 0, binding = 14) uniform sampler s_LinearClamp;
+
+ #if defined(FSR3UPSCALER_BIND_SRV_SPD_MIPS)
+ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_SPD_MIPS) uniform texture2D  r_spd_mips;
+@@ -302,7 +304,7 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_INPUT_DEPTH) uniform texture2D
+
+ FfxFloat32 LoadInputDepth(FfxInt32x2 iPxPos)
+ {
+-	return texelFetch(r_input_depth, iPxPos, 0).r;
++	return texelFetch(r_input_depth, clamp(iPxPos, ivec2(0), RenderSize() - 1), 0).r;
+ }
+
+ FfxFloat32 SampleInputDepth(FfxFloat32x2 fUV)
+@@ -314,9 +316,20 @@ FfxFloat32 SampleInputDepth(FfxFloat32x2 fUV)
+ #if defined(FSR3UPSCALER_BIND_SRV_REACTIVE_MASK)
+ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_REACTIVE_MASK) uniform texture2D  r_reactive_mask;
+
++FfxFloat32 ScaleReactiveMask(FfxFloat32 mask)
++{
++#if FFX_FSR3UPSCALER_OPTION_GODOT_REACTIVE_MASK_CLAMP
++    // Match Forward+ FSR2's clamp on the alpha-only view.
++    mask = min(mask, 0.9f);
++#endif
++    return mask * cbFSR3Upscaler.fReactivenessScale;
++}
++
+ FfxFloat32 LoadReactiveMask(FfxInt32x2 iPxPos)
+ {
+-	return texelFetch(r_reactive_mask, FfxInt32x2(iPxPos), 0).r * cbFSR3Upscaler.fReactivenessScale;
++    // The SDK's default mask for a missing reactive texture is a single black texel.
++    iPxPos = min(iPxPos, textureSize(r_reactive_mask, 0) - 1);
++    return ScaleReactiveMask(texelFetch(r_reactive_mask, iPxPos, 0).r);
+ }
+
+ FfxInt32x2 GetReactiveMaskResourceDimensions()
+@@ -326,7 +339,7 @@ FfxInt32x2 GetReactiveMaskResourceDimensions()
+
+ FfxFloat32 SampleReactiveMask(FfxFloat32x2 fUV)
+ {
+-	return textureLod(sampler2D(r_reactive_mask, s_LinearClamp), fUV, 0.0).x * cbFSR3Upscaler.fReactivenessScale;
++	return ScaleReactiveMask(textureLod(sampler2D(r_reactive_mask, s_LinearClamp), fUV, 0.0).x);
+ }
+ #endif
+
+@@ -370,6 +383,10 @@ FfxFloat32x2 LoadInputMotionVector(FfxInt32x2 iPxDilatedMotionVectorPos)
+ {
+ 	FfxFloat32x2 fSrcMotionVector = texelFetch(r_input_motion_vectors, iPxDilatedMotionVectorPos, 0).xy;
+
++#ifdef FFX_FSR3UPSCALER_OPTION_GODOT_MOTION_VECTOR
++	fSrcMotionVector = FFX_FSR3UPSCALER_OPTION_GODOT_MOTION_VECTOR(fSrcMotionVector, iPxDilatedMotionVectorPos, LoadInputDepth(iPxDilatedMotionVectorPos), RenderSize(), Jitter());
++#endif
++
+ 	FfxFloat32x2 fUvMotionVector = fSrcMotionVector * MotionVectorScale();
+
+ #if FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS
+@@ -395,7 +412,7 @@ FfxFloat32x4 SampleHistory(FfxFloat32x2 fUV)
+ #endif
+
+ #if defined(FSR3UPSCALER_BIND_UAV_LUMA_HISTORY)
+-layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba8) uniform image2D  rw_luma_history;
++layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba16f) uniform image2D  rw_luma_history;
+
+ void StoreLumaHistory(FfxInt32x2 iPxPos, FfxFloat32x4 fLumaHistory)
+ {
+@@ -422,7 +439,7 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_RCAS_INPUT) uniform texture2D
+
+ FfxFloat32x4 LoadRCAS_Input(FfxInt32x2 iPxPos)
+ {
+-    return texelFetch(r_rcas_input, iPxPos, 0);
++    return texelFetch(r_rcas_input, clamp(iPxPos, ivec2(0), UpscaleSize() - 1), 0);
+ }
+
+ FfxFloat32x3 SampleRCAS_Input(FfxFloat32x2 fUV)
+@@ -446,7 +463,7 @@ void StoreInternalColorAndWeight(FfxInt32x2 iPxPos, FfxFloat32x4 fColorAndWeight
+ #endif
+
+ #if defined(FSR3UPSCALER_BIND_UAV_UPSCALED_OUTPUT)
+-layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_UPSCALED_OUTPUT /* app controlled format */) writeonly uniform image2D  rw_upscaled_output;
++layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_UPSCALED_OUTPUT, rgba16f) writeonly uniform image2D  rw_upscaled_output;
+
+ void StoreUpscaledOutput(FfxInt32x2 iPxPos, FfxFloat32x3 fColor)
+ {
+@@ -547,7 +564,9 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_FARTHEST_DEPTH_MIP1, r16f) unif
+
+ void StoreFarthestDepthMip1(FfxInt32x2 iPxPos, FfxFloat32 fDepth)
+ {
+-    imageStore(rw_farthest_depth_mip1, iPxPos, vec4(fDepth, 0.0, 0.0, 0.0));
++    if (all(lessThan(uvec2(iPxPos), uvec2(imageSize(rw_farthest_depth_mip1))))) {
++        imageStore(rw_farthest_depth_mip1, iPxPos, vec4(fDepth, 0.0, 0.0, 0.0));
++    }
+ }
+ #endif
+
+@@ -779,10 +798,11 @@ FfxFloat32x3 LoadPrevPostAlpha(FFX_PARAMETER_IN FFX_MIN16_I2 iPxPos)
+ }
+ #endif
+
+-#if defined(FSR3UPSCALER_BIND_UAV_AUTOREACTIVE) && \
+-    defined(FSR3UPSCALER_BIND_UAV_AUTOCOMPOSITION)
++#if defined(FSR3UPSCALER_BIND_UAV_AUTOREACTIVE)
++layout(set = 0, binding = FSR3UPSCALER_BIND_UAV_AUTOREACTIVE, r32f) uniform image2D rw_output_autoreactive;
++#endif
+
+-layout(set = 0, binding = FSR3UPSCALER_BIND_UAV_AUTOREACTIVE, r32f)    uniform image2D  rw_output_autoreactive;
++#if defined(FSR3UPSCALER_BIND_UAV_AUTOREACTIVE) && defined(FSR3UPSCALER_BIND_UAV_AUTOCOMPOSITION)
+ layout(set = 0, binding = FSR3UPSCALER_BIND_UAV_AUTOCOMPOSITION, r32f) uniform image2D  rw_output_autocomposition;
+
+ void StoreAutoReactive(FFX_PARAMETER_IN FFX_MIN16_I2 iPxPos, FFX_PARAMETER_IN FFX_MIN16_F2 fReactive)
+@@ -850,8 +870,8 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_SPD_MIPS_LEVEL_5, rg16f) cohere
+
+ FfxFloat32x2 RWLoadPyramid(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxUInt32 index)
+ {
+-#define LOAD(idx)                                 \
+-            if (index == idx)                             \
++#define LOAD(idx) \
++            if (index == idx && all(lessThan(uvec2(iPxPos), uvec2(imageSize(rw_spd_mip##idx))))) \
+             {                                             \
+                 return imageLoad(rw_spd_mip##idx, iPxPos).xy; \
+             }
+@@ -869,8 +889,8 @@ FfxFloat32x2 RWLoadPyramid(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN
+
+ void StorePyramid(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x2 outValue, FFX_PARAMETER_IN FfxUInt32 index)
+ {
+-#define STORE(idx)                   \
+-            if (index == idx)                \
++#define STORE(idx) \
++            if (index == idx && all(lessThan(uvec2(iPxPos), uvec2(imageSize(rw_spd_mip##idx))))) \
+             {                                \
+                 imageStore(rw_spd_mip##idx, iPxPos, vec4(outValue, 0.0, 0.0)); \
+             }
+@@ -896,7 +916,7 @@ void SPD_IncreaseAtomicCounter(inout FfxUInt32 spdCounter)
+
+ void SPD_ResetAtomicCounter()
+ {
+-    imageStore(rw_spd_global_atomic, ivec2(0, 0), uvec4(0));
++    imageAtomicExchange(rw_spd_global_atomic, ivec2(0, 0), 0u);
+ }
+ #endif
+
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h
+index 41c5dc7f45..aec34431f8 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h
+@@ -53,8 +53,10 @@ FfxFloat32x4 SpdLoadSourceImage(FfxFloat32x2 iPxPos, FfxUInt32 slice)
+     //then we should convert to linear first and back to sRGB on output.
+     const FfxInt32x2 iPxSamplePos = ClampLoad(FfxInt32x2(iPxPos), FfxInt32x2(0, 0), FfxInt32x2(RenderSize()));
+
+-    const FfxFloat32 fLuma                  = LoadCurrentLuma(iPxSamplePos);
+-    const FfxFloat32 fLogLuma               = ffxMax(FSR3UPSCALER_EPSILON, log(fLuma));
++    // Keep the edge depth, but exclude padding from the exposure average.
++    const FfxBoolean valid = IsOnScreen(FfxInt32x2(iPxPos), RenderSize());
++    const FfxFloat32 fLuma                  = valid ? LoadCurrentLuma(iPxSamplePos) : 0.0f;
++    const FfxFloat32 fLogLuma               = valid ? ffxMax(FSR3UPSCALER_EPSILON, log(ffxMax(fLuma, FSR3UPSCALER_EPSILON))) : 0.0f;
+     const FfxFloat32 fFarthestDepthInMeters = LoadFarthestDepth(iPxSamplePos);
+
+     FfxFloat32x4 fOutput        = FfxFloat32x4(0.0f, 0.0f, 0.0f, 0.0f);
+@@ -67,7 +69,14 @@ FfxFloat32x4 SpdLoadSourceImage(FfxFloat32x2 iPxPos, FfxUInt32 slice)
+
+ FfxFloat32x4 SpdLoad(FfxInt32x2 tex, FfxUInt32 slice)
+ {
+-    return FfxFloat32x4(RWLoadPyramid(tex, 5), 0, 0);
++    // The final group covers 64x64 tiles. Fold additional tiles into
++    // that footprint for render dimensions greater than 4096.
++    FfxFloat32x2 sum = FfxFloat32x2(0, 0);
++    const FfxInt32x2 tiles = (RenderSize() + 63) / 64;
++    for (FfxInt32 y = tex.y; y < tiles.y; y += 64)
++        for (FfxInt32 x = tex.x; x < tiles.x; x += 64)
++            sum += RWLoadPyramid(FfxInt32x2(x, y), 5);
++    return FfxFloat32x4(sum, 0, 0);
+ }
+
+ FfxFloat32x4 SpdReduce4(FfxFloat32x4 v0, FfxFloat32x4 v1, FfxFloat32x4 v2, FfxFloat32x4 v3)
+@@ -90,9 +99,12 @@ void SpdStore(FfxInt32x2 pix, FfxFloat32x4 outValue, FfxUInt32 index, FfxUInt32
+         if (all(FFX_EQUAL(pix, FfxInt32x2(0, 0))))
+         {
+             FfxFloat32x4 frameInfo          = LoadFrameInfo();
+-            const FfxFloat32 fSceneAvgLuma  = outValue[LUMA];
++            // The reduction averaged a power-of-two square, including zero padding.
++            const FfxFloat32 side = FfxFloat32(1u << MipCount());
++            const FfxFloat32 scale = (side * side) / (FfxFloat32(RenderSize().x) * RenderSize().y);
++            const FfxFloat32 fSceneAvgLuma  = outValue[LUMA] * scale;
+             const FfxFloat32 fPrevLogLuma   = frameInfo[FRAME_INFO_LOG_LUMA];
+-            FfxFloat32 fLogLuma             = outValue[LOG_LUMA];
++            FfxFloat32 fLogLuma             = outValue[LOG_LUMA] * scale;
+
+             if (fPrevLogLuma < resetAutoExposureAverageSmoothing) // Compare Lavg, so small or negative values
+             {
+@@ -168,7 +180,7 @@ FfxFloat16x4 SpdReduce4H(FfxFloat16x4 v0, FfxFloat16x4 v1, FfxFloat16x4 v2, FfxF
+ }
+ #endif
+
+-#include "spd/ffx_spd.h"
++#include "../spd/ffx_spd.h"
+
+ void ComputeAutoExposure(FfxUInt32x3 WorkGroupId, FfxUInt32 LocalThreadIndex)
+ {
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h
+index 59c765b527..7b885873c8 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h
+@@ -94,11 +94,11 @@ DepthExtents FindDepthExtents(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
+
+             FfxFloat32 fNdDepth = depth[iSampleIndex];
+ #if FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH
++            extents.fFarthest = ffxMin(extents.fFarthest, fNdDepth);
+             if (fNdDepth > extents.fNearest) {
+-                extents.fFarthest       = ffxMin(extents.fFarthest, fNdDepth);
+ #else
++            extents.fFarthest = ffxMax(extents.fFarthest, fNdDepth);
+             if (fNdDepth < extents.fNearest) {
+-                extents.fFarthest       = ffxMax(extents.fFarthest, fNdDepth);
+ #endif
+                 extents.fNearestCoord   = iPos;
+                 extents.fNearest        = fNdDepth;
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h
+index ae24545c80..f37386bbde 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h
+@@ -70,14 +70,19 @@ FfxFloat32 ComputeDisocclusions(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, Ff
+
+ FfxFloat32 ComputeMotionDivergence(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, FfxFloat32 fCurrentDepthSample)
+ {
+-    const FfxInt32x2 iPxReprojectedPos = FfxInt32x2((fUv + fMotionVector) * RenderSize());
++    const FfxFloat32 f4KVelocity = Get4KVelocity(fMotionVector);
++    const FfxFloat32x2 fReprojectedUv = fUv + fMotionVector;
++    if (f4KVelocity <= FSR3UPSCALER_EPSILON || !IsUvInside(fReprojectedUv)) {
++        return 0.0f;
++    }
++    const FfxInt32x2 iPxReprojectedPos = FfxInt32x2(fReprojectedUv * RenderSize());
++    if (!IsOnScreen(iPxReprojectedPos, RenderSize())) {
++        return 0.0f; // UV == 1 is outside the half-open texel range.
++    }
+     const FfxFloat32 fReprojectedDepth = LoadDilatedDepth(iPxReprojectedPos);
+     const FfxFloat32x2 fReprojectedMotionVector = LoadDilatedMotionVector(iPxReprojectedPos);
+
+     const FfxFloat32 fReprojectedVelocity = Get4KVelocity(fReprojectedMotionVector);
+-    const FfxFloat32 f4KVelocity = Get4KVelocity(fMotionVector);
+-
+-    const FfxFloat32 fMaxLen = max(length(fMotionVector), length(fReprojectedMotionVector));
+
+     const FfxFloat32 fNucleusDepthInMeters = GetViewSpaceDepthInMeters(fReprojectedDepth);
+     const FfxFloat32 fCurrentDepthInMeters = GetViewSpaceDepthInMeters(fCurrentDepthSample);
+@@ -149,6 +154,10 @@ FfxFloat32 ComputeThinFeatureConfidence(FfxInt32x2 iPxPos)
+         fLumaMax = ffxMax(fLumaMax, fSamples[iSampleIndex]);
+     }
+
++    if (fLumaMax - fLumaMin <= FSR3UPSCALER_EPSILON) {
++        return 0.0f;
++    }
++
+     const FfxFloat32 fThreshold = 0.9f;
+     FfxFloat32       fDissimilarLumaMin = FSR3UPSCALER_FP32_MAX;
+     FfxFloat32       fDissimilarLumaMax = 0;
+@@ -231,10 +240,9 @@ FfxFloat32 UpdateAccumulation(FfxInt32x2 iPxPos, FfxFloat32x2 fUv, FfxFloat32x2
+-    fAccumulation *= FfxFloat32(round(fAccumulation * 100.0f) > 1.0f);
+-
+-    // Update for next frame, normalize to store in unorm
++    // Keep the signed disocclusion penalty through the increment. Only
++    // the current frame's history weight and the UNORM store are unsigned.
+     const FfxFloat32 fAccumulatedFramesToStore = ffxSaturate(fAccumulation + fAccumulationAddedPerFrame);
+     StoreAccumulation(iPxPos, fAccumulatedFramesToStore);
+
+-    return fAccumulation;
++    return round(fAccumulation * 100.0f) > 1.0f ? fAccumulation : 0.0f;
+ }
+
+ FfxFloat32 ComputeShadingChange(FfxFloat32x2 fUv)
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_rcas.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_rcas.h
+index f48cffb93f..284e0a2eb4 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_rcas.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_rcas.h
+@@ -23,7 +23,7 @@
+ #define GROUP_SIZE  8
+ #define FSR_RCAS_DENOISE 1
+
+-#include "ffx_core.h"
++#include "../ffx_core.h"
+
+ #if FFX_HALF && defined(__XBOX_SCARLETT) && defined(__XBATG_EXTRA_16_BIT_OPTIMISATION) && (__XBATG_EXTRA_16_BIT_OPTIMISATION == 1)
+     #define FSR_RCAS_PREFER_PAIRED_VERSION 1
+@@ -50,7 +50,8 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
+         b = FfxFloat16x2(b * e);
+     }
+
+-	#include "fsr1/ffx_fsr1.h"
++    // Leave this console-only include to the preprocessor. ShaderRD flattens each #include once.
++    # include "../fsr1/ffx_fsr1.h"
+ 	
+ 	void CurrFilterPaired(FFX_MIN16_U2 pos)
+     {
+@@ -78,10 +79,11 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
+     }
+     void FsrRcasInputF(inout FfxFloat32 r, inout FfxFloat32 g, inout FfxFloat32 b) {}
+
+-    #include "fsr1/ffx_fsr1.h"
++    #include "../fsr1/ffx_fsr1.h"
+
+     void CurrFilter(FFX_MIN16_U2 pos)
+     {
++        if (any(FFX_GREATER_THAN_EQUAL(FfxInt32x2(pos), UpscaleSize()))) return;
+         FfxFloat32x3 c;
+         FsrRcasF(c.r, c.g, c.b, pos, RCASConfig());
+
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_sample.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_sample.h
+index 7a723d5562..a446e9fcaf 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_sample.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_sample.h
+@@ -517,20 +517,20 @@ FFX_MIN16_F4 Lanczos2Approx(FetchedBicubicSamplesMin16 Samples, FFX_MIN16_F2 fPx
+ }
+ #endif
+
+-// Clamp by offset direction. Assuming iPxSample is already in range and iPxOffset is compile time constant.
++// Clamp each tap independently, keeping floor and fraction on the same sample.
+ FfxInt32x2 ClampCoord(FfxInt32x2 iPxSample, FfxInt32x2 iPxOffset, FfxInt32x2 iTextureSize)
+ {
+     FfxInt32x2 result = iPxSample + iPxOffset;
+-    result.x = ffxMax(1, ffxMin(result.x, iTextureSize.x - 2));
+-    result.y = ffxMax(1, ffxMin(result.y, iTextureSize.y - 2));
++    result.x = ffxMax(0, ffxMin(result.x, iTextureSize.x - 1));
++    result.y = ffxMax(0, ffxMin(result.y, iTextureSize.y - 1));
+     return result;
+ }
+ #if FFX_HALF
+ FFX_MIN16_I2 ClampCoord(FFX_MIN16_I2 iPxSample, FFX_MIN16_I2 iPxOffset, FFX_MIN16_I2 iTextureSize)
+ {
+     FFX_MIN16_I2 result = iPxSample + iPxOffset;
+-    result.x = ffxMax(FFX_MIN16_I(1), ffxMin(result.x, iTextureSize.x - FFX_MIN16_I(2)));
+-    result.y = ffxMax(FFX_MIN16_I(1), ffxMin(result.y, iTextureSize.y - FFX_MIN16_I(2)));
++    result.x = ffxMax(FFX_MIN16_I(0), ffxMin(result.x, iTextureSize.x - FFX_MIN16_I(1)));
++    result.y = ffxMax(FFX_MIN16_I(0), ffxMin(result.y, iTextureSize.y - FFX_MIN16_I(1)));
+     return result;
+ }
+ #endif //FFX_HALF
+@@ -594,10 +594,6 @@ FFX_MIN16_I2 ClampCoord(FFX_MIN16_I2 iPxSample, FFX_MIN16_I2 iPxOffset, FFX_MIN1
+     {                                                                                                                \
+         FfxFloat32x2 fPxSample = (fUvSample * FfxFloat32x2(iTextureSize)) - FfxFloat32x2(0.5f, 0.5f);                \
+         FfxFloat32x2 fPxFrac = ffxFract(fPxSample);                                                                  \
+-        /* Clamp base coords */                                                                                      \
+-        fPxSample.x = ffxMax(0.0f, ffxMin(FfxFloat32(iTextureSize.x-1), fPxSample.x));                               \
+-        fPxSample.y = ffxMax(0.0f, ffxMin(FfxFloat32(iTextureSize.y-1), fPxSample.y));                               \
+-        /* */                                                                                                        \
+         FfxInt32x2 iPxSample = FfxInt32x2(floor(fPxSample));                                                         \
+         FfxFloat32x4 fColorXY = FfxFloat32x4(InterpolateSamples(FetchSamples(iPxSample, iTextureSize), fPxFrac));    \
+         return fColorXY;                                                                                             \
+@@ -608,10 +604,6 @@ FFX_MIN16_I2 ClampCoord(FFX_MIN16_I2 iPxSample, FFX_MIN16_I2 iPxOffset, FFX_MIN1
+     {                                                                                                                \
+         FfxFloat32x2 fPxSample = (fUvSample * FfxFloat32x2(iTextureSize)) - FfxFloat32x2(0.5f, 0.5f);                \
+         FFX_MIN16_F2 fPxFrac = FFX_MIN16_F2(ffxFract(fPxSample));                                                    \
+-        /* Clamp base coords */                                                                                      \
+-        fPxSample.x = ffxMax(0.0f, ffxMin(FfxFloat32(iTextureSize.x), fPxSample.x));                                 \
+-        fPxSample.y = ffxMax(0.0f, ffxMin(FfxFloat32(iTextureSize.y), fPxSample.y));                                 \
+-        /* */                                                                                                        \
+         FfxInt32x2 iPxSample = FfxInt32x2(floor(fPxSample));                                                         \
+         FFX_MIN16_F4 fColorXY = FFX_MIN16_F4(InterpolateSamples(FetchSamples(iPxSample, iTextureSize), fPxFrac));    \
+         return fColorXY;                                                                                             \
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h
+index 63ca5d6d5f..c97b00166e 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h
+@@ -95,7 +95,8 @@ FfxFloat32 ComputeMinimumDifference(FfxInt32x2 iPxPos, SampleSet fSet0, SampleSe
+     if (fMax > FSR3UPSCALER_FP32_MIN) {
+
+         FFX_UNROLL
+-        for (FfxInt32 i = 0; i < SHADING_CHANGE_SET_SIZE && (fMinDiff < FSR3UPSCALER_FP16_MAX); i++) {
++        for (FfxInt32 i = 0; i < 2 * SHADING_CHANGE_SET_SIZE - 1 &&
++             a < SHADING_CHANGE_SET_SIZE && b < SHADING_CHANGE_SET_SIZE && fMinDiff < FSR3UPSCALER_FP16_MAX; i++) {
+
+             FfxFloat32 fDiff = fSet0.fSamples[a] - fSet1.fSamples[b];
+
+@@ -105,8 +106,10 @@ FfxFloat32 ComputeMinimumDifference(FfxInt32x2 iPxPos, SampleSet fSet0, SampleSe
+
+                 fMinDiff = (abs(fDiff) < abs(fMinDiff)) ? fDiff : fMinDiff;
+
+-                a += FfxInt32(fSet0.fSamples[a] < fSet1.fSamples[b]);
+-                b += FfxInt32(fSet0.fSamples[a] >= fSet1.fSamples[b]);
++                // Compare once, before either index advances past the last sample.
++                const FfxBoolean advanceA = fSet0.fSamples[a] < fSet1.fSamples[b];
++                a += FfxInt32(advanceA);
++                b += FfxInt32(!advanceA);
+             }
+             else
+             {
+@@ -273,7 +276,7 @@ FfxFloat16x4 SpdReduce4H(FfxFloat16x4 v0, FfxFloat16x4 v1, FfxFloat16x4 v2, FfxF
+ }
+ #endif
+
+-#include "spd/ffx_spd.h"
++#include "../spd/ffx_spd.h"
+
+ void ComputeShadingChangePyramid(FfxUInt32x3 WorkGroupId, FfxUInt32 LocalThreadIndex)
+ {
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/spd/ffx_spd.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/spd/ffx_spd.h
+index c3ee50f027..7cbda5c9ba 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/spd/ffx_spd.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/gpu/spd/ffx_spd.h
+@@ -65,7 +65,7 @@ FFX_STATIC void ffxSpdSetup(FfxUInt32x2    dispatchThreadGroupCountXY,
+     {
+         // calculate based on rect width and height
+         FfxUInt32 resolution    = ffxMax(rectInfo[2], rectInfo[3]);
+-        numWorkGroupsAndMips[1] = FfxUInt32((ffxMin(floor(log2(FfxFloat32(resolution))), FfxFloat32(12))));
++        numWorkGroupsAndMips[1] = FfxUInt32(ffxMin(ceil(log2(FfxFloat32(ffxMax(resolution, 2u)))), FfxFloat32(12)));
+     }
+ }
+
+@@ -131,6 +131,11 @@ void ffxSpdWorkgroupShuffleBarrier()
+ // Only last active workgroup should proceed
+ bool SpdExitWorkgroup(FfxUInt32 numWorkGroups, FfxUInt32 localInvocationIndex, FfxUInt32 slice)
+ {
++#if defined(FFX_GLSL)
++    // Publish the coherent mip-5 tile before signalling completion.
++    memoryBarrierImage();
++    barrier();
++#endif
+     // global atomic counter
+     if (localInvocationIndex == 0)
+     {
+@@ -138,6 +143,10 @@ bool SpdExitWorkgroup(FfxUInt32 numWorkGroups, FfxUInt32 localInvocationIndex, F
+     }
+
+     ffxSpdWorkgroupShuffleBarrier();
++#if defined(FFX_GLSL)
++    // All lanes of the winning group consume the published tiles.
++    memoryBarrierImage();
++#endif
+     return (SpdGetAtomicCounter() != (numWorkGroups - 1));
+ }
+
+@@ -544,7 +553,8 @@ void SpdDownsample(FfxUInt32x2 workGroupID, FfxUInt32 localInvocationIndex, FfxU
+         return;
+
+     // reset the global atomic counter back to 0 for the next spd dispatch
+-    SpdResetAtomicCounter(slice);
++    if (localInvocationIndex == 0)
++        SpdResetAtomicCounter(slice);
+
+     // After mip 5 there is only a single workgroup left that downsamples the remaining up to 64x64 texels.
+     // compute MIP level 6 and 7
+@@ -983,7 +993,8 @@ void SpdDownsampleH(FfxUInt32x2 workGroupID, FfxUInt32 localInvocationIndex, Ffx
+         return;
+
+     // reset the global atomic counter back to 0 for the next spd dispatch
+-    SpdResetAtomicCounter(slice);
++    if (localInvocationIndex == 0)
++        SpdResetAtomicCounter(slice);
+
+     // After mip 5 there is only a single workgroup left that downsamples the remaining up to 64x64 texels.
+     // compute MIP level 6 and 7
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_accumulate_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_accumulate_pass.glsl
+index 3b93575536..a2010c076a 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_accumulate_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_accumulate_pass.glsl
+@@ -20,12 +20,10 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+-// Needed for rw_upscaled_output declaration
+-#extension GL_EXT_shader_image_load_formatted : require
+
+ #define FSR3UPSCALER_BIND_SRV_INPUT_EXPOSURE                        0
+ #define FSR3UPSCALER_BIND_SRV_DILATED_REACTIVE_MASKS                1
+@@ -48,12 +46,12 @@
+
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           12
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_sample.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_upsample.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_reproject.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_accumulate.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_sample.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_upsample.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_reproject.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_accumulate.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+@@ -71,5 +69,6 @@
+ FFX_FSR3UPSCALER_NUM_THREADS
+ void main()
+ {
++    if (any(greaterThanEqual(ivec2(gl_GlobalInvocationID.xy), UpscaleSize()))) return;
+     Accumulate(FfxInt32x2(gl_GlobalInvocationID.xy));
+ }
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_autogen_reactive_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_autogen_reactive_pass.glsl
+index 474cb51264..d175dff7b8 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_autogen_reactive_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_autogen_reactive_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -29,13 +29,12 @@
+ #define FSR3UPSCALER_BIND_SRV_INPUT_COLOR                           1
+
+ #define FSR3UPSCALER_BIND_UAV_AUTOREACTIVE                          2
+-#define FSR3UPSCALER_BIND_UAV_AUTOCOMPOSITION                       3
+
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           4
+ #define FSR3UPSCALER_BIND_CB_REACTIVE                               5
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_debug_view_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_debug_view_pass.glsl
+index 4840e5bdbe..9057edf37d 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_debug_view_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_debug_view_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -35,9 +35,9 @@
+
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           6
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_debug_view.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_debug_view.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+@@ -55,5 +55,6 @@
+ FFX_FSR3UPSCALER_NUM_THREADS
+ void main()
+ {
++    if (any(greaterThanEqual(ivec2(gl_GlobalInvocationID.xy), UpscaleSize()))) return;
+     DebugView(FfxInt32x2(gl_GlobalInvocationID.xy));
+ }
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_luma_instability_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_luma_instability_pass.glsl
+index 6d5db88e1c..88f20798a3 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_luma_instability_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_luma_instability_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -38,9 +38,9 @@
+
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           9
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_luma_instability.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_instability.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+@@ -58,5 +58,6 @@
+ FFX_FSR3UPSCALER_NUM_THREADS
+ void main()
+ {
++    if (any(greaterThanEqual(ivec2(gl_GlobalInvocationID.xy), RenderSize()))) return;
+     LumaInstability(FfxInt32x2(gl_GlobalInvocationID.xy));
+ }
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_luma_pyramid_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_luma_pyramid_pass.glsl
+index 29f4c8f8dd..316e8f44ea 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_luma_pyramid_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_luma_pyramid_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -41,9 +41,9 @@
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                     11
+ #define FSR3UPSCALER_BIND_CB_SPD                              12
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 256
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_prepare_inputs_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_prepare_inputs_pass.glsl
+index 6e3c572233..428b179cd5 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_prepare_inputs_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_prepare_inputs_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -37,9 +37,9 @@
+
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                               8
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+@@ -57,5 +57,6 @@
+ FFX_FSR3UPSCALER_NUM_THREADS
+ void main()
+ {
++    if (any(greaterThanEqual(ivec2(gl_GlobalInvocationID.xy), RenderSize()))) return;
+     PrepareInputs(FfxInt32x2(gl_GlobalInvocationID.xy));
+ }
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_prepare_reactivity_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_prepare_reactivity_pass.glsl
+index e09d5d36df..ee40be2d40 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_prepare_reactivity_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_prepare_reactivity_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -41,9 +41,9 @@
+
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                                   12
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+@@ -61,5 +61,6 @@
+ FFX_FSR3UPSCALER_NUM_THREADS
+ void main()
+ {
++    if (any(greaterThanEqual(ivec2(gl_GlobalInvocationID.xy), RenderSize()))) return;
+     PrepareReactivity(FfxInt32x2(gl_GlobalInvocationID.xy));
+ }
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_rcas_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_rcas_pass.glsl
+index 112c2e5fbc..d871805a8a 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_rcas_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_rcas_pass.glsl
+@@ -20,12 +20,10 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+-// Needed for rw_upscaled_output declaration
+-#extension GL_EXT_shader_image_load_formatted : require
+
+ #define FSR3UPSCALER_BIND_SRV_INPUT_EXPOSURE        0
+ #define FSR3UPSCALER_BIND_SRV_RCAS_INPUT            1
+@@ -35,9 +33,9 @@
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER           3
+ #define FSR3UPSCALER_BIND_CB_RCAS                   4
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_rcas.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_rcas.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 64
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_shading_change_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_shading_change_pass.glsl
+index 539728f0a1..042da02c4c 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_shading_change_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_shading_change_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -31,9 +31,9 @@
+
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           2
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_shading_change.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+diff --git a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl
+index 5e02d3da91..c78541dd61 100644
+--- a/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl
++++ b/thirdparty/amd-fsr3upscaler/shaders/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+
+-#version 450
++// ShaderRD supplies #version 450.
+
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -43,9 +43,9 @@
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           11
+ #define FSR3UPSCALER_BIND_CB_SPD                                    12
+
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h"
++#include "../include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h"
+
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 256

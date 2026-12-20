@@ -325,6 +325,9 @@ void AudioDriverOpenSL::finish() {
 		(*recordItf)->SetRecordState(recordItf, SL_RECORDSTATE_STOPPED);
 		recordItf = nullptr;
 	}
+	if (recordBufferQueueItf) {
+		recordBufferQueueItf = nullptr;
+	}
 	if (recorder) {
 		(*recorder)->Destroy(recorder);
 		recorder = nullptr;

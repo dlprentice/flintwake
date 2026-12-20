@@ -34,11 +34,17 @@
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
+#include "servers/rendering/renderer_rd/effects/fsr3.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
+#include "servers/rendering/renderer_rd/effects/upscaler_plugin.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+
+namespace RendererRD {
+class ApexRenderer;
+}
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 
@@ -95,7 +101,25 @@ public:
 
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
-		RendererRD::FSR2Context *fsr2_context = nullptr;
+		RendererRD::FSR2Context *fsr2_contexts[RendererSceneRender::MAX_RENDER_VIEWS] = {};
+		enum TemporalBackend {
+			TEMPORAL_FSR2,
+			TEMPORAL_FSR3,
+			TEMPORAL_PLUGIN,
+			TEMPORAL_SPATIAL,
+		};
+		TemporalBackend temporal_backend = TEMPORAL_FSR2;
+		String temporal_selection = "fsr2";
+		RendererRD::FSR3Context *fsr3_contexts[RendererSceneRender::MAX_RENDER_VIEWS] = {};
+		RendererRD::UpscalerPlugin plugin;
+		uint32_t temporal_settings_version = 0;
+		uint64_t temporal_sample = 0;
+		Vector2 previous_jitter;
+		bool has_previous_jitter = false;
+		bool ensure_fsr2(RendererRD::FSR2Effect *p_effect);
+		bool ensure_temporal();
+		void free_temporal();
+		void fallback_temporal(const char *p_reason);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		RendererRD::MFXTemporalContext *mfx_temporal_context = nullptr;
 #endif
@@ -143,8 +167,8 @@ public:
 		RID get_voxelgi(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI, p_layer, 0); }
 		RID get_voxelgi_msaa(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI_MSAA, p_layer, 0); }
 
-		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
-		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
+		bool prepare_temporal(RenderSceneDataRD *p_scene);
+		bool upscale_temporal(const RenderDataRD *p_render_data);
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		bool ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect);
@@ -239,6 +263,8 @@ private:
 		bool use_directional_soft_shadow = false;
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
 		bool use_material_feedback = false;
+		const uint8_t *apex_owned_mask = nullptr;
+		uint32_t apex_pass_handle = UINT32_MAX;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -452,6 +478,17 @@ private:
 			bool flip_cull;
 
 			uint32_t uniform_buffer_index;
+
+			// Captured camera/projection metadata for opt-in Apex shadow pass culling (unused when Apex is off).
+			Projection cam_projection;
+			Transform3D cam_transform;
+			Transform3D main_cam_transform;
+			Size2i viewport_size;
+			bool is_orthogonal = false;
+			bool use_pancake = false;
+			int *render_info = nullptr;
+			uint32_t apex_pass_handle = UINT32_MAX;
+			LocalVector<uint8_t> apex_owned_mask;
 		};
 
 		LocalVector<ShadowPass> shadow_passes;
@@ -477,6 +514,7 @@ private:
 
 				// This value is not part of the sort key as there are no more available bits.
 				uint32_t uses_lightmap_specular : 1;
+				uint32_t forced_alpha : 1;
 			};
 			uint32_t value;
 		};
@@ -553,14 +591,18 @@ private:
 		uint32_t flags = 0;
 		uint32_t surface_index = 0;
 		bool uses_lightmap_specular = false;
+		bool forced_alpha = false;
+		bool has_material_chain = false;
 		uint32_t color_pass_inclusion_mask = 0;
 
 		void *surface = nullptr;
+		RID mesh_rid;
 		RID material_uniform_set;
 		SceneShaderForwardClustered::ShaderData *shader = nullptr;
 		SceneShaderForwardClustered::MaterialData *material = nullptr;
 
 		void *surface_shadow = nullptr;
+		RID shadow_mesh_rid;
 		RID material_uniform_set_shadow;
 		SceneShaderForwardClustered::ShaderData *shader_shadow = nullptr;
 
@@ -763,7 +805,32 @@ private:
 
 	RendererRD::TAA *taa = nullptr;
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
+	RendererRD::FSR3Effect *fsr3_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
+	RendererRD::ApexRenderer *apex_renderer = nullptr;
+	uint64_t apex_toggle_checked_frame = UINT64_MAX;
+	bool apex_enabled_this_frame = false;
+
+	bool _apex_is_enabled_for_frame();
+	RendererRD::ApexRenderer *_apex_ensure_renderer();
+
+	uint32_t _apex_prepare_main_pass(
+			const RenderDataRD *p_render_data,
+			bool p_reverse_cull,
+			bool p_depth_pre_pass,
+			PassMode p_depth_pass_mode,
+			uint32_t p_opaque_color_pass_flags,
+			RID p_depth_framebuffer,
+			RID p_opaque_framebuffer,
+			const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization,
+			bool p_use_material_feedback,
+			bool p_force_wireframe,
+			const Size2i &p_screen_size,
+			uint32_t p_lod_viewport_width,
+			uint64_t p_view_key,
+			int *p_render_info,
+			LocalVector<uint8_t> &r_owned_mask);
+	void _apex_prepare_shadow_passes();
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
@@ -829,6 +896,9 @@ protected:
 
 public:
 	static RenderForwardClustered *get_singleton() { return singleton; }
+
+	bool apex_on_frame_begin_check();
+	void apex_on_frame_begin(uint64_t p_frame);
 
 	ClusterBuilderSharedDataRD *get_cluster_builder_shared() { return &cluster_builder_shared; }
 	RendererRD::SSEffects *get_ss_effects() { return ss_effects; }

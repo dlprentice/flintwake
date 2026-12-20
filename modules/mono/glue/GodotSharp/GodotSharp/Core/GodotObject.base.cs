@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Godot.Bridge;
 using Godot.NativeInterop;
 
@@ -12,7 +13,7 @@ namespace Godot
 {
     public partial class GodotObject : IDisposable
     {
-        private bool _disposed;
+        private int _disposed;
         private static readonly Type _cachedType = typeof(GodotObject);
 
         private static readonly Dictionary<Type, StringName?> _nativeNames = new Dictionary<Type, StringName?>();
@@ -90,7 +91,7 @@ namespace Godot
             // NativePtr is assigned, that would result in UB or crashes when calling
             // native functions that receive the pointer, which can happen because the
             // debugger calls ToString() and tries to get the value of properties.
-            ObjectDisposedException.ThrowIf(instance._disposed || instance.NativePtr == IntPtr.Zero, instance);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref instance._disposed) != 0 || instance.NativePtr == IntPtr.Zero, instance);
 
             return instance.NativePtr;
         }
@@ -114,40 +115,45 @@ namespace Godot
         /// </summary>
         protected virtual void Dispose(bool disposing)
         {
-            if (_disposed)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
 
-            _disposed = true;
-
-            if (NativePtr != IntPtr.Zero)
+            IntPtr nativePtr = Interlocked.Exchange(ref NativePtr, IntPtr.Zero);
+            if (nativePtr != IntPtr.Zero && DisposablesTracker.TryEnterDisposal())
             {
-                IntPtr gcHandleToFree = NativeFuncs.godotsharp_internal_object_get_associated_gchandle(NativePtr);
-
-                if (gcHandleToFree != IntPtr.Zero)
+                try
                 {
-                    object? target = GCHandle.FromIntPtr(gcHandleToFree).Target;
-                    // The GC handle may have been replaced in another thread. Release it only if
-                    // it's associated to this managed instance, or if the target is no longer alive.
-                    if (target != this && target != null)
-                        gcHandleToFree = IntPtr.Zero;
-                }
+                    IntPtr gcHandleToFree = NativeFuncs.godotsharp_internal_object_get_associated_gchandle(nativePtr);
 
-                if (_memoryOwn)
-                {
-                    NativeFuncs.godotsharp_internal_refcounted_disposed(NativePtr, gcHandleToFree,
-                        (!disposing).ToGodotBool());
-                }
-                else
-                {
-                    NativeFuncs.godotsharp_internal_object_disposed(NativePtr, gcHandleToFree);
-                }
+                    if (gcHandleToFree != IntPtr.Zero)
+                    {
+                        object? target = GCHandle.FromIntPtr(gcHandleToFree).Target;
+                        // The GC handle may have been replaced in another thread. Release it only if
+                        // it's associated to this managed instance, or if the target is no longer alive.
+                        if (target != this && target != null)
+                            gcHandleToFree = IntPtr.Zero;
+                    }
 
-                NativePtr = IntPtr.Zero;
+                    if (_memoryOwn)
+                    {
+                        NativeFuncs.godotsharp_internal_refcounted_disposed(nativePtr, gcHandleToFree,
+                            (!disposing).ToGodotBool());
+                    }
+                    else
+                    {
+                        NativeFuncs.godotsharp_internal_object_disposed(nativePtr, gcHandleToFree);
+                    }
+                }
+                finally
+                {
+                    DisposablesTracker.ExitDisposal();
+                }
             }
 
-            if (_weakReferenceToSelf != null)
+            var weakRef = Interlocked.Exchange(ref _weakReferenceToSelf, null);
+            if (weakRef != null)
             {
-                DisposablesTracker.UnregisterGodotObject(this, _weakReferenceToSelf);
+                DisposablesTracker.TryUnregisterGodotObject(weakRef);
             }
         }
 

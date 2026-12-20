@@ -79,6 +79,14 @@ namespace Godot
 
         private const int VarArgsSpanThreshold = 10;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly void KeepAlive()
+        {
+            GC.KeepAlive(_target);
+            GC.KeepAlive(_method);
+            GC.KeepAlive(_delegate);
+        }
+
         /// <inheritdoc cref="Call(ReadOnlySpan{Variant})"/>
         public Variant Call(params Variant[] args)
         {
@@ -117,6 +125,11 @@ namespace Godot
                 godot_variant ret = NativeFuncs.godotsharp_callable_call(callable,
                     (godot_variant**)argsPtr, argc, out godot_variant_call_error vcall_error);
                 ExceptionUtils.DebugCheckCallError(callable, (godot_variant**)argsPtr, argc, vcall_error);
+                KeepAlive();
+                for (int i = 0; i < argc; i++)
+                {
+                    args[i].KeepAlive();
+                }
                 return Variant.CreateTakingOwnershipOfDisposableValue(ret);
             }
         }
@@ -156,6 +169,11 @@ namespace Godot
                 }
 
                 NativeFuncs.godotsharp_callable_call_deferred(callable, (godot_variant**)argsPtr, argc);
+                KeepAlive();
+                for (int i = 0; i < argc; i++)
+                {
+                    args[i].KeepAlive();
+                }
             }
         }
 

@@ -47,6 +47,8 @@
 class Time : public Object {
 	GDCLASS(Time, Object);
 	static void _bind_methods();
+	uint64_t _get_ticks_msec_script() const;
+	uint64_t _get_ticks_usec_script() const;
 	static Time *singleton;
 
 public:

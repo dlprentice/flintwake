@@ -529,6 +529,7 @@ protected:
 	virtual bool _getv(const StringName &p_name, Variant &r_property) const { return false; }
 	virtual void _get_property_listv(List<PropertyInfo> *p_list, bool p_reversed) const {}
 	virtual void _validate_propertyv(PropertyInfo &p_property) const {}
+	virtual void _flintwake_meta_changed(const StringName &p_name, const Variant &p_value) {}
 	virtual bool _property_can_revertv(const StringName &p_name) const { return false; }
 	virtual bool _property_get_revertv(const StringName &p_name, Variant &r_property) const { return false; }
 

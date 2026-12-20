@@ -580,6 +580,8 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
+	// Bump generation BEFORE buffer_update() so a re-entrant callback cannot invalidate mesh/surface before mutation is recorded.
+	mesh->surfaces[p_surface]->apex_mutation_generation++;
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
 }
 
@@ -593,6 +595,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
+	mesh->surfaces[p_surface]->apex_mutation_generation++;
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->attribute_buffer, p_offset, data_size, r);
 }
 
@@ -606,6 +609,7 @@ void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
+	mesh->surfaces[p_surface]->apex_mutation_generation++;
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->skin_buffer, p_offset, data_size, r);
 }
 
@@ -619,6 +623,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
+	mesh->surfaces[p_surface]->apex_mutation_generation++;
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
 }
 
@@ -626,6 +631,7 @@ RID MeshStorage::mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	mesh->surfaces[p_surface]->apex_external_buffer_exposed = true;
 	return mesh->surfaces[p_surface]->vertex_buffer;
 }
 
@@ -633,6 +639,7 @@ RID MeshStorage::mesh_surface_get_attribute_buffer_rd_rid(RID p_mesh, int p_surf
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	mesh->surfaces[p_surface]->apex_external_buffer_exposed = true;
 	return mesh->surfaces[p_surface]->attribute_buffer;
 }
 
@@ -647,6 +654,7 @@ RID MeshStorage::mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface)
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	mesh->surfaces[p_surface]->apex_external_buffer_exposed = true;
 	return mesh->surfaces[p_surface]->index_buffer;
 }
 

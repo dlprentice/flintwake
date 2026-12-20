@@ -30,6 +30,7 @@
 
 #include "os_linuxbsd.h"
 
+#include "core/error/error_pipe.h"
 #include "core/io/certs_compressed.gen.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
@@ -57,6 +58,10 @@
 
 #if defined(RD_ENABLED)
 #include "servers/rendering/rendering_device.h"
+#if defined(VULKAN_ENABLED)
+#include "drivers/vulkan/display_server_offscreen.h"
+#include "drivers/vulkan/rendering_context_driver_vulkan_offscreen.h"
+#endif
 #endif
 
 #if defined(VULKAN_ENABLED)
@@ -106,6 +111,23 @@
 #endif
 
 void OS_LinuxBSD::alert(const String &p_alert, const String &p_title) {
+	bool headless_or_offscreen = false;
+	if (DisplayServer *ds = DisplayServer::get_singleton()) {
+		const String ds_name = ds->get_name();
+		headless_or_offscreen = (ds_name == "headless" || ds_name == "offscreen");
+	}
+	const bool no_display_env = get_environment("DISPLAY").is_empty() && get_environment("WAYLAND_DISPLAY").is_empty();
+	if (headless_or_offscreen || ErrorPipe::is_headless_alerts_suppressed() || no_display_env || ErrorPipe::is_enabled() || get_environment("FLINTWAKE_NO_GUI_ALERTS") == "1") {
+		if (ErrorPipe::is_enabled()) {
+			const String esc_title = ErrorPipe::json_escape(p_title);
+			const String esc_msg = ErrorPipe::json_escape(p_alert);
+			String fields = String("\"title\":") + esc_title + String(",\"message\":") + esc_msg;
+			ErrorPipe::emit_event("os_alert", "warning", fields.utf8().get_data());
+		}
+		::print_error(vformat("ALERT [%s]: %s", p_title, p_alert));
+		return;
+	}
+
 	const char *message_programs[] = { "zenity", "kdialog", "Xdialog", "xmessage" };
 
 	String path = get_environment("PATH");
@@ -1264,6 +1286,9 @@ bool OS_LinuxBSD::_test_create_rendering_device(const String &p_display_driver) 
 		rcd = memnew(RenderingContextDriverVulkanWayland);
 	}
 #endif
+	if (p_display_driver == "offscreen") {
+		rcd = memnew(RenderingContextDriverVulkanOffscreen);
+	}
 #endif
 	if (rcd != nullptr) {
 		err = rcd->initialize();
@@ -1330,6 +1355,10 @@ OS_LinuxBSD::OS_LinuxBSD() {
 
 #ifdef WAYLAND_ENABLED
 	DisplayServerWayland::register_wayland_driver();
+#endif
+
+#if defined(RD_ENABLED) && defined(VULKAN_ENABLED)
+	DisplayServerOffscreen::register_offscreen_driver();
 #endif
 
 #ifdef FONTCONFIG_ENABLED

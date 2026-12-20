@@ -2229,14 +2229,18 @@ bool EditorExportPlatform::_encrypt_and_store_directory(Ref<FileAccess> p_fd, Pa
 		uint32_t pad = _get_pad(4, string_len);
 
 		fhead->store_32(string_len + pad);
-		fhead->store_buffer((const uint8_t *)p_pack_data.file_ofs[i].path_utf8.get_data(), string_len);
+		if (!fhead->store_buffer((const uint8_t *)p_pack_data.file_ofs[i].path_utf8.get_data(), string_len)) {
+			return false;
+		}
 		for (uint32_t j = 0; j < pad; j++) {
 			fhead->store_8(0);
 		}
 
 		fhead->store_64(p_pack_data.file_ofs[i].ofs - p_file_base);
 		fhead->store_64(p_pack_data.file_ofs[i].size); // pay attention here, this is where file is
-		fhead->store_buffer(p_pack_data.file_ofs[i].md5.ptr(), 16); //also save md5 for file
+		if (!fhead->store_buffer(p_pack_data.file_ofs[i].md5.ptr(), 16)) { //also save md5 for file
+			return false;
+		}
 		uint32_t flags = 0;
 		if (p_pack_data.file_ofs[i].encrypted) {
 			flags |= PACK_FILE_ENCRYPTED;
@@ -2248,13 +2252,18 @@ bool EditorExportPlatform::_encrypt_and_store_directory(Ref<FileAccess> p_fd, Pa
 			flags |= PACK_FILE_DELTA;
 		}
 		fhead->store_32(flags);
+		if (fhead->get_error() != OK) {
+			return false;
+		}
 	}
 
+	fhead->flush();
+	const bool write_ok = (fhead->get_error() == OK);
 	if (fae.is_valid()) {
 		fhead.unref();
 		fae.unref();
 	}
-	return true;
+	return write_ok;
 }
 
 Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, Vector<SharedObject> *p_so_files, SaveFileFunction p_save_func, RemoveFileFunction p_remove_func, bool p_embed, int64_t *r_embedded_start, int64_t *r_embedded_size) {
@@ -2373,6 +2382,12 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 		if (r_embedded_size) {
 			*r_embedded_size = f->get_position() - embed_pos;
 		}
+	}
+	f->flush();
+	if (f->get_error() != OK) {
+		add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Failed to flush PCK file to disk."));
+		f->close();
+		return ERR_FILE_CANT_WRITE;
 	}
 	f->close();
 

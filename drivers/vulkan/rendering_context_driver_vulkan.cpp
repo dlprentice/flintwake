@@ -34,6 +34,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/error/error_pipe.h"
 #include "core/version.h"
 #include "drivers/vulkan/rendering_device_driver_vulkan.h"
 #include "drivers/vulkan/vulkan_hooks.h"
@@ -43,6 +44,9 @@
 #endif
 
 #include <vk_enum_string_helper.h>
+
+#include <cstring>
+#include <mutex>
 
 #if defined(VK_TRACK_DRIVER_MEMORY)
 /*************************************************/
@@ -61,6 +65,8 @@ SafeNumeric<uint32_t> driver_memory_allocation_count[RenderingContextDriverVulka
 /*************************************************/
 // Device memory report
 /*************************************************/
+// Protects memory_report_table against concurrent Vulkan driver callbacks.
+static std::mutex memory_report_mutex;
 // Total device memory and allocation amount.
 HashMap<uint64_t, size_t> memory_report_table;
 // Total memory and allocation amount.
@@ -200,6 +206,7 @@ void RenderingContextDriverVulkan::memory_report_callback(const VkDeviceMemoryRe
 	if (!p_callback_data) {
 		return;
 	}
+	std::lock_guard<std::mutex> lock(memory_report_mutex);
 	const RenderingContextDriverVulkan::VkTrackedObjectType obj_type = vk_object_to_tracked_object(p_callback_data->objectType);
 	uint64_t obj_id = p_callback_data->memoryObjectId;
 
@@ -253,39 +260,53 @@ VkAllocationCallbacks *RenderingContextDriverVulkan::get_allocation_callbacks(Vk
 		VkSystemAllocationScope allocation_scope;
 		VkTrackedObjectType type;
 	};
+	static constexpr size_t tracking_data_size = 32;
+	static_assert(sizeof(TrackedMemHeader) + sizeof(size_t) <= tracking_data_size, "TrackedMemHeader exceeds tracking_data_size");
+
+	auto tracked_alloc = [](void *p_user_data, size_t size, size_t alignment, VkSystemAllocationScope allocation_scope) LAMBDA_VK_CALL_CONV -> void * {
+		const VkTrackedObjectType type = static_cast<VkTrackedObjectType>(*reinterpret_cast<uint32_t *>(p_user_data));
+		const size_t eff_align = MAX(alignment, tracking_data_size);
+
+		uint8_t *ret = reinterpret_cast<uint8_t *>(Memory::alloc_aligned_static(size + eff_align, eff_align));
+		if (ret == nullptr) {
+			return nullptr;
+		}
+
+		driver_memory_total_memory.add(size);
+		driver_memory_total_alloc_count.increment();
+		driver_memory_tracker[type][allocation_scope].add(size);
+		driver_memory_allocation_count[type][allocation_scope].increment();
+
+		TrackedMemHeader *header = reinterpret_cast<TrackedMemHeader *>(ret);
+		header->size = size;
+		header->allocation_scope = allocation_scope;
+		header->type = type;
+		*reinterpret_cast<size_t *>(ret + eff_align - sizeof(size_t)) = eff_align;
+
+		return ret + eff_align;
+	};
+
+	auto tracked_free = [](void *p_user_data, void *p_memory) LAMBDA_VK_CALL_CONV {
+		if (!p_memory) {
+			return;
+		}
+
+		uint8_t *mem = reinterpret_cast<uint8_t *>(p_memory);
+		const size_t old_align = *reinterpret_cast<size_t *>(mem - sizeof(size_t));
+		TrackedMemHeader *header = reinterpret_cast<TrackedMemHeader *>(mem - old_align);
+
+		driver_memory_total_alloc_count.decrement();
+		driver_memory_total_memory.sub(header->size);
+		driver_memory_tracker[header->type][header->allocation_scope].sub(header->size);
+		driver_memory_allocation_count[header->type][header->allocation_scope].decrement();
+
+		Memory::free_aligned_static(header);
+	};
+
 	VkAllocationCallbacks tracking_callbacks = {
 		// Allocation function
 		nullptr,
-		[](
-				void *p_user_data,
-				size_t size,
-				size_t alignment,
-				VkSystemAllocationScope allocation_scope) LAMBDA_VK_CALL_CONV -> void * {
-			static constexpr size_t tracking_data_size = 32;
-			VkTrackedObjectType type = static_cast<VkTrackedObjectType>(*reinterpret_cast<VkTrackedObjectType *>(p_user_data));
-
-			driver_memory_total_memory.add(size);
-			driver_memory_total_alloc_count.increment();
-			driver_memory_tracker[type][allocation_scope].add(size);
-			driver_memory_allocation_count[type][allocation_scope].increment();
-
-			alignment = MAX(alignment, tracking_data_size);
-
-			uint8_t *ret = reinterpret_cast<uint8_t *>(Memory::alloc_aligned_static(size + alignment, alignment));
-			if (ret == nullptr) {
-				return nullptr;
-			}
-
-			// Track allocation
-			TrackedMemHeader *header = reinterpret_cast<TrackedMemHeader *>(ret);
-			header->size = size;
-			header->allocation_scope = allocation_scope;
-			header->type = type;
-			*reinterpret_cast<size_t *>(ret + alignment - sizeof(size_t)) = alignment;
-
-			// Return first available chunk of memory
-			return ret + alignment;
-		},
+		tracked_alloc,
 
 		// Reallocation function
 		[](
@@ -295,51 +316,69 @@ VkAllocationCallbacks *RenderingContextDriverVulkan::get_allocation_callbacks(Vk
 				size_t alignment,
 				VkSystemAllocationScope allocation_scope) LAMBDA_VK_CALL_CONV -> void * {
 			if (p_original == nullptr) {
-				VkObjectType type = static_cast<VkObjectType>(*reinterpret_cast<uint32_t *>(p_user_data));
-				return get_allocation_callbacks(type)->pfnAllocation(p_user_data, size, alignment, allocation_scope);
+				const VkTrackedObjectType type = static_cast<VkTrackedObjectType>(*reinterpret_cast<uint32_t *>(p_user_data));
+				const size_t eff_align = MAX(alignment, tracking_data_size);
+				uint8_t *ret = reinterpret_cast<uint8_t *>(Memory::alloc_aligned_static(size + eff_align, eff_align));
+				if (ret == nullptr) {
+					return nullptr;
+				}
+				driver_memory_total_memory.add(size);
+				driver_memory_total_alloc_count.increment();
+				driver_memory_tracker[type][allocation_scope].add(size);
+				driver_memory_allocation_count[type][allocation_scope].increment();
+				TrackedMemHeader *header = reinterpret_cast<TrackedMemHeader *>(ret);
+				header->size = size;
+				header->allocation_scope = allocation_scope;
+				header->type = type;
+				*reinterpret_cast<size_t *>(ret + eff_align - sizeof(size_t)) = eff_align;
+				return ret + eff_align;
 			}
 
 			uint8_t *mem = reinterpret_cast<uint8_t *>(p_original);
-			// Retrieve alignment
-			alignment = *reinterpret_cast<size_t *>(mem - sizeof(size_t));
-			// Retrieve allocation data
-			TrackedMemHeader *header = reinterpret_cast<TrackedMemHeader *>(mem - alignment);
+			const size_t old_align = *reinterpret_cast<size_t *>(mem - sizeof(size_t));
+			TrackedMemHeader *old_header = reinterpret_cast<TrackedMemHeader *>(mem - old_align);
+			const size_t old_size = old_header->size;
+			const VkTrackedObjectType old_type = old_header->type;
+			const VkSystemAllocationScope old_scope = old_header->allocation_scope;
 
-			// Update allocation size
-			driver_memory_total_memory.sub(header->size);
-			driver_memory_total_memory.add(size);
-			driver_memory_tracker[header->type][header->allocation_scope].sub(header->size);
-			driver_memory_tracker[header->type][header->allocation_scope].add(size);
-
-			uint8_t *ret = reinterpret_cast<uint8_t *>(Memory::realloc_aligned_static(header, size + alignment, header->size + alignment, alignment));
-			if (ret == nullptr) {
+			if (size == 0) {
+				driver_memory_total_alloc_count.decrement();
+				driver_memory_total_memory.sub(old_size);
+				driver_memory_tracker[old_type][old_scope].sub(old_size);
+				driver_memory_allocation_count[old_type][old_scope].decrement();
+				Memory::free_aligned_static(old_header);
 				return nullptr;
 			}
-			// Update tracker
-			header = reinterpret_cast<TrackedMemHeader *>(ret);
-			header->size = size;
-			return ret + alignment;
+
+			const size_t new_align = MAX(alignment, tracking_data_size);
+			uint8_t *ret = reinterpret_cast<uint8_t *>(Memory::alloc_aligned_static(size + new_align, new_align));
+			if (ret == nullptr) {
+				// Vulkan spec: if reallocation fails, original allocation remains valid.
+				return nullptr;
+			}
+
+			const size_t copy_bytes = MIN(old_size, size);
+			if (copy_bytes > 0) {
+				std::memcpy(ret + new_align, mem, copy_bytes);
+			}
+
+			driver_memory_total_memory.sub(old_size);
+			driver_memory_total_memory.add(size);
+			driver_memory_tracker[old_type][old_scope].sub(old_size);
+			driver_memory_tracker[old_type][old_scope].add(size);
+
+			TrackedMemHeader *new_header = reinterpret_cast<TrackedMemHeader *>(ret);
+			new_header->size = size;
+			new_header->allocation_scope = old_scope;
+			new_header->type = old_type;
+			*reinterpret_cast<size_t *>(ret + new_align - sizeof(size_t)) = new_align;
+
+			Memory::free_aligned_static(old_header);
+			return ret + new_align;
 		},
 
 		// Free function
-		[](
-				void *p_user_data,
-				void *p_memory) LAMBDA_VK_CALL_CONV {
-			if (!p_memory) {
-				return;
-			}
-
-			uint8_t *mem = reinterpret_cast<uint8_t *>(p_memory);
-			size_t alignment = *reinterpret_cast<size_t *>(mem - sizeof(size_t));
-			TrackedMemHeader *header = reinterpret_cast<TrackedMemHeader *>(mem - alignment);
-
-			driver_memory_total_alloc_count.decrement();
-			driver_memory_total_memory.sub(header->size);
-			driver_memory_tracker[header->type][header->allocation_scope].sub(header->size);
-			driver_memory_allocation_count[header->type][header->allocation_scope].decrement();
-
-			Memory::free_aligned_static(header);
-		},
+		tracked_free,
 		// Internal allocation / deallocation. We don't track them as they cannot really be controlled or optimized by the programmer.
 		[](
 				void *p_user_data,
@@ -355,12 +394,12 @@ VkAllocationCallbacks *RenderingContextDriverVulkan::get_allocation_callbacks(Vk
 		},
 	};
 
-	// Create a callback per object type
+	// Create a callback per object type (thread-safe one-time init).
 	static VkAllocationCallbacks object_callbacks[VK_TRACKED_OBJECT_TYPE_COUNT] = {};
 	static uint32_t object_user_data[VK_TRACKED_OBJECT_TYPE_COUNT] = {};
+	static std::once_flag init_flag;
 
-	// Only build the first time
-	if (!object_callbacks[0].pfnAllocation) {
+	std::call_once(init_flag, [&]() {
 		for (uint32_t c = 0; c < VK_TRACKED_OBJECT_TYPE_COUNT; ++c) {
 			object_callbacks[c] = tracking_callbacks;
 			object_user_data[c] = c;
@@ -371,7 +410,7 @@ VkAllocationCallbacks *RenderingContextDriverVulkan::get_allocation_callbacks(Vk
 				driver_memory_allocation_count[c][i].set(0);
 			}
 		}
-	}
+	});
 
 	uint32_t type_index = vk_object_to_tracked_object(p_type);
 	return &object_callbacks[type_index];
@@ -427,10 +466,13 @@ void RenderingContextDriverVulkan::_register_requested_instance_extension(const 
 Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 	enabled_instance_extension_names.clear();
 
-	// The surface extension and the platform-specific surface extension are core requirements.
-	_register_requested_instance_extension(VK_KHR_SURFACE_EXTENSION_NAME, true);
-	if (_get_platform_surface_extension()) {
-		_register_requested_instance_extension(_get_platform_surface_extension(), true);
+	// The surface extension and the platform-specific surface extension are core requirements for WSI,
+	// but are intentionally omitted when running an offscreen Vulkan context without a windowing system.
+	if (!is_offscreen()) {
+		_register_requested_instance_extension(VK_KHR_SURFACE_EXTENSION_NAME, true);
+		if (_get_platform_surface_extension()) {
+			_register_requested_instance_extension(_get_platform_surface_extension(), true);
+		}
 	}
 
 	if (_use_validation_layers()) {
@@ -441,7 +483,9 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 	_register_requested_instance_extension(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, false);
 
 	// This extension allows us to use colorspaces other than SRGB.
-	_register_requested_instance_extension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME, false);
+	if (!is_offscreen()) {
+		_register_requested_instance_extension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME, false);
+	}
 
 #if defined(USE_VOLK) && (defined(MACOS_ENABLED) || defined(IOS_ENABLED))
 	_register_requested_instance_extension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, true);
@@ -456,6 +500,9 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 #else
 	bool want_debug_utils = OS::get_singleton()->is_stdout_verbose();
 #endif
+	if (_use_validation_layers()) {
+		want_debug_utils = true;
+	}
 	if (want_debug_utils) {
 		_register_requested_instance_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME, false);
 	}
@@ -643,6 +690,27 @@ VKAPI_ATTR VkBool32 VKAPI_CALL RenderingContextDriverVulkan::_debug_messenger_ca
 			"\n\t" + p_callback_data->pMessage +
 			objects_string + labels_string);
 
+	// Emit structured validation event on the fd-only telemetry lane (never evicts error ring).
+	if (ErrorPipe::is_enabled()) {
+		const char *sev = "info";
+		if (p_message_severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+			sev = "error";
+		} else if (p_message_severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
+			sev = "warning";
+		}
+		const char *id_name = p_callback_data->pMessageIdName ? p_callback_data->pMessageIdName : "";
+		const bool is_sync_hazard = (strstr(id_name, "SYNC-") != nullptr);
+		String fields = vformat("\"severity\":\"%s\",\"message_type\":\"%s\",\"message_id\":%d,\"message_id_name\":%s,\"is_sync_hazard\":%s,\"message\":%s",
+				sev,
+				type_string,
+				int64_t(p_callback_data->messageIdNumber),
+				ErrorPipe::json_escape(String::utf8(id_name)),
+				is_sync_hazard ? "true" : "false",
+				ErrorPipe::json_escape(String::utf8(p_callback_data->pMessage ? p_callback_data->pMessage : ""), 4096));
+		CharString fields_utf8 = fields.utf8();
+		ErrorPipe::emit_event("vk_validation", sev, fields_utf8.get_data());
+	}
+
 	// Convert VK severity to our own log macros.
 	// Note: Which severity we receive depends on what's set in VkDebugUtilsMessengerCreateInfoEXT,
 	// we don't enable everything by default.
@@ -709,9 +777,51 @@ Error RenderingContextDriverVulkan::_initialize_instance() {
 	app_info.apiVersion = application_api_version;
 
 	TightLocalVector<const char *> enabled_layer_names;
+	const bool want_sync_validation = Engine::get_singleton()->is_validation_sync_enabled();
+	bool sync_validation_active = false;
 	if (_use_validation_layers()) {
 		err = _find_validation_layers(enabled_layer_names);
 		ERR_FAIL_COND_V(err != OK, err);
+		if (enabled_layer_names.is_empty() && want_sync_validation) {
+			ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Vulkan synchronization validation requested (--gpu-validation=sync), but VK_LAYER_KHRONOS_validation was not found.");
+		}
+		if (want_sync_validation) {
+			bool has_khronos_layer = false;
+			for (const char *layer_name : enabled_layer_names) {
+				if (strcmp(layer_name, "VK_LAYER_KHRONOS_validation") == 0) {
+					has_khronos_layer = true;
+					break;
+				}
+			}
+			if (!has_khronos_layer) {
+				ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Vulkan synchronization validation requested (--gpu-validation=sync), but VK_LAYER_KHRONOS_validation is not active.");
+			}
+			// Explicitly enable VK_EXT_validation_features when chaining VkValidationFeaturesEXT.
+			bool has_val_features_ext = enabled_instance_extension_names.has(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+			if (!has_val_features_ext) {
+				uint32_t layer_ext_count = 0;
+				if (vkEnumerateInstanceExtensionProperties("VK_LAYER_KHRONOS_validation", &layer_ext_count, nullptr) == VK_SUCCESS && layer_ext_count > 0) {
+					TightLocalVector<VkExtensionProperties> layer_exts;
+					layer_exts.resize(layer_ext_count);
+					if (vkEnumerateInstanceExtensionProperties("VK_LAYER_KHRONOS_validation", &layer_ext_count, layer_exts.ptr()) == VK_SUCCESS) {
+						for (uint32_t i = 0; i < layer_ext_count; i++) {
+							if (strcmp(layer_exts[i].extensionName, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME) == 0) {
+								has_val_features_ext = true;
+								break;
+							}
+						}
+					}
+				}
+			}
+			if (!has_val_features_ext) {
+				ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Vulkan synchronization validation requested (--gpu-validation=sync), but VK_EXT_validation_features is not advertised by VK_LAYER_KHRONOS_validation.");
+			}
+			if (!enabled_instance_extension_names.has(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+				enabled_instance_extension_names.insert(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+				enabled_extension_names.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+			}
+			sync_validation_active = true;
+		}
 	}
 
 	VkInstanceCreateInfo instance_info = {};
@@ -747,6 +857,16 @@ Error RenderingContextDriverVulkan::_initialize_instance() {
 		debug_report_callback_create_info.pfnCallback = _debug_report_callback;
 		debug_report_callback_create_info.pUserData = this;
 		instance_info.pNext = &debug_report_callback_create_info;
+	}
+
+	VkValidationFeatureEnableEXT sync_validation_features[1] = { VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT };
+	VkValidationFeaturesEXT validation_features = {};
+	if (sync_validation_active) {
+		validation_features.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+		validation_features.pNext = instance_info.pNext;
+		validation_features.enabledValidationFeatureCount = 1;
+		validation_features.pEnabledValidationFeatures = sync_validation_features;
+		instance_info.pNext = &validation_features;
 	}
 
 	err = _create_vulkan_instance(&instance_info, &instance);
@@ -805,6 +925,9 @@ Error RenderingContextDriverVulkan::_initialize_instance() {
 				break;
 		}
 	} else if (has_debug_report_extension) {
+		if (want_sync_validation) {
+			ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Vulkan synchronization validation requested (--gpu-validation=sync), but VK_EXT_debug_utils is unavailable for structured hazard reporting.");
+		}
 		functions.CreateDebugReportCallbackEXT = (PFN_vkCreateDebugReportCallbackEXT)vkGetInstanceProcAddr(instance, "vkCreateDebugReportCallbackEXT");
 		functions.DebugReportMessageEXT = (PFN_vkDebugReportMessageEXT)vkGetInstanceProcAddr(instance, "vkDebugReportMessageEXT");
 		functions.DestroyDebugReportCallbackEXT = (PFN_vkDestroyDebugReportCallbackEXT)vkGetInstanceProcAddr(instance, "vkDestroyDebugReportCallbackEXT");
@@ -823,6 +946,30 @@ Error RenderingContextDriverVulkan::_initialize_instance() {
 			default:
 				ERR_FAIL_V_MSG(ERR_CANT_CREATE, "CreateDebugReportCallbackEXT: unknown failure\nCreateDebugReportCallbackEXT Failure");
 				break;
+		}
+	} else if (want_sync_validation) {
+		ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Vulkan synchronization validation requested (--gpu-validation=sync), but VK_EXT_debug_utils is unavailable for structured hazard reporting.");
+	}
+
+	if (_use_validation_layers()) {
+		if (sync_validation_active) {
+			print_verbose("- Vulkan synchronization validation enabled (VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT).");
+		}
+		if (ErrorPipe::is_enabled()) {
+			String layers_json = "[";
+			for (uint32_t i = 0; i < enabled_layer_names.size(); i++) {
+				if (i > 0) {
+					layers_json += ",";
+				}
+				layers_json += ErrorPipe::json_escape(String::utf8(enabled_layer_names[i]));
+			}
+			layers_json += "]";
+			String fields = vformat("\"layers\":%s,\"sync\":%s,\"debug_utils\":%s",
+					layers_json,
+					(sync_validation_active && debug_messenger != VK_NULL_HANDLE) ? "true" : "false",
+					(debug_messenger != VK_NULL_HANDLE) ? "true" : "false");
+			CharString fields_utf8 = fields.utf8();
+			ErrorPipe::emit_event("vk_validation_layers", "info", fields_utf8.get_data());
 		}
 	}
 
@@ -1049,7 +1196,9 @@ bool RenderingContextDriverVulkan::surface_get_needs_resize(SurfaceID p_surface)
 
 void RenderingContextDriverVulkan::surface_destroy(SurfaceID p_surface) {
 	Surface *surface = (Surface *)(p_surface);
-	vkDestroySurfaceKHR(instance, surface->vk_surface, get_allocation_callbacks(VK_OBJECT_TYPE_SURFACE_KHR));
+	if (!surface->is_offscreen && surface->vk_surface != VK_NULL_HANDLE) {
+		vkDestroySurfaceKHR(instance, surface->vk_surface, get_allocation_callbacks(VK_OBJECT_TYPE_SURFACE_KHR));
+	}
 	memdelete(surface);
 }
 
@@ -1085,6 +1234,15 @@ bool RenderingContextDriverVulkan::queue_family_supports_present(VkPhysicalDevic
 	DEV_ASSERT(p_physical_device != VK_NULL_HANDLE);
 	DEV_ASSERT(p_surface != 0);
 	Surface *surface = (Surface *)(p_surface);
+	if (surface->is_offscreen) {
+		for (uint32_t i = 0; i < physical_devices.size(); i++) {
+			if (physical_devices[i] == p_physical_device && p_queue_family_index < device_queue_families[i].properties.size()) {
+				const VkQueueFlags flags = device_queue_families[i].properties[p_queue_family_index].queueFlags;
+				return (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
+			}
+		}
+		return false;
+	}
 	VkBool32 present_supported = false;
 	VkResult err = vkGetPhysicalDeviceSurfaceSupportKHR(p_physical_device, p_queue_family_index, surface->vk_surface, &present_supported);
 	return err == VK_SUCCESS && present_supported;

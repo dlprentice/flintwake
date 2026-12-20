@@ -98,7 +98,17 @@ void AudioDriverDummy::set_use_threads(bool p_use_threads) {
 }
 
 void AudioDriverDummy::set_speaker_mode(SpeakerMode p_mode) {
+	lock();
 	speaker_mode = p_mode;
+	uint32_t new_channels = get_channels();
+	if (samples_in && new_channels != channels) {
+		memdelete_arr(samples_in);
+		channels = new_channels;
+		samples_in = memnew_arr(int32_t, size_t(buffer_frames) * channels);
+	} else {
+		channels = new_channels;
+	}
+	unlock();
 }
 
 void AudioDriverDummy::set_mix_rate(int p_rate) {
@@ -106,8 +116,8 @@ void AudioDriverDummy::set_mix_rate(int p_rate) {
 }
 
 uint32_t AudioDriverDummy::get_channels() const {
-	static const int channels_for_mode[4] = { 2, 4, 8, 16 };
-	return channels_for_mode[speaker_mode];
+	static const int channels_for_mode[4] = { 2, 4, 6, 8 };
+	return channels_for_mode[CLAMP(int(speaker_mode), 0, 3)];
 }
 
 void AudioDriverDummy::mix_audio(int p_frames, int32_t *p_buffer) {

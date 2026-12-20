@@ -48,6 +48,7 @@ public:
 		SHADER_GROUP_ADVANCED,
 		SHADER_GROUP_MULTIVIEW,
 		SHADER_GROUP_ADVANCED_MULTIVIEW,
+		SHADER_GROUP_APEX, // Opt-in Apex vertex-pulling variants; disabled unless Apex is active.
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -63,6 +64,16 @@ public:
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL = 7;
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_SDF = 8;
 		constexpr static uint16_t SHADER_VERSION_COLOR_PASS = 9;
+		// Opt-in Apex vertex-pulling variants appended after stock color pass versions (zero shift to stock indices).
+		constexpr static uint16_t SHADER_VERSION_APEX_BASE = SHADER_VERSION_COLOR_PASS * 2 + (1 << 5);
+		constexpr static uint16_t SHADER_VERSION_APEX_DEPTH_PASS = SHADER_VERSION_APEX_BASE + 0;
+		constexpr static uint16_t SHADER_VERSION_APEX_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS = SHADER_VERSION_APEX_BASE + 1;
+		constexpr static uint16_t SHADER_VERSION_APEX_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI = SHADER_VERSION_APEX_BASE + 2;
+		constexpr static uint16_t SHADER_VERSION_APEX_COLOR_PASS = SHADER_VERSION_APEX_BASE + 3;
+		constexpr static uint16_t SHADER_VERSION_APEX_COLOR_PASS_SEPARATE_SPECULAR = SHADER_VERSION_APEX_BASE + 4;
+		constexpr static uint16_t SHADER_VERSION_APEX_COLOR_PASS_MOTION_VECTORS = SHADER_VERSION_APEX_BASE + 5;
+		constexpr static uint16_t SHADER_VERSION_APEX_COLOR_PASS_SEPARATE_SPECULAR_MOTION_VECTORS = SHADER_VERSION_APEX_BASE + 6;
+		constexpr static uint16_t SHADER_VERSION_APEX_COUNT = 7;
 	};
 
 	enum ShaderColorPassFlags {
@@ -157,6 +168,7 @@ public:
 			DEPTH_TEST_DISABLED,
 			DEPTH_TEST_ENABLED,
 			DEPTH_TEST_ENABLED_INVERTED,
+			DEPTH_TEST_ALWAYS,
 		};
 
 		enum CullVariant {
@@ -200,6 +212,8 @@ public:
 			ShaderSpecialization shader_specialization = {};
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
+			uint32_t forced_transparent = 0;
+			uint32_t apex_vertex_pulling = 0;
 
 			uint32_t hash() const {
 				uint32_t h = hash_murmur3_one_64(vertex_format_id);
@@ -213,6 +227,12 @@ public:
 				h = hash_murmur3_one_32(shader_specialization.packed_2, h);
 				h = hash_murmur3_one_32(wireframe, h);
 				h = hash_murmur3_one_32(ubershader, h);
+				if (forced_transparent) {
+					h = hash_murmur3_one_32(forced_transparent, h);
+				}
+				if (apex_vertex_pulling) {
+					h = hash_murmur3_one_32(0x41504558u, h);
+				}
 				return hash_fmix32(h);
 			}
 		};
@@ -222,7 +242,7 @@ public:
 
 		RID version;
 
-		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
+		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_APEX_BASE + ShaderVersion::SHADER_VERSION_APEX_COUNT;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
@@ -271,6 +291,7 @@ public:
 		bool uses_world_coordinates = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_z_clip_scale = false;
+		bool apex_vertex_incompatible = false;
 		RSE::CullMode cull_mode = RSE::CULL_MODE_DISABLED;
 
 		bool stencil_enabled = false;
@@ -281,13 +302,13 @@ public:
 		uint64_t last_pass = 0;
 		uint32_t index = 0;
 
-		_FORCE_INLINE_ bool uses_alpha_pass() const {
+		_FORCE_INLINE_ bool uses_alpha_pass(bool p_ignore_depth_test = false) const {
 			bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
 			bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing)) || has_read_screen_alpha;
 			bool has_blend_alpha = uses_blend_alpha;
 			bool has_alpha = has_base_alpha || has_blend_alpha;
 			bool no_depth_draw = depth_draw == DEPTH_DRAW_DISABLED;
-			bool no_depth_test = depth_test != DEPTH_TEST_ENABLED;
+			bool no_depth_test = !p_ignore_depth_test && depth_test != DEPTH_TEST_ENABLED;
 			return has_alpha || has_read_screen_alpha || no_depth_draw || no_depth_test;
 		}
 
@@ -308,10 +329,10 @@ public:
 		virtual bool casts_shadows() const;
 		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const;
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const;
-		uint16_t _get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
+		uint16_t _get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader, bool p_apex_vertex_pulling = false) const;
 		RID _get_shader_variant(uint16_t p_shader_version) const;
 		void _clear_vertex_input_mask_cache();
-		RID get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
+		RID get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader, bool p_apex_vertex_pulling = false) const;
 		uint64_t get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader);
 		RD::PolygonCullMode get_cull_mode_from_cull_variant(CullVariant p_cull_variant);
 		bool is_valid() const;
@@ -359,6 +380,7 @@ public:
 	RID debug_shadow_splits_material;
 	RID default_shader_rd;
 	RID default_multiview_shader_rd; // This is lazily initialized, use "get_default_shader_rd" instead.
+	RID default_apex_shader_rd; // Lazily initialized only when Apex is enabled.
 	RID default_shader_sdfgi_rd;
 
 	RID default_vec4_xform_buffer;
@@ -387,10 +409,13 @@ public:
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	void enable_multiview_shader_group();
 	void enable_advanced_shader_group(bool p_needs_multiview = false);
+	void enable_apex_shader_group();
 	bool is_multiview_shader_group_enabled() const;
 	bool is_advanced_shader_group_enabled(bool p_multiview) const;
+	bool is_apex_shader_group_enabled() const;
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 	RID get_default_shader_rd(bool p_is_multiview = false);
+	RID get_apex_default_shader_rd();
 };
 
 } // namespace RendererSceneRenderImplementation

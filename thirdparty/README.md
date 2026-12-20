@@ -50,6 +50,27 @@ Patches:
 - `0005-missing-force16-includes.patch` ([GH-125150](https://github.com/godotengine/godot/pull/125150))
 
 
+## amd-fsr3upscaler
+
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+- Version: v1.1.4 / FSR 3.1.4 Upscaler (c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, 2024)
+- License: MIT
+
+Files extracted from upstream source (MIT clean-room subset; no prebuilt binaries or frame-generation components):
+
+- `sdk/LICENSE.txt`
+- `sdk/include/FidelityFX/host/{ffx_assert,ffx_error,ffx_fsr3upscaler,ffx_interface,ffx_message,ffx_types,ffx_util}.h`
+- `sdk/include/FidelityFX/gpu/{ffx_common_types,ffx_core*}.h`, `gpu/fsr1/{ffx_fsr1,ffx_fsr1_rcas}.h`, `gpu/spd/ffx_spd.h`, `gpu/fsr3upscaler/*.h`
+- `sdk/src/components/fsr3upscaler/{ffx_fsr3upscaler.cpp,ffx_fsr3upscaler_private.h}`
+- `sdk/src/shared/ffx_object_management.{h,cpp}`
+- `sdk/src/backends/vk/shaders/fsr3upscaler/*.glsl` -> `shaders/`
+
+Patches (apply in order from the repository root to the subset at `f16b747bea`):
+
+- [`0001-host-portability.patch`](amd-fsr3upscaler/patches/0001-host-portability.patch) covers host portability, SPD allocation and previous-frame dimensions.
+- [`0002-shaderrd-glsl.patch`](amd-fsr3upscaler/patches/0002-shaderrd-glsl.patch) adapts the native GLSL passes to ShaderRD and fixes depth, history sampling and SPD reduction.
+
+
 ## angle
 
 - Upstream: https://chromium.googlesource.com/angle/angle/
@@ -734,6 +755,7 @@ Patches:
 Files extracted from upstream repository:
 
 - All files in `src/`
+- `demo/clusterlod.h` (MIT, Arseny Kapoulkine / meshoptimizer; see `thirdparty/meshoptimizer/CLUSTERLOD_PROVENANCE.md`)
 - `LICENSE.md`
 
 
@@ -1410,4 +1432,16 @@ Files extracted from upstream source:
 Files extracted from upstream source:
 
 - `lib/{common/,compress/,decompress/,zstd.h,zstd_errors.h}`
+- `LICENSE`
+
+
+## flip
+
+- Upstream: https://github.com/NVlabs/flip
+- Version: git (`6540b718977062a930874cd054e82b866a2e8a70`, 2025)
+- License: BSD-3-Clause
+
+Files extracted from upstream source:
+
+- `src/cpp/FLIP.h`
 - `LICENSE`

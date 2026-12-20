@@ -218,6 +218,7 @@ inline Rect2 get_splash_stretched_screen_rect(const Size2 &p_image_size, const S
 
 struct RenderInfo {
 	int info[RSE::VIEWPORT_RENDER_INFO_TYPE_MAX][RSE::VIEWPORT_RENDER_INFO_MAX] = {};
+	int directional_shadow_passes = 0;
 };
 
 } // namespace RenderingServerTypes

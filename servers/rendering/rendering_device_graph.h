@@ -263,6 +263,16 @@ public:
 		bool bound_any_draw_list_pipeline = false;
 	};
 
+	// Passing invoke and a memnew'd job to driver_callback_add transfers
+	// ownership on success. Ordinary callbacks still own their userdata.
+	struct DriverCallbackJob {
+		static void invoke(RDD *p_driver, RDD::CommandBufferID p_buffer, void *p_userdata) {
+			static_cast<DriverCallbackJob *>(p_userdata)->record(p_driver, p_buffer);
+		}
+		virtual void record(RDD *p_driver, RDD::CommandBufferID p_buffer) = 0;
+		virtual ~DriverCallbackJob() = default;
+	};
+
 	enum AttachmentOperation {
 		// Loads or ignores if the attachment is discardable.
 		ATTACHMENT_OPERATION_DEFAULT,
@@ -820,6 +830,9 @@ private:
 	RDD::DriverWorkarounds driver_workarounds;
 	RenderPassCreationFunction render_pass_creation_function = nullptr;
 	int64_t tracking_frame = 0;
+	LocalVector<DriverCallbackJob *> callback_jobs;
+	void _clear_callback_jobs();
+
 	LocalVector<uint8_t> command_data;
 	LocalVector<uint32_t> command_data_offsets;
 	LocalVector<RDD::TextureBarrier> command_normalization_barriers;

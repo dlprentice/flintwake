@@ -1,0 +1,38 @@
+name: Flintwake Hygiene (Manual Only)
+
+# GitHub Actions are intentionally manual-only so forks never trigger upstream
+# Godot CI build matrices. Run locally with:
+#   python3 tools/flintwake/check_hygiene.py --require-binary
+#   ./tools/flintwake/verify_phase3.sh offline
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flintwake-hygiene-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Clean-room hygiene & offline Forge checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Flintwake hygiene check
+        run: python3 tools/flintwake/check_hygiene.py
+
+      - name: Run portable offline Forge verification
+        run: ./tools/flintwake/verify_phase3.sh offline

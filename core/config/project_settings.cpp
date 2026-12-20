@@ -1891,6 +1891,18 @@ ProjectSettings::ProjectSettings() {
 	// (check `misc/scripts/install_d3d12_sdk_windows.py`).
 	// For example, if the script installs 1.618.5, the default value must be 618.
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/rendering_device/d3d12/agility_sdk_version", PROPERTY_HINT_RANGE, "0,10000,1,or_greater,hide_control"), 618);
+
+	GLOBAL_DEF(PropertyInfo(Variant::STRING, "rendering/flintwake/scaling_3d/temporal_backend", PROPERTY_HINT_ENUM_SUGGESTION, "fsr2,fsr3_1"), "fsr2");
+
+	// Flintwake adaptive VRAM residency settings (hash-neutral ProjectSettings).
+	GLOBAL_DEF(PropertyInfo(Variant::STRING, "rendering/flintwake/vram/mode", PROPERTY_HINT_ENUM, "adaptive,telemetry,off"), "adaptive");
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/flintwake/vram/target_budget_ratio", PROPERTY_HINT_RANGE, "0.50,0.92,0.01"), 0.82f);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/flintwake/vram/quality_scale", PROPERTY_HINT_RANGE, "0.25,1.25,0.05"), 1.0f);
+
+	// Flintwake opt-in Apex GPU-driven cluster-LOD meshlet renderer (hash-neutral ProjectSettings; default OFF).
+	GLOBAL_DEF(PropertyInfo(Variant::BOOL, "rendering/flintwake/apex_meshlets"), false);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/flintwake/apex_lod_error_px", PROPERTY_HINT_RANGE, "0.0,16.0,0.05"), 1.25f);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/flintwake/apex_shadow_lod_error_px", PROPERTY_HINT_RANGE, "0.0,16.0,0.05"), 1.25f);
 #endif // RD_ENABLED
 
 	GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "rendering/textures/canvas_textures/default_texture_filter", PROPERTY_HINT_ENUM, "Nearest,Linear,Linear Mipmap,Nearest Mipmap"), 1);

@@ -194,11 +194,12 @@ float AudioStreamGeneratorPlayback::get_stream_sampling_rate() {
 }
 
 void AudioStreamGeneratorPlayback::start(double p_from_pos) {
-	if (mixed == 0.0) {
-		begin_resample();
-	}
-	skips = 0;
 	active = true;
+	skips = 0;
+	mixed = 0.0;
+	begin_resample();
+	// Priming the resampler should not count against user-visible playback position or underrun skips.
+	skips = 0;
 	mixed = 0.0;
 }
 

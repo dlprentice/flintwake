@@ -1783,7 +1783,7 @@ void RasterizerSceneGLES3::_setup_lights(const RenderDataGLES3 *p_render_data, b
 				}
 
 				// If a DirectionalLight has shadows, we will add it to the end of the array and work in.
-				bool has_shadow = light_storage->light_has_shadow(base);
+				bool has_shadow = p_using_shadows && p_render_data->directional_shadows_enabled && light_storage->light_has_shadow(base);
 
 				int index = r_directional_light_count - r_directional_shadow_count;
 
@@ -1829,7 +1829,7 @@ void RasterizerSceneGLES3::_setup_lights(const RenderDataGLES3 *p_render_data, b
 
 				light_data.mask = light_storage->light_get_cull_mask(base);
 
-				light_data.shadow_opacity = (p_using_shadows && light_storage->light_has_shadow(base))
+				light_data.shadow_opacity = has_shadow
 						? light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_OPACITY)
 						: 0.0;
 
@@ -2214,6 +2214,9 @@ void RasterizerSceneGLES3::_render_shadows(const RenderDataGLES3 *p_render_data,
 			RID base = light_storage->light_instance_get_base_light(li);
 
 			if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
+				if (!p_render_data->directional_shadows_enabled) {
+					continue;
+				}
 				directional_shadows.push_back(i);
 			} else if (light_storage->light_get_type(base) == RSE::LIGHT_OMNI && light_storage->light_omni_get_shadow_mode(base) == RSE::LIGHT_OMNI_SHADOW_CUBE) {
 				cube_shadows.push_back(i);
@@ -2238,6 +2241,9 @@ void RasterizerSceneGLES3::_render_shadows(const RenderDataGLES3 *p_render_data,
 		// Render directional shadows.
 		for (uint32_t i = 0; i < directional_shadows.size(); i++) {
 			_render_shadow_pass(p_render_data->render_shadows[directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[directional_shadows[i]].pass, p_render_data->render_shadows[directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->screen_mesh_lod_threshold, p_render_data->render_info, p_viewport_size, p_render_data->cam_transform);
+		}
+		if (p_render_data->render_info) {
+			p_render_data->render_info->directional_shadow_passes += int(directional_shadows.size());
 		}
 		// Render positional shadows (Spotlight, Arealight, and Omnilight with dual-paraboloid).
 		for (uint32_t i = 0; i < shadows.size(); i++) {
@@ -2533,6 +2539,7 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
 			render_data.screen_mesh_lod_threshold = p_screen_mesh_lod_threshold;
 		}
 		render_data.render_info = r_render_info;
+		render_data.directional_shadows_enabled = p_camera_data->directional_shadows_enabled;
 		render_data.render_shadows = p_render_shadows;
 		render_data.render_shadow_count = p_render_shadow_count;
 	}
@@ -3391,12 +3398,19 @@ void RasterizerSceneGLES3::_render_list_template(RenderListParameters *p_params,
 
 		if (shader->depth_test == GLES3::SceneShaderData::DEPTH_TEST_ENABLED_INVERTED) {
 			scene_state.set_gl_depth_func(GL_LESS);
+		} else if (shader->depth_test == GLES3::SceneShaderData::DEPTH_TEST_ALWAYS) {
+			scene_state.set_gl_depth_func(GL_ALWAYS);
 		} else {
 			scene_state.set_gl_depth_func(GL_GEQUAL);
 		}
 
 		if constexpr (p_pass_mode != PASS_MODE_SHADOW) {
-			if (shader->depth_draw == GLES3::SceneShaderData::DEPTH_DRAW_OPAQUE) {
+			if (shader->depth_test == GLES3::SceneShaderData::DEPTH_TEST_ALWAYS && p_pass_mode == PASS_MODE_COLOR_TRANSPARENT) {
+				const bool has_read_screen_alpha = shader->uses_screen_texture || shader->uses_depth_texture || shader->uses_normal_texture;
+				const bool has_base_alpha = (shader->uses_alpha && !shader->uses_alpha_clip) || has_read_screen_alpha;
+				const bool opaque_shader = !(has_base_alpha || shader->uses_blend_alpha);
+				scene_state.enable_gl_depth_draw(shader->depth_draw == GLES3::SceneShaderData::DEPTH_DRAW_ALWAYS || (shader->depth_draw == GLES3::SceneShaderData::DEPTH_DRAW_OPAQUE && opaque_shader));
+			} else if (shader->depth_draw == GLES3::SceneShaderData::DEPTH_DRAW_OPAQUE) {
 				scene_state.enable_gl_depth_draw((p_pass_mode == PASS_MODE_COLOR && !config->use_depth_prepass) || p_pass_mode == PASS_MODE_DEPTH || p_pass_mode == PASS_MODE_MOTION_VECTORS);
 			} else {
 				scene_state.enable_gl_depth_draw(shader->depth_draw == GLES3::SceneShaderData::DEPTH_DRAW_ALWAYS);

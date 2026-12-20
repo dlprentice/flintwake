@@ -83,6 +83,7 @@ void ImageTexture::set_image(const Ref<Image> &p_image) {
 		RID new_texture = RenderingServer::get_singleton()->texture_2d_create(p_image);
 		RenderingServer::get_singleton()->texture_replace(texture, new_texture);
 	}
+	alpha_cache.unref();
 	emit_changed();
 
 	image_stored = true;
@@ -104,9 +105,9 @@ void ImageTexture::update(const Ref<Image> &p_image) {
 
 	RS::get_singleton()->texture_2d_update(texture, p_image);
 
+	alpha_cache.unref();
 	emit_changed();
 
-	alpha_cache.unref();
 	image_stored = true;
 }
 

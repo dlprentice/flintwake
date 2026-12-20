@@ -1,0 +1,7 @@
+// Forward+ supplies linear HDR, reverse-Z depth and unjittered UV motion at render resolution.
+#define FFX_GPU 1
+#define FFX_GLSL 1
+#define FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS 1
+#define FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT 1
+#define FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH 1
+#define FFX_FSR3UPSCALER_OPTION_GODOT_REACTIVE_MASK_CLAMP 1

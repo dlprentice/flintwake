@@ -1,0 +1,120 @@
+{
+  "build_target": "editor",
+  "class_count": 1086,
+  "core_api_hash": "3328341454",
+  "editor_api_hash": "4127424438",
+  "engine_build": "4.8.stable.mono.flintwake",
+  "key_classes": [
+    {
+      "instantiable": true,
+      "name": "AudioServer",
+      "own_methods": 57,
+      "own_properties": 4,
+      "own_signals": 2,
+      "parent": "Object"
+    },
+    {
+      "instantiable": true,
+      "name": "Camera3D",
+      "own_methods": 49,
+      "own_properties": 15,
+      "own_signals": 0,
+      "parent": "Node3D"
+    },
+    {
+      "instantiable": true,
+      "name": "DirectionalLight3D",
+      "own_methods": 6,
+      "own_properties": 10,
+      "own_signals": 0,
+      "parent": "Light3D"
+    },
+    {
+      "instantiable": false,
+      "name": "DisplayServer",
+      "own_methods": 292,
+      "own_properties": 0,
+      "own_signals": 1,
+      "parent": "Object"
+    },
+    {
+      "instantiable": true,
+      "name": "MeshInstance3D",
+      "own_methods": 21,
+      "own_properties": 5,
+      "own_signals": 0,
+      "parent": "GeometryInstance3D"
+    },
+    {
+      "instantiable": true,
+      "name": "Node",
+      "own_methods": 134,
+      "own_properties": 19,
+      "own_signals": 11,
+      "parent": "Object"
+    },
+    {
+      "instantiable": true,
+      "name": "Node3D",
+      "own_methods": 71,
+      "own_properties": 19,
+      "own_signals": 1,
+      "parent": "Node"
+    },
+    {
+      "instantiable": false,
+      "name": "PhysicsServer3D",
+      "own_methods": 177,
+      "own_properties": 0,
+      "own_signals": 1,
+      "parent": "Object"
+    },
+    {
+      "instantiable": false,
+      "name": "RenderingDevice",
+      "own_methods": 136,
+      "own_properties": 0,
+      "own_signals": 0,
+      "parent": "Object"
+    },
+    {
+      "instantiable": false,
+      "name": "RenderingServer",
+      "own_methods": 542,
+      "own_properties": 1,
+      "own_signals": 2,
+      "parent": "Object"
+    },
+    {
+      "instantiable": true,
+      "name": "ShaderMaterial",
+      "own_methods": 4,
+      "own_properties": 1,
+      "own_signals": 0,
+      "parent": "Material"
+    },
+    {
+      "instantiable": true,
+      "name": "StandardMaterial3D",
+      "own_methods": 0,
+      "own_properties": 0,
+      "own_signals": 0,
+      "parent": "BaseMaterial3D"
+    },
+    {
+      "instantiable": true,
+      "name": "WorldEnvironment",
+      "own_methods": 6,
+      "own_properties": 3,
+      "own_signals": 0,
+      "parent": "Node"
+    }
+  ],
+  "mcp_schema_bytes": 10416,
+  "mcp_schema_est_tokens": 2976,
+  "mcp_schema_sha256": "56181780980d93c3a9eedf4ee71c60b4fe23473fe427e0966978199a1f9ea240",
+  "mcp_tool_count": 23,
+  "node3d_class_count": 124,
+  "node_class_count": 289,
+  "resource_class_count": 431
+}

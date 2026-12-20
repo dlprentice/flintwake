@@ -100,8 +100,10 @@ enum SkyUniformLocation {
 };
 
 struct RenderDataGLES3 {
+	RenderDataGLES3() = default;
 	Ref<RenderSceneBuffersGLES3> render_buffers;
 	bool transparent_bg = false;
+	bool directional_shadows_enabled = true;
 	Rect2i render_region;
 
 	Transform3D cam_transform;

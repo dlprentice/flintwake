@@ -1468,14 +1468,31 @@ void main() {
 #ifndef MODE_RENDER_DEPTH
 
 #ifndef FOG_DISABLED
-#ifndef CUSTOM_FOG_USED
+#if !defined(CUSTOM_FOG_USED) || defined(FOG_BLEND_USED)
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
+#ifdef CUSTOM_FOG_USED
+	vec4 custom_fog = vec4(fog);
+	custom_fog.a = clamp(custom_fog.a, 0.0, 1.0);
+	fog = hvec4(0.0);
+#endif
 
 	if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 		fog = fog_process(vertex);
 	}
 
-#endif //!CUSTOM_FOG_USED
+#ifdef CUSTOM_FOG_USED
+	// Compose custom FOG behind env depth fog in straight-alpha space using full precision.
+	vec4 env_fog = vec4(fog);
+	float out_a = env_fog.a + custom_fog.a * (1.0 - env_fog.a);
+	if (out_a > 1e-4) {
+		fog.rgb = hvec3((env_fog.rgb * env_fog.a + custom_fog.rgb * custom_fog.a * (1.0 - env_fog.a)) / out_a);
+	} else {
+		fog.rgb = hvec3(0.0);
+	}
+	fog.a = half(out_a);
+#endif
+
+#endif //!CUSTOM_FOG_USED || FOG_BLEND_USED
 
 #endif //!FOG_DISABLED
 #endif //!MODE_RENDER_DEPTH

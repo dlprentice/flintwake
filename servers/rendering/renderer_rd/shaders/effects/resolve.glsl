@@ -9,6 +9,10 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #ifdef MODE_RESOLVE_DEPTH
 layout(set = 0, binding = 0) uniform sampler2DMS source_depth;
 layout(r32f, set = 1, binding = 0) uniform restrict writeonly image2D dest_depth;
+#ifdef RESOLVE_VELOCITY
+layout(set = 0, binding = 1) uniform sampler2DMS source_velocity;
+layout(rg16f, set = 1, binding = 1) uniform restrict writeonly image2D dest_velocity;
+#endif
 #endif
 
 #ifdef MODE_RESOLVE_GI
@@ -41,12 +45,28 @@ void main() {
 
 #ifdef MODE_RESOLVE_DEPTH
 
+#ifdef RESOLVE_VELOCITY
+	// A static sample contains (-1, -1), which must never be averaged
+	// with a moving silhouette. Select the same nearest Reverse-Z sample.
+	int nearest = 0;
+	float depth = texelFetch(source_depth, pos, 0).r;
+	for (int i = 1; i < params.sample_count; i++) {
+		float candidate = texelFetch(source_depth, pos, i).r;
+		if (candidate > depth) {
+			nearest = i;
+			depth = candidate;
+		}
+	}
+	imageStore(dest_depth, pos, vec4(depth));
+	imageStore(dest_velocity, pos, texelFetch(source_velocity, pos, nearest));
+#else
 	float depth_avg = 0.0;
 	for (int i = 0; i < params.sample_count; i++) {
 		depth_avg += texelFetch(source_depth, pos, i).r;
 	}
 	depth_avg /= float(params.sample_count);
 	imageStore(dest_depth, pos, vec4(depth_avg));
+#endif
 
 #endif
 

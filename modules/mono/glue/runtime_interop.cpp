@@ -41,6 +41,7 @@
 #include "core/core_bind.h"
 #include "core/debugger/engine_debugger.h"
 #include "core/debugger/script_debugger.h"
+#include "core/error/error_pipe.h"
 #include "core/io/compression.h"
 #include "core/io/marshalls.h"
 #include "core/io/resource_loader.h"
@@ -53,6 +54,76 @@
 #ifdef TOOLS_ENABLED
 #include "editor/file_system/editor_file_system.h"
 #endif
+
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <thread>
+
+namespace {
+constexpr uint32_t TEARDOWN_SHUTDOWN_BIT = 0x80000000u;
+std::atomic<uint32_t> g_interop_gate{ 0 };
+std::atomic<uint64_t> g_late_finalizer_count{ 0 };
+
+class TeardownGateScope {
+	bool admitted = false;
+
+public:
+	TeardownGateScope() {
+		uint32_t cur = g_interop_gate.load(std::memory_order_acquire);
+		while (true) {
+			if ((cur & TEARDOWN_SHUTDOWN_BIT) != 0) {
+				g_late_finalizer_count.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			if (g_interop_gate.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+				admitted = true;
+				return;
+			}
+		}
+	}
+
+	~TeardownGateScope() {
+		if (admitted) {
+			g_interop_gate.fetch_sub(1, std::memory_order_release);
+		}
+	}
+
+	bool is_admitted() const { return admitted; }
+};
+} // namespace
+
+namespace godotsharp {
+void set_runtime_shutting_down(bool p_shutting_down) {
+	if (!p_shutting_down) {
+		g_late_finalizer_count.store(0, std::memory_order_relaxed);
+		g_interop_gate.fetch_and(~TEARDOWN_SHUTDOWN_BIT, std::memory_order_release);
+	} else {
+		g_interop_gate.fetch_or(TEARDOWN_SHUTDOWN_BIT, std::memory_order_seq_cst);
+	}
+}
+
+bool begin_shutdown_and_wait(uint32_t p_timeout_ms) {
+	g_interop_gate.fetch_or(TEARDOWN_SHUTDOWN_BIT, std::memory_order_seq_cst);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(p_timeout_ms);
+	while ((g_interop_gate.load(std::memory_order_acquire) & ~TEARDOWN_SHUTDOWN_BIT) != 0) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	return true;
+}
+
+bool is_runtime_shutting_down() {
+	return (g_interop_gate.load(std::memory_order_acquire) & TEARDOWN_SHUTDOWN_BIT) != 0;
+}
+
+uint64_t get_late_finalizer_count() {
+	return g_late_finalizer_count.load(std::memory_order_relaxed);
+}
+} // namespace godotsharp
 
 #ifdef __cplusplus
 extern "C" {
@@ -94,6 +165,10 @@ int64_t godotsharp_stack_info_vector_resize(
 
 void godotsharp_stack_info_vector_destroy(
 		Vector<ScriptLanguage::StackInfo> *p_stack_info_vector) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_stack_info_vector->~Vector();
 }
 
@@ -110,6 +185,10 @@ bool godotsharp_internal_script_debugger_is_active() {
 }
 
 GCHandleIntPtr godotsharp_internal_object_get_associated_gchandle(Object *p_ptr) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return { nullptr };
+	}
 #ifdef DEBUG_ENABLED
 	CRASH_COND(p_ptr == nullptr);
 #endif
@@ -138,6 +217,10 @@ GCHandleIntPtr godotsharp_internal_object_get_associated_gchandle(Object *p_ptr)
 }
 
 void godotsharp_internal_object_disposed(Object *p_ptr, GCHandleIntPtr p_gchandle_to_free) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 #ifdef DEBUG_ENABLED
 	CRASH_COND(p_ptr == nullptr);
 #endif
@@ -166,6 +249,10 @@ void godotsharp_internal_object_disposed(Object *p_ptr, GCHandleIntPtr p_gchandl
 }
 
 void godotsharp_internal_refcounted_disposed(Object *p_ptr, GCHandleIntPtr p_gchandle_to_free, bool p_is_finalizer) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 #ifdef DEBUG_ENABLED
 	CRASH_COND(p_ptr == nullptr);
 	// This is only called with RefCounted derived classes
@@ -380,6 +467,10 @@ void godotsharp_ref_new_from_ref_counted_ptr(Ref<RefCounted> *r_dest, RefCounted
 }
 
 void godotsharp_ref_destroy(Ref<RefCounted> *p_instance) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_instance->~Ref();
 }
 
@@ -984,74 +1075,146 @@ void godotsharp_dictionary_new_copy(Dictionary *r_dest, const Dictionary *p_src)
 // destroy functions
 
 void godotsharp_packed_byte_array_destroy(PackedByteArray *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedByteArray();
 }
 
 void godotsharp_packed_int32_array_destroy(PackedInt32Array *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedInt32Array();
 }
 
 void godotsharp_packed_int64_array_destroy(PackedInt64Array *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedInt64Array();
 }
 
 void godotsharp_packed_float32_array_destroy(PackedFloat32Array *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedFloat32Array();
 }
 
 void godotsharp_packed_float64_array_destroy(PackedFloat64Array *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedFloat64Array();
 }
 
 void godotsharp_packed_string_array_destroy(PackedStringArray *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedStringArray();
 }
 
 void godotsharp_packed_vector2_array_destroy(PackedVector2Array *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedVector2Array();
 }
 
 void godotsharp_packed_vector3_array_destroy(PackedVector3Array *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedVector3Array();
 }
 
 void godotsharp_packed_vector4_array_destroy(PackedVector4Array *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedVector4Array();
 }
 
 void godotsharp_packed_color_array_destroy(PackedColorArray *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~PackedColorArray();
 }
 
 void godotsharp_variant_destroy(Variant *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~Variant();
 }
 
 void godotsharp_string_destroy(String *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~String();
 }
 
 void godotsharp_string_name_destroy(StringName *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~StringName();
 }
 
 void godotsharp_node_path_destroy(NodePath *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~NodePath();
 }
 
 void godotsharp_signal_destroy(Signal *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~Signal();
 }
 
 void godotsharp_callable_destroy(Callable *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~Callable();
 }
 
 void godotsharp_array_destroy(Array *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~Array();
 }
 
 void godotsharp_dictionary_destroy(Dictionary *p_self) {
+	TeardownGateScope gate;
+	if (!gate.is_admitted()) {
+		return;
+	}
 	p_self->~Dictionary();
 }
 

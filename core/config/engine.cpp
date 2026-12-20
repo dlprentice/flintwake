@@ -287,6 +287,26 @@ bool Engine::is_validation_layers_enabled() const {
 	return use_validation_layers;
 }
 
+bool Engine::is_validation_sync_enabled() const {
+	return use_validation_sync;
+}
+
+bool Engine::is_syncval_canary_enabled() const {
+	return run_syncval_canary;
+}
+
+bool Engine::is_pso_telemetry_enabled() const {
+	return pso_telemetry_enabled;
+}
+
+uint64_t Engine::get_pso_telemetry_min_usec() const {
+	return pso_telemetry_min_usec;
+}
+
+bool Engine::is_lifetime_strict_enabled() const {
+	return lifetime_strict;
+}
+
 bool Engine::is_generate_spirv_debug_info_enabled() const {
 	return generate_spirv_debug_info;
 }

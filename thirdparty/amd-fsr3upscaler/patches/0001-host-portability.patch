@@ -1,0 +1,91 @@
+diff --git a/thirdparty/amd-fsr3upscaler/include/FidelityFX/host/ffx_types.h b/thirdparty/amd-fsr3upscaler/include/FidelityFX/host/ffx_types.h
+index ca9bc37913..6104337a62 100644
+--- a/thirdparty/amd-fsr3upscaler/include/FidelityFX/host/ffx_types.h
++++ b/thirdparty/amd-fsr3upscaler/include/FidelityFX/host/ffx_types.h
+@@ -82,12 +82,14 @@
+ /// Maximum supported number of simultaneously bound SRVs.
+ ///
+ /// @ingroup Defines
+-#define FFX_MAX_NUM_SRVS            64
++// Flintwake: this upscaler-only backend needs fewer than 16 of each.
++// Keep the private context within the SDK allocation on wchar_t=4 hosts.
++#define FFX_MAX_NUM_SRVS            16
+
+ /// Maximum supported number of simultaneously bound UAVs.
+ ///
+ /// @ingroup Defines
+-#define FFX_MAX_NUM_UAVS            64
++#define FFX_MAX_NUM_UAVS            16
+
+ /// Maximum number of constant buffers bound.
+ ///
+diff --git a/thirdparty/amd-fsr3upscaler/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp b/thirdparty/amd-fsr3upscaler/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp
+index b5f1f7477f..38e9ad9ee9 100644
+--- a/thirdparty/amd-fsr3upscaler/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp
++++ b/thirdparty/amd-fsr3upscaler/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp
+@@ -26,6 +26,20 @@
+ #include <cfloat>       // for FLT_EPSILON
+ #include <FidelityFX/host/ffx_fsr3upscaler.h>
+
++// Flintwake: the SDK uses the MSVC array overloads even on Unix.
++#include <cwchar>
++#ifndef _countof
++#define _countof(array) (sizeof(array) / sizeof((array)[0]))
++#endif
++#ifndef _MSC_VER
++template <size_t N>
++static void wcscpy_s(wchar_t (&dst)[N], const wchar_t* src)
++{
++    std::wcsncpy(dst, src, N - 1);
++    dst[N - 1] = L'\0';
++}
++#endif
++
+ #define FFX_CPU
+
+ #ifdef __clang__
+@@ -163,7 +177,7 @@ typedef union Fsr3UpscalerSecondaryUnion {
+ // Lanczos
+ static float lanczos2(float value)
+ {
+-    return abs(value) < FFX_EPSILON ? 1.f : (sinf(FFX_PI * value) / (FFX_PI * value)) * (sinf(0.5f * FFX_PI * value) / (0.5f * FFX_PI * value));
++    return std::abs(value) < FFX_EPSILON ? 1.f : (sinf(FFX_PI * value) / (FFX_PI * value)) * (sinf(0.5f * FFX_PI * value) / (0.5f * FFX_PI * value));
+ }
+
+ // Calculate halton number for index and base.
+@@ -551,6 +565,10 @@ static FfxErrorCode fsr3upscalerCreate(FfxFsr3UpscalerContext_Private* context,
+     uint32_t atomicInitData = 0U;
+     float defaultExposure[] = { 0.0f, 0.0f };
+
++    // SPD writes a complete 32x32 mip-0 block per 64x64 source tile.
++    // Pad only the pyramid. Sampling and dispatch retain the logical render size.
++    const FfxDimensions2D spdSize = { ((contextDescription->maxRenderSize.width + 63) / 64) * 32,
++                                      ((contextDescription->maxRenderSize.height + 63) / 64) * 32 };
+     const FfxDimensions2D maxRenderSizeDiv2 = { contextDescription->maxRenderSize.width / 2, contextDescription->maxRenderSize.height / 2 };
+
+     // declare internal resources needed
+@@ -584,7 +602,7 @@ static FfxErrorCode fsr3upscalerCreate(FfxFsr3UpscalerContext_Private* context,
+             FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT, contextDescription->maxUpscaleSize.width, contextDescription->maxUpscaleSize.height, 1, FFX_RESOURCE_FLAGS_NONE, {FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED} },
+
+         {   FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_SPD_MIPS, L"FSR3UPSCALER_SpdMips", FFX_RESOURCE_TYPE_TEXTURE2D, FFX_RESOURCE_USAGE_UAV,
+-            FFX_SURFACE_FORMAT_R16G16_FLOAT, maxRenderSizeDiv2.width, maxRenderSizeDiv2.height, 0, FFX_RESOURCE_FLAGS_ALIASABLE, {FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED} },
++            FFX_SURFACE_FORMAT_R16G16_FLOAT, spdSize.width, spdSize.height, 0, FFX_RESOURCE_FLAGS_ALIASABLE, {FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED} },
+
+         {   FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_FARTHEST_DEPTH_MIP1, L"FSR3UPSCALER_FarthestDepthMip1", FFX_RESOURCE_TYPE_TEXTURE2D, FFX_RESOURCE_USAGE_UAV,
+             FFX_SURFACE_FORMAT_R16_FLOAT, maxRenderSizeDiv2.width, maxRenderSizeDiv2.height, 1, FFX_RESOURCE_FLAGS_ALIASABLE, {FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED} },
+@@ -975,6 +993,15 @@ static FfxErrorCode fsr3upscalerDispatch(FfxFsr3UpscalerContext_Private* context
+         context->constants.upscaleSize[1] = params->upscaleSize.height;
+     }
+
++    // The first dispatch must not normalize UVs by a zero previous size.
++    if (resetAccumulation) {
++        for (int i = 0; i < 2; ++i) {
++            context->constants.previousFrameRenderSize[i] = context->constants.renderSize[i];
++            context->constants.previousFrameUpscaleSize[i] = context->constants.upscaleSize[i];
++            context->constants.previousFrameJitterOffset[i] = context->constants.jitterOffset[i];
++        }
++    }
++
+     // To be updated if resource is larger than the actual image size
+     context->constants.downscaleFactor[0]       = float(context->constants.renderSize[0]) / context->constants.upscaleSize[0];
+     context->constants.downscaleFactor[1]       = float(context->constants.renderSize[1]) / context->constants.upscaleSize[1];

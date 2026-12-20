@@ -83,8 +83,10 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
 	uses_z_clip_scale = false;
+	apex_vertex_incompatible = false;
 
 	int depth_drawi = DEPTH_DRAW_OPAQUE;
+	bool depth_test_always = false;
 
 	int stencil_readi = 0;
 	int stencil_writei = 0;
@@ -112,6 +114,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	actions.render_mode_values["depth_test_disabled"] = Pair<int *, int>(&depth_test_disabledi, 1);
 	actions.render_mode_values["depth_test_inverted"] = Pair<int *, int>(&depth_test_invertedi, 1);
+	actions.render_mode_flags["depth_test_always"] = &depth_test_always;
 
 	actions.render_mode_values["cull_disabled"] = Pair<int *, int>(&cull_modei, RSE::CULL_MODE_DISABLED);
 	actions.render_mode_values["cull_front"] = Pair<int *, int>(&cull_modei, RSE::CULL_MODE_FRONT);
@@ -146,6 +149,11 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["BINORMAL"] = &uses_tangent;
 	actions.usage_flag_pointers["ANISOTROPY"] = &uses_tangent;
 	actions.usage_flag_pointers["ANISOTROPY_FLOW"] = &uses_tangent;
+
+	bool apex_uses_vertex_id = false;
+	bool apex_uses_instance_id = false;
+	actions.usage_flag_pointers["VERTEX_ID"] = &apex_uses_vertex_id;
+	actions.usage_flag_pointers["INSTANCE_ID"] = &apex_uses_instance_id;
 
 	actions.write_flag_pointers["MODELVIEW_MATRIX"] = &writes_modelview_or_projection;
 	actions.write_flag_pointers["PROJECTION_MATRIX"] = &writes_modelview_or_projection;
@@ -195,7 +203,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	} else if (depth_test_invertedi) {
 		depth_test = DEPTH_TEST_ENABLED_INVERTED;
 	} else {
-		depth_test = DEPTH_TEST_ENABLED;
+		depth_test = depth_test_always ? DEPTH_TEST_ALWAYS : DEPTH_TEST_ENABLED;
 	}
 	cull_mode = RSE::CullMode(cull_modei);
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
@@ -213,6 +221,29 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	stencil_flags = stencil_readi | stencil_writei | stencil_write_depth_faili;
 	stencil_compare = StencilCompare(stencil_comparei);
 	stencil_reference = stencil_referencei;
+
+	// Mark shaders requiring vertex attributes/semantics outside Apex's 32B packed vertex layout.
+	apex_vertex_incompatible = apex_uses_vertex_id || apex_uses_instance_id;
+	if (!apex_vertex_incompatible) {
+		for (int i = 0; i < gen_code.defines.size(); i++) {
+			const Vector<String> lines = gen_code.defines[i].split("\n");
+			for (int li = 0; li < lines.size(); li++) {
+				const String dt = lines[li].strip_edges();
+				if (dt == "#define UV2_USED" ||
+						dt == "#define CUSTOM0_USED" || dt == "#define CUSTOM1_USED" ||
+						dt == "#define CUSTOM2_USED" || dt == "#define CUSTOM3_USED" ||
+						dt == "#define BONES_USED" || dt == "#define WEIGHTS_USED" ||
+						dt == "#define SKIP_TRANSFORM_USED" || dt == "#define ENABLE_INSTANCE_CUSTOM" ||
+						dt == "#define USE_PARTICLE_TRAILS" || dt == "#define OVERRIDE_POSITION") {
+					apex_vertex_incompatible = true;
+					break;
+				}
+			}
+			if (apex_vertex_incompatible) {
+				break;
+			}
+		}
+	}
 
 #if 0
 	print_line("**compiling shader:");
@@ -252,6 +283,9 @@ bool SceneShaderForwardClustered::ShaderData::is_animated() const {
 }
 
 bool SceneShaderForwardClustered::ShaderData::casts_shadows() const {
+	if (depth_test == DEPTH_TEST_ALWAYS) {
+		return false;
+	}
 	bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
 	bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing)) || has_read_screen_alpha;
 	bool has_alpha = has_base_alpha || uses_blend_alpha;
@@ -275,7 +309,32 @@ Pair<ShaderRD *, RID> SceneShaderForwardClustered::ShaderData::get_native_shader
 	}
 }
 
-uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const {
+uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader, bool p_apex_vertex_pulling) const {
+	if (p_apex_vertex_pulling) {
+		switch (p_pipeline_version) {
+			case PIPELINE_VERSION_DEPTH_PASS:
+				return ShaderVersion::SHADER_VERSION_APEX_DEPTH_PASS;
+			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS:
+				return ShaderVersion::SHADER_VERSION_APEX_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS;
+			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI:
+				return ShaderVersion::SHADER_VERSION_APEX_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI;
+			case PIPELINE_VERSION_COLOR_PASS: {
+				const bool sep_spec = (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR) != 0;
+				const bool motion = (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) != 0;
+				if (sep_spec && motion) {
+					return ShaderVersion::SHADER_VERSION_APEX_COLOR_PASS_SEPARATE_SPECULAR_MOTION_VECTORS;
+				} else if (motion) {
+					return ShaderVersion::SHADER_VERSION_APEX_COLOR_PASS_MOTION_VECTORS;
+				} else if (sep_spec) {
+					return ShaderVersion::SHADER_VERSION_APEX_COLOR_PASS_SEPARATE_SPECULAR;
+				}
+				return ShaderVersion::SHADER_VERSION_APEX_COLOR_PASS;
+			}
+			default:
+				DEV_ASSERT(false && "Unsupported pipeline version for Apex vertex pulling.");
+				return ShaderVersion::SHADER_VERSION_APEX_COLOR_PASS;
+		}
+	}
 	uint32_t ubershader_base = p_ubershader ? ShaderVersion::SHADER_VERSION_COLOR_PASS : 0;
 	switch (p_pipeline_version) {
 		case PIPELINE_VERSION_DEPTH_PASS:
@@ -480,6 +539,12 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 		}
 	}
 
+	if (depth_test == DEPTH_TEST_ALWAYS && p_pipeline_key.version == PIPELINE_VERSION_COLOR_PASS) {
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
+		depth_stencil_state.enable_depth_write = depth_draw == DEPTH_DRAW_ALWAYS || (depth_draw == DEPTH_DRAW_OPAQUE && !uses_alpha_pass(true) && !p_pipeline_key.forced_transparent);
+	}
+
 	// Convert the specialization from the key to pipeline specialization constants.
 	Vector<RD::PipelineSpecializationConstant> specialization_constants;
 	RD::PipelineSpecializationConstant sc;
@@ -499,7 +564,7 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	specialization_constants.push_back(sc);
 
-	RID shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.color_pass_flags, p_pipeline_key.ubershader);
+	RID shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.color_pass_flags, p_pipeline_key.ubershader, p_pipeline_key.apex_vertex_pulling != 0);
 	ERR_FAIL_COND(shader_rid.is_null());
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, 0, specialization_constants);
@@ -533,8 +598,8 @@ void SceneShaderForwardClustered::ShaderData::_clear_vertex_input_mask_cache() {
 	}
 }
 
-RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const {
-	return _get_shader_variant(_get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader));
+RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader, bool p_apex_vertex_pulling) const {
+	return _get_shader_variant(_get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader, p_apex_vertex_pulling));
 }
 
 uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) {
@@ -689,6 +754,15 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 
 			shader_versions.push_back(ShaderRD::VariantDefine(group, version, false));
 		}
+
+		// Opt-in Apex vertex-pulling variants (SHADER_GROUP_APEX is disabled unless Apex is activated).
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_APEX, "\n#define APEX_VERTEX_PULLING\n#define MODE_RENDER_DEPTH\n", false));
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_APEX, "\n#define APEX_VERTEX_PULLING\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n", false));
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_APEX, "\n#define APEX_VERTEX_PULLING\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n", false));
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_APEX, "\n#define APEX_VERTEX_PULLING\n", false));
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_APEX, "\n#define APEX_VERTEX_PULLING\n#define MODE_SEPARATE_SPECULAR\n", false));
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_APEX, "\n#define APEX_VERTEX_PULLING\n#define MOTION_VECTORS\n", false));
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_APEX, "\n#define APEX_VERTEX_PULLING\n#define MODE_SEPARATE_SPECULAR\n#define MOTION_VECTORS\n", false));
 
 		Vector<uint64_t> dynamic_buffers;
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderForwardClustered::RENDER_PASS_UNIFORM_SET, 2));
@@ -879,6 +953,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.render_mode_defines["depth_draw_never"] = "#define DEPTH_DRAW_NEVER_USED\n";
 		actions.render_mode_defines["depth_draw_always"] = "#define DEPTH_DRAW_ALWAYS_USED\n";
 		actions.render_mode_defines["depth_test_disabled"] = "#define DEPTH_TEST_DISABLED_USED\n";
+		actions.render_mode_defines["depth_test_always"] = "#define DEPTH_TEST_ALWAYS_USED\n";
 		actions.stencil_mode_defines["write"] = "#define STENCIL_WRITE_USED\n";
 		actions.stencil_mode_defines["write_depth_fail"] = "#define STENCIL_WRITE_USED\n";
 
@@ -910,6 +985,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 
 		actions.render_mode_defines["debug_shadow_splits"] = "#define DEBUG_DRAW_PSSM_SPLITS\n";
 		actions.render_mode_defines["fog_disabled"] = "#define FOG_DISABLED\n";
+		actions.render_mode_defines["fog_blend"] = "#define FOG_BLEND_USED\n";
 
 		actions.render_mode_defines["specular_occlusion_disabled"] = "#define SPECULAR_OCCLUSION_DISABLED\n";
 
@@ -1047,6 +1123,10 @@ void SceneShaderForwardClustered::enable_advanced_shader_group(bool p_needs_mult
 	shader.enable_group(SHADER_GROUP_ADVANCED);
 }
 
+void SceneShaderForwardClustered::enable_apex_shader_group() {
+	shader.enable_group(SHADER_GROUP_APEX);
+}
+
 bool SceneShaderForwardClustered::is_multiview_shader_group_enabled() const {
 	return shader.is_group_enabled(SHADER_GROUP_MULTIVIEW);
 }
@@ -1057,6 +1137,10 @@ bool SceneShaderForwardClustered::is_advanced_shader_group_enabled(bool p_multiv
 	} else {
 		return shader.is_group_enabled(SHADER_GROUP_ADVANCED);
 	}
+}
+
+bool SceneShaderForwardClustered::is_apex_shader_group_enabled() const {
+	return shader.is_group_enabled(SHADER_GROUP_APEX);
 }
 
 uint32_t SceneShaderForwardClustered::get_pipeline_compilations(RSE::PipelineSource p_source) {
@@ -1082,4 +1166,20 @@ RID SceneShaderForwardClustered::get_default_shader_rd(bool p_is_multiview) {
 	}
 
 	return shader_rd;
+}
+
+RID SceneShaderForwardClustered::get_apex_default_shader_rd() {
+	if (default_apex_shader_rd.is_null()) {
+		if (!is_apex_shader_group_enabled()) {
+			enable_apex_shader_group();
+		}
+		RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+		ERR_FAIL_NULL_V(material_storage, RID());
+		ERR_FAIL_COND_V(!default_material.is_valid(), RID());
+		MaterialData *md = static_cast<MaterialData *>(material_storage->material_get_data(default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
+		if (md && md->shader_data) {
+			default_apex_shader_rd = md->shader_data->get_shader_variant(PIPELINE_VERSION_COLOR_PASS, 0, false, true);
+		}
+	}
+	return default_apex_shader_rd;
 }

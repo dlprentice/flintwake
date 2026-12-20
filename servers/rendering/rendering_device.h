@@ -44,6 +44,9 @@
 #include "servers/rendering/rendering_device_driver.h"
 #include "servers/rendering/rendering_device_enums.h"
 #include "servers/rendering/rendering_device_graph.h"
+#include "servers/rendering/rendering_device_memory_budget.h"
+
+#include <atomic>
 
 class RDTextureFormat;
 class RDTextureView;
@@ -1865,6 +1868,7 @@ private:
 		TightLocalVector<uint64_t> timestamp_result_values;
 		uint32_t timestamp_result_count = 0;
 		uint64_t index = 0;
+		uint64_t pending_disposal_bytes = 0;
 	};
 
 	uint32_t max_timestamp_query_elements = 0;
@@ -1884,10 +1888,20 @@ public:
 	bool has_pending_resources_for_processing() const { return frames_pending_resources_for_processing != 0u; }
 
 private:
-	void _free_pending_resources(int p_frame);
+	void _free_pending_resources(int p_frame, bool p_count_frame_rotation = true);
 
 	SafeNumeric<uint64_t> texture_memory;
 	SafeNumeric<uint64_t> buffer_memory;
+	SafeNumeric<uint64_t> pending_free_bytes;
+	RenderingDeviceMemoryBudget memory_budget;
+	std::atomic<uint64_t> streamed_texture_bytes{ 0 };
+	bool oom_recovery_active = false;
+	bool in_frame_recording = false;
+
+	void _configure_memory_budget_from_settings();
+	void _update_memory_budget(bool p_force_refresh = false);
+	bool _try_recover_from_oom(const char *p_kind, uint64_t p_requested_bytes);
+	void _record_pending_disposal(uint64_t p_bytes);
 
 protected:
 	void execute_chained_cmds(bool p_present_swap_chain,
@@ -1955,6 +1969,13 @@ public:
 	};
 
 	uint64_t get_memory_usage(MemoryType p_type) const;
+
+	// Internal Flintwake VRAM budget & adaptive residency API (not bound in ClassDB).
+	FlintwakeMemoryBudgetStatus get_memory_budget_status() const;
+	void refresh_memory_budget_on_render_thread();
+	void set_vram_pressure_callback(RenderingDeviceMemoryBudget::PressureCallback p_callback, void *p_userdata);
+	void set_streamed_texture_bytes(uint64_t p_bytes);
+	bool get_pso_telemetry_stats(FlintwakePsoTelemetryStats &r_stats) const;
 
 	RenderingDevice *create_local_device();
 

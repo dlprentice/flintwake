@@ -203,6 +203,11 @@ Comment: AMD FidelityFX Super Resolution 2
 Copyright: 2022-2023, Advanced Micro Devices, Inc.
 License: Expat
 
+Files: thirdparty/amd-fsr3upscaler/*
+Comment: AMD FidelityFX Super Resolution 3.1.4 Upscaler (FidelityFX-SDK v1.1.4)
+Copyright: 2024, Advanced Micro Devices, Inc.
+License: Expat
+
 Files: thirdparty/angle/*
 Comment: ANGLE
 Copyright: 2018, The ANGLE Project Authors.
@@ -688,6 +693,11 @@ License: Zlib
 Files: thirdparty/zstd/*
 Comment: Zstandard
 Copyright: Meta Platforms, Inc. and affiliates.
+License: BSD-3-clause
+
+Files: thirdparty/flip/*
+Comment: NVlabs FLIP
+Copyright: 2020-2025, NVIDIA CORPORATION & AFFILIATES
 License: BSD-3-clause
 
 

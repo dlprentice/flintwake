@@ -408,9 +408,11 @@ half sample_omni_pcf_shadow(texture2D shadow, float blur_scale, vec2 coord, vec4
 }
 
 half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_scale, float taa_frame_count) {
-	//find blocker
-	float blocker_count = 0.0;
-	float blocker_average = 0.0;
+	// The Vogel disk has an empty center hole where thin nearby blockers (twigs, wires)
+	// can slip past all ring taps. Include the direct center ray in the blocker search.
+	float at_center = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), pssm_coord.xy, 0.0).r;
+	float blocker_count = float(at_center > pssm_coord.z);
+	float blocker_average = at_center * blocker_count;
 
 	mat2 disk_rotation;
 	{

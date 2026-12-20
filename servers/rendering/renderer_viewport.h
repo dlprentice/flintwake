@@ -117,6 +117,8 @@ public:
 
 		bool transparent_bg = false;
 		bool use_hdr_2d = false;
+		bool raw_display_bypass = false;
+		bool directional_shadows_enabled = true;
 		float window_output_max_value = 1.0;
 
 		uint32_t canvas_cull_mask = 0xffffffff;
@@ -243,6 +245,7 @@ public:
 	void viewport_set_vflip(RID p_viewport, bool p_enable);
 
 	void viewport_set_clear_mode(RID p_viewport, RSE::ViewportClearMode p_clear_mode);
+	RSE::ViewportClearMode viewport_get_clear_mode(RID p_viewport) const;
 
 	RID viewport_get_render_target(RID p_viewport) const;
 	RID viewport_get_texture(RID p_viewport) const;
@@ -266,6 +269,16 @@ public:
 	void viewport_set_use_hdr_2d(RID p_viewport, bool p_use_hdr_2d);
 
 	bool viewport_is_using_hdr_2d(RID p_viewport) const;
+
+	void viewport_set_raw_display_bypass(RID p_viewport, bool p_enabled);
+	bool viewport_is_raw_display_bypass(RID p_viewport) const;
+
+	void viewport_set_directional_shadows_enabled(RID p_viewport, bool p_enabled);
+	bool viewport_is_directional_shadows_enabled(RID p_viewport) const;
+
+	Size2i viewport_get_internal_render_size(RID p_viewport) const;
+	int viewport_get_directional_shadow_passes(RID p_viewport) const;
+	int viewport_get_positional_shadow_atlas_size(RID p_viewport) const;
 
 	void viewport_set_global_canvas_transform(RID p_viewport, const Transform2D &p_transform);
 	void viewport_set_canvas_stacking(RID p_viewport, RID p_canvas, int p_layer, int p_sublayer);

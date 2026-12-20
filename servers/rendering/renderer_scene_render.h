@@ -303,17 +303,25 @@ public:
 	};
 
 	struct CameraData {
+		RID camera;
+		RID scenario;
+
 		// flags
 		uint32_t view_count;
 		bool is_orthogonal;
 		uint32_t visible_layers;
 		bool vaspect;
+		bool custom_projection = false;
+		bool raw_display_bypass = false;
+		bool directional_shadows_enabled = true;
 
 		// Main/center projection
 		Transform3D main_transform;
 		Projection main_projection;
 
 		Transform3D view_offset[RendererSceneRender::MAX_RENDER_VIEWS];
+		// Preserve the untransformed lens for per-eye depth reconstruction.
+		Projection view_lens[RendererSceneRender::MAX_RENDER_VIEWS];
 		Projection view_projection[RendererSceneRender::MAX_RENDER_VIEWS];
 		Vector2 taa_jitter;
 		float taa_frame_count = 0.0f;

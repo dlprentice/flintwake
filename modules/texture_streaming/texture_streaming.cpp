@@ -317,6 +317,11 @@ void TextureStreaming::_stop_streaming() {
 	// Prevent the render thread callback from doing further work.
 	initialized.store(false, std::memory_order_relaxed);
 
+	if (RD::get_singleton()) {
+		RD::get_singleton()->set_vram_pressure_callback(nullptr, nullptr);
+	}
+	adaptive_budget_mb.store(UINT32_MAX, std::memory_order_relaxed);
+
 	// Disconnect the frame signal so no new feedback is submitted.
 	RenderingServer *rs = RenderingServer::get_singleton();
 	if (rs && rs->is_connected("frame_post_draw", callable_mp(this, &TextureStreaming::_feedback_frame_done_callback))) {
@@ -329,6 +334,11 @@ void TextureStreaming::_stop_streaming() {
 
 	feedback_buffer_thread.wait_to_finish();
 	texture_reload_thread.wait_to_finish();
+
+	// Reset streamed bytes only after workers have exited so they cannot republish stale totals.
+	if (RD::get_singleton()) {
+		RD::get_singleton()->set_streamed_texture_bytes(0);
+	}
 
 	// Clean up feedback buffer pool. The MaterialFeedbackBuffer destructor
 	// schedules RD resource cleanup on the render thread via call_on_render_thread.
@@ -371,6 +381,10 @@ void TextureStreaming::_render_thread_specific_initialization() {
 
 			RD::get_singleton()->set_resource_name(mb->buffer, "MaterialFeedbackBuffer_" + itos(buffer.get_id()));
 		}
+	}
+
+	if (RD::get_singleton()) {
+		RD::get_singleton()->set_vram_pressure_callback(&TextureStreaming::_on_vram_pressure, this);
 	}
 
 	// Get an initial buffer.
@@ -676,14 +690,28 @@ void TextureStreaming::_feedback_buffer_process(uint64_t p_ticks_msec) {
 	}
 
 	// Phase 2: Budget fitting - iteratively reduce textures until within memory budget.
+	// Preserve stock Godot gating for user budgets (enabled && ceiling_mb > 0 -> active; 0 = unlimited),
+	// while independently applying the adaptive VRAM cap (including 0 on CRITICAL OOM).
 	uint64_t assigned_bytes = total_requested_bytes;
-	const uint64_t budget_bytes = setting_budget_enabled ? uint64_t(_get_memory_budget_mb()) * 1024ull * 1024ull : 0;
-	if (budget_bytes > 0) {
-		// Symmetric hysteresis with a 10% total deadband.
+	const uint32_t user_override_mb = setting_budget_mb_override.load(std::memory_order_relaxed);
+	const uint32_t adaptive_mb = adaptive_budget_mb.load(std::memory_order_relaxed);
+	uint64_t budget_bytes = UINT64_MAX;
+	if (setting_budget_enabled) {
+		const uint32_t ceiling_mb = (user_override_mb != UINT32_MAX) ? user_override_mb : setting_budget_mb;
+		if (ceiling_mb > 0) {
+			budget_bytes = uint64_t(ceiling_mb) * 1024ull * 1024ull;
+		}
+	}
+	if (adaptive_mb != UINT32_MAX) {
+		const uint64_t adaptive_bytes = uint64_t(adaptive_mb) * 1024ull * 1024ull;
+		budget_bytes = MIN(budget_bytes, adaptive_bytes);
+	}
+	if (budget_bytes != UINT64_MAX) {
+		// Symmetric hysteresis with a 10% total deadband (0 bytes = force all streamed textures to max_lod).
 		const uint64_t budget_high = budget_bytes + (budget_bytes / 20); // +5% = trigger reduction
 		const uint64_t budget_low = budget_bytes - (budget_bytes / 20); // -5% = stop reduction
 
-		if (budget_bytes > 0 && assigned_bytes > budget_high) {
+		if (assigned_bytes > budget_high) {
 			// Build heap of reducible candidates.
 			reduction_heap.clear();
 			reduction_heap.reserve(fit_candidates.size());
@@ -758,17 +786,40 @@ void TextureStreaming::_feedback_buffer_process(uint64_t p_ticks_msec) {
 
 		memory += state->get_bytes_at_mip(cur);
 
-		// Queue a reload if the current mip still differs from fit_mip.
-		// Use candidate.target_mip directly — this thread is the sole writer of fit_mip.
+		// Queue a reload if the current mip still differs from fit_mip, or cancel any stale queued promotion.
 		if (cur != candidate.target_mip) {
-			uint8_t old_pending = state->pending_reload_mip.exchange(candidate.target_mip, std::memory_order_relaxed);
-			if (old_pending == INVALID_MIP) {
-				io_command_queue.push_internal("_do_texture_reload", this, &TextureStreaming::_do_texture_reload, candidate.state_rid);
+			const uint64_t now_usec = OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0;
+			const uint64_t retry_after = state->retry_after_usec.load(std::memory_order_relaxed);
+			if (retry_after == 0 || now_usec >= retry_after || candidate.target_mip > cur) {
+				uint8_t old_pending = state->pending_reload_mip.exchange(candidate.target_mip, std::memory_order_relaxed);
+				if (old_pending == INVALID_MIP) {
+					io_command_queue.push_internal("_do_texture_reload", this, &TextureStreaming::_do_texture_reload, candidate.state_rid);
+				}
 			}
+		} else {
+			state->pending_reload_mip.store(INVALID_MIP, std::memory_order_relaxed);
 		}
 	}
 
 	texture_streaming_total_memory.store(memory, std::memory_order_relaxed);
+	if (RD::get_singleton()) {
+		RD::get_singleton()->set_streamed_texture_bytes(memory);
+	}
+}
+
+void TextureStreaming::_on_vram_pressure(uint64_t p_allowed_stream_bytes, FlintwakeMemoryPressureState p_state, void *p_userdata) {
+	TextureStreaming *self = static_cast<TextureStreaming *>(p_userdata);
+	if (!self) {
+		return;
+	}
+	if (p_allowed_stream_bytes == UINT64_MAX) {
+		self->adaptive_budget_mb.store(UINT32_MAX, std::memory_order_relaxed);
+		return;
+	}
+	const uint64_t mb = p_allowed_stream_bytes / (1024ULL * 1024ULL);
+	const uint32_t clamped_mb = mb >= uint64_t(UINT32_MAX - 1) ? uint32_t(UINT32_MAX - 1) : uint32_t(mb);
+	self->adaptive_budget_mb.store(clamped_mb, std::memory_order_relaxed);
+	(void)p_state;
 }
 
 void TextureStreaming::_texture_reload_thread_func(void *p_udata) {
@@ -832,6 +883,16 @@ void TextureStreaming::_do_texture_reload(RID p_state_rid) {
 		}
 	}
 
+	// Revalidate against the latest fit_mip after any throttle sleep so a critical cap cancels stale promotions.
+	uint8_t latest_fit = state->fit_mip.load(std::memory_order_relaxed);
+	if (latest_fit != INVALID_MIP) {
+		target_mip = latest_fit;
+	}
+	current = state->current_mip.load(std::memory_order_relaxed);
+	if (state->removing.load(std::memory_order_relaxed) || target_mip == current) {
+		return;
+	}
+
 	uint8_t next_mip;
 	if (is_flushing) {
 		// During flush, jump directly to target mip level.
@@ -843,7 +904,14 @@ void TextureStreaming::_do_texture_reload(RID p_state_rid) {
 	}
 
 	// Perform the actual texture reload at the new mip level.
-	state->reload_callable.call(next_mip);
+	Variant reload_result = state->reload_callable.call(next_mip);
+	const bool reload_ok = (reload_result.get_type() != Variant::BOOL) || bool(reload_result);
+	if (!reload_ok) {
+		const uint64_t now_usec = OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0;
+		state->retry_after_usec.store(now_usec + 500000ULL, std::memory_order_relaxed);
+		return;
+	}
+	state->retry_after_usec.store(0, std::memory_order_relaxed);
 	state->current_mip.store(next_mip, std::memory_order_relaxed);
 
 	// If we haven't reached the target yet, requeue to keep stepping.

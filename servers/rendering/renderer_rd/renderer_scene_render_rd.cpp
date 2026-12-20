@@ -469,7 +469,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	can_use_effects &= _debug_draw_can_use_effects(debug_draw);
 	bool can_use_storage = _render_buffers_can_be_storage();
 
-	RSE::ViewportScaling3DMode scale_mode = rb->get_scaling_3d_mode();
+	// A previous frame can leave an upscaled texture allocated even when
+	// this frame bypassed temporal reconstruction. Scale the current input.
+	RSE::ViewportScaling3DMode scale_mode = p_render_data->scene_data->use_spatial_fallback ? RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR : rb->get_scaling_3d_mode();
 	bool use_upscaled_texture = rb->has_upscaled_texture() && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL);
 	SpatialUpscaler *spatial_upscaler = nullptr;
 	if (can_use_effects) {
@@ -482,8 +484,11 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 	}
 
-	bool use_fxaa = rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA;
-	bool use_smaa = smaa && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA;
+	const bool raw_display = texture_storage->render_target_is_raw_display_bypass(rb->get_render_target());
+	can_use_effects &= !raw_display;
+
+	bool use_fxaa = !raw_display && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA;
+	bool use_smaa = !raw_display && smaa && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA;
 	// If doing bilinear or nearest scaling + FXAA / SMAA, the framebuffer must be scaled in a framebuffer copy after AA is applied.
 	bool using_scaling_pass = spatial_upscaler || ((use_fxaa || use_smaa) && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEAREST));
 
@@ -723,7 +728,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		tonemap.use_fxaa = use_fxaa;
 		tonemap.texture_size = Vector2i(color_size.x, color_size.y);
 
-		if (p_render_data->environment.is_valid()) {
+		if (!raw_display && p_render_data->environment.is_valid()) {
 			// When we are using RGB10A2 render buffer format, our scene
 			// is limited to a maximum of 2.0. In this case we should limit
 			// the max white of tonemappers, specifically AgX which defaults
@@ -749,7 +754,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		tonemap.use_color_correction = false;
 		tonemap.use_1d_color_correction = false;
 		tonemap.color_correction_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
-		tonemap.convert_to_srgb = !using_hdr;
+		tonemap.convert_to_srgb = !using_hdr && !raw_display;
 
 		if (can_use_effects && p_render_data->environment.is_valid()) {
 			tonemap.use_bcs = environment_get_adjustments_enabled(p_render_data->environment);
@@ -788,11 +793,11 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 
 			tonemap.dest_texture_size = texture_storage->render_target_get_size(render_target);
-			tonemap.bilinear_filtering = scale_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST;
+			tonemap.bilinear_filtering = (!raw_display || color_size != target_size) && scale_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST;
 		}
 
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
-		if (rb->get_use_debanding() && !using_hdr) {
+		if (!raw_display && rb->get_use_debanding() && !using_hdr) {
 			if (use_smaa) {
 				// SMAA will apply 8-bit debanding.
 				if (!can_use_storage) {
@@ -913,6 +918,8 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 	// Seeing we don't support FSR in our mobile renderer right now target_size = internal_size...
 	Size2i target_size = rb->get_target_size();
 	bool can_use_effects = target_size.x >= 8 && target_size.y >= 8 && debug_draw == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
+	const bool raw_display = texture_storage->render_target_is_raw_display_bypass(rb->get_render_target());
+	can_use_effects &= !raw_display;
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 
@@ -920,7 +927,7 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 
 	bool using_hdr = texture_storage->render_target_is_using_hdr(rb->get_render_target());
 
-	if (p_render_data->environment.is_valid()) {
+	if (!raw_display && p_render_data->environment.is_valid()) {
 		// When we are using RGB10A2 render buffer format, our scene
 		// is limited to a maximum of 2.0. In this case we should limit
 		// the max white of tonemappers, specifically AgX which defaults
@@ -963,7 +970,7 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 	tonemap.use_color_correction = false;
 	tonemap.use_1d_color_correction = false;
 	tonemap.color_correction_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
-	tonemap.convert_to_srgb = !using_hdr;
+	tonemap.convert_to_srgb = !using_hdr && !raw_display;
 
 	if (can_use_effects && p_render_data->environment.is_valid()) {
 		tonemap.use_bcs = environment_get_adjustments_enabled(p_render_data->environment);
@@ -982,7 +989,7 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 	tonemap.luminance_multiplier = rb->get_luminance_multiplier();
 	tonemap.view_count = rb->get_view_count();
 
-	if (rb->get_use_debanding() && !using_hdr) {
+	if (!raw_display && rb->get_use_debanding() && !using_hdr) {
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_8_BIT;
 	} else {
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
@@ -1379,6 +1386,9 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		// Our first camera is used by default
 		scene_data.cam_transform = p_camera_data->main_transform;
 		scene_data.cam_projection = p_camera_data->main_projection;
+		const Projection &lens = scene_data.cam_projection;
+		scene_data.custom_nonstandard_depth = p_camera_data->custom_projection &&
+				(lens[0][2] != 0 || lens[1][2] != 0 || lens[0][3] != 0 || lens[1][3] != 0 || lens[3][3] != 0);
 		scene_data.cam_orthogonal = p_camera_data->is_orthogonal;
 		scene_data.camera_visible_layers = p_camera_data->visible_layers;
 		scene_data.taa_jitter = p_camera_data->taa_jitter;
@@ -1386,6 +1396,30 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		scene_data.main_cam_transform = p_camera_data->main_transform;
 		scene_data.flip_y = !p_reflection_probe.is_valid();
 
+		scene_data.camera_changed = p_camera_data->camera != p_prev_camera_data->camera || p_camera_data->scenario != p_prev_camera_data->scenario;
+		bool custom_matrix_cut = false;
+		if (p_camera_data->custom_projection && p_prev_camera_data->custom_projection) {
+			const Projection &a = p_camera_data->main_projection;
+			const Projection &b = p_prev_camera_data->main_projection;
+			custom_matrix_cut = Math::abs(a.get_z_near() - b.get_z_near()) > Math::abs(b.get_z_near()) * 0.25 ||
+					Math::abs(a[0][0] - b[0][0]) > Math::abs(b[0][0]) * 0.25 ||
+					Math::abs(a[1][1] - b[1][1]) > Math::abs(b[1][1]) * 0.25 ||
+					Math::abs(a[0][1] - b[0][1]) > 0.25 || Math::abs(a[1][0] - b[1][0]) > 0.25 ||
+					Math::abs(a[2][0] - b[2][0]) > 0.25 || Math::abs(a[2][1] - b[2][1]) > 0.25;
+		}
+		const bool lens_cut = p_camera_data->custom_projection != p_prev_camera_data->custom_projection ||
+				(p_camera_data->custom_projection && (scene_data.camera_changed || p_camera_data->is_orthogonal != p_prev_camera_data->is_orthogonal || custom_matrix_cut));
+		if (lens_cut || p_camera_data->raw_display_bypass != p_prev_camera_data->raw_display_bypass) {
+			scene_data.camera_changed = true;
+			if (rb->has_texture(SNAME("taa"), SNAME("history"))) {
+				rb->clear_context(SNAME("taa"));
+			}
+		}
+		if (scene_data.camera_changed) {
+			p_prev_camera_data = p_camera_data;
+		}
+		scene_data.view_lens = p_camera_data->view_lens;
+		scene_data.prev_view_lens = p_prev_camera_data->view_lens;
 		scene_data.view_count = p_camera_data->view_count;
 		for (uint32_t v = 0; v < p_camera_data->view_count; v++) {
 			scene_data.view_eye_offset[v] = p_camera_data->view_offset[v].origin;
@@ -1478,6 +1512,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		render_data.window_output_max_value = p_window_output_max_value;
 
 		render_data.render_info = r_render_info;
+		render_data.use_directional_shadows = p_camera_data->directional_shadows_enabled;
 
 		if (p_render_buffers.is_valid() && p_reflection_probe.is_null()) {
 			render_data.transparent_bg = texture_storage->render_target_get_transparent(rb->get_render_target());

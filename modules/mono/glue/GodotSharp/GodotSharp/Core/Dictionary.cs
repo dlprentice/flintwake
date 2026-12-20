@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Godot.NativeInterop;
 using System.Diagnostics;
 
@@ -22,8 +23,20 @@ namespace Godot.Collections
         IReadOnlyDictionary<Variant, Variant>,
         IDisposable
     {
-        internal godot_dictionary.movable NativeValue;
+        private godot_dictionary.movable _nativeValue;
 
+        internal ref godot_dictionary.movable NativeValue
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                    throw new ObjectDisposedException(nameof(Dictionary));
+                return ref _nativeValue;
+            }
+        }
+
+        private int _disposed;
         private WeakReference<IDisposable>? _weakReferenceToSelf;
 
         /// <summary>
@@ -31,13 +44,13 @@ namespace Godot.Collections
         /// </summary>
         public Dictionary()
         {
-            NativeValue = (godot_dictionary.movable)NativeFuncs.godotsharp_dictionary_new();
+            _nativeValue = (godot_dictionary.movable)NativeFuncs.godotsharp_dictionary_new();
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
         }
 
         private Dictionary(godot_dictionary nativeValueToOwn)
         {
-            NativeValue = (godot_dictionary.movable)(nativeValueToOwn.IsAllocated ?
+            _nativeValue = (godot_dictionary.movable)(nativeValueToOwn.IsAllocated ?
                 nativeValueToOwn :
                 NativeFuncs.godotsharp_dictionary_new());
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
@@ -63,12 +76,26 @@ namespace Godot.Collections
 
         public void Dispose(bool disposing)
         {
-            // Always dispose `NativeValue` even if disposing is true
-            NativeValue.DangerousSelfRef.Dispose();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
 
-            if (_weakReferenceToSelf != null)
+            // Always dispose `_nativeValue` even if disposing is false, unless native runtime already shut down.
+            if (DisposablesTracker.TryEnterDisposal())
             {
-                DisposablesTracker.UnregisterDisposable(_weakReferenceToSelf);
+                try
+                {
+                    _nativeValue.DangerousSelfRef.Dispose();
+                }
+                finally
+                {
+                    DisposablesTracker.ExitDisposal();
+                }
+            }
+
+            var weakRef = Interlocked.Exchange(ref _weakReferenceToSelf, null);
+            if (weakRef != null)
+            {
+                DisposablesTracker.TryUnregisterDisposable(weakRef);
             }
         }
 
@@ -490,12 +517,11 @@ namespace Godot.Collections
     /// </remarks>
     [DebuggerTypeProxy(typeof(DictionaryDebugView<,>))]
     [DebuggerDisplay("Count = {Count}")]
-    [SuppressMessage("Design", "CA1001", MessageId = "Types that own disposable fields should be disposable",
-            Justification = "Known issue. Requires explicit refcount management to not dispose untyped collections.")]
     public class Dictionary<[MustBeVariant] TKey, [MustBeVariant] TValue> :
         IDictionary<TKey, TValue>,
         IReadOnlyDictionary<TKey, TValue>,
-        IGenericGodotDictionary
+        IGenericGodotDictionary,
+        IDisposable
     {
         private static godot_variant ToVariantFunc(scoped in Dictionary<TKey, TValue> godotDictionary) =>
             VariantUtils.CreateFromDictionary(godotDictionary);
@@ -531,6 +557,8 @@ namespace Godot.Collections
         }
 
         private readonly Dictionary _underlyingDict;
+        private readonly bool _ownsUnderlying;
+        private int _disposed;
 
         Dictionary IGenericGodotDictionary.UnderlyingDictionary => _underlyingDict;
 
@@ -547,6 +575,7 @@ namespace Godot.Collections
         public Dictionary()
         {
             _underlyingDict = new Dictionary();
+            _ownsUnderlying = true;
             SetTypedForUnderlyingDictionary();
         }
 
@@ -563,10 +592,19 @@ namespace Godot.Collections
             ArgumentNullException.ThrowIfNull(dictionary);
 
             _underlyingDict = new Dictionary();
+            _ownsUnderlying = true;
             SetTypedForUnderlyingDictionary();
 
             foreach (KeyValuePair<TKey, TValue> entry in dictionary)
                 Add(entry.Key, entry.Value);
+        }
+
+        private Dictionary(Dictionary dictionary, bool ownsUnderlying)
+        {
+            ArgumentNullException.ThrowIfNull(dictionary);
+
+            _underlyingDict = dictionary;
+            _ownsUnderlying = ownsUnderlying;
         }
 
         /// <summary>
@@ -577,27 +615,46 @@ namespace Godot.Collections
         /// </exception>
         /// <param name="dictionary">The dictionary to construct from.</param>
         /// <returns>A new Godot Dictionary.</returns>
-        public Dictionary(Dictionary dictionary)
+        public Dictionary(Dictionary dictionary) : this(dictionary, ownsUnderlying: false)
         {
-            ArgumentNullException.ThrowIfNull(dictionary);
-
-            _underlyingDict = dictionary;
         }
 
         // Explicit name to make it very clear
         internal static Dictionary<TKey, TValue> CreateTakingOwnershipOfDisposableValue(
             godot_dictionary nativeValueToOwn)
-            => new Dictionary<TKey, TValue>(Dictionary.CreateTakingOwnershipOfDisposableValue(nativeValueToOwn));
+            => new Dictionary<TKey, TValue>(Dictionary.CreateTakingOwnershipOfDisposableValue(nativeValueToOwn), ownsUnderlying: true);
+
+        internal static Dictionary<TKey, TValue> CreateTakingOwnershipOfDictionary(Dictionary dictionary)
+            => new Dictionary<TKey, TValue>(dictionary, ownsUnderlying: true);
 
         /// <summary>
-        /// Converts this typed <see cref="Dictionary{TKey, TValue}"/> to an untyped <see cref="Dictionary"/>.
+        /// Disposes of this <see cref="Dictionary{TKey, TValue}"/> if it owns its underlying native <see cref="Dictionary"/>.
+        /// Borrowed wrappers created via <see cref="Dictionary{TKey, TValue}(Dictionary)"/> leave the caller's untyped dictionary intact.
+        /// </summary>
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            if (_ownsUnderlying)
+            {
+                _underlyingDict.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Converts this typed <see cref="Dictionary{TKey, TValue}"/> to an untyped <see cref="Dictionary"/>
+        /// sharing the same underlying Godot dictionary storage with an independent native handle lifetime.
         /// </summary>
         /// <param name="from">The typed dictionary to convert.</param>
-        /// <returns>A new Godot Dictionary, or <see langword="null"/> if <see paramref="from"/> was null.</returns>
+        /// <returns>A new Godot Dictionary handle, or <see langword="null"/> if <see paramref="from"/> was null.</returns>
         [return: NotNullIfNotNull("from")]
         public static explicit operator Dictionary?(Dictionary<TKey, TValue>? from)
         {
-            return from?._underlyingDict;
+            if (from is null)
+                return null;
+            return Dictionary.CreateTakingOwnershipOfDisposableValue(
+                NativeFuncs.godotsharp_dictionary_new_copy(in from._underlyingDict.NativeValue.DangerousSelfRef));
         }
 
         /// <summary>
@@ -615,7 +672,7 @@ namespace Godot.Collections
         /// <returns>A new Godot Dictionary.</returns>
         public Dictionary<TKey, TValue> Duplicate(bool deep = false)
         {
-            return new Dictionary<TKey, TValue>(_underlyingDict.Duplicate(deep));
+            return new Dictionary<TKey, TValue>(_underlyingDict.Duplicate(deep), ownsUnderlying: true);
         }
 
         /// <summary>

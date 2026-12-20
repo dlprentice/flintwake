@@ -41,6 +41,12 @@ class RenderSceneDataRD : public RenderSceneData {
 
 public:
 	bool calculate_motion_vectors = false;
+	bool camera_changed = false;
+	bool use_spatial_fallback = false;
+	bool custom_nonstandard_depth = false;
+	// Borrowed from the camera snapshots for the duration of render_scene().
+	const Projection *view_lens = nullptr;
+	const Projection *prev_view_lens = nullptr;
 
 	Transform3D cam_transform;
 	Projection cam_projection;

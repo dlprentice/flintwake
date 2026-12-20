@@ -47,6 +47,7 @@ RenderingDeviceGraph::RenderingDeviceGraph() {
 }
 
 RenderingDeviceGraph::~RenderingDeviceGraph() {
+	_clear_callback_jobs();
 }
 
 String RenderingDeviceGraph::_usage_to_string(ResourceUsage p_usage) {
@@ -598,7 +599,9 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 		bool resource_has_parent = resource_tracker->parent != nullptr;
 		ResourceTracker *search_tracker = resource_has_parent ? resource_tracker->parent : resource_tracker;
 		bool different_usage = resource_tracker->usage != new_resource_usage;
-		bool write_usage_after_write = (write_usage && search_tracker->write_command_or_list_index >= 0);
+		// Include cross-frame same-usage writes (reset_if_outdated clears write_command_or_list_index
+		// while preserving previous_frame_stages and the last frame's write usage/access).
+		bool write_usage_after_write = write_usage && (search_tracker->write_command_or_list_index >= 0 || (!search_tracker->previous_frame_stages.is_empty() && _is_write_usage(resource_tracker->usage)));
 		if (different_usage || write_usage_after_write) {
 			// A barrier must be pushed if the usage is different of it's a write usage and there was already a command that wrote to this resource previously.
 			if (resource_tracker->texture_driver_id.id != 0) {
@@ -1147,14 +1150,13 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					driver->command_copy_buffer(r_command_buffer, command_buffer_copies[j].source, buffer_update_command->destination, command_buffer_copies[j].region);
 				}
 			} break;
-			case RecordedCommand::TYPE_DRIVER_CALLBACK: {
-				const RecordedDriverCallbackCommand *driver_callback_command = reinterpret_cast<const RecordedDriverCallbackCommand *>(command);
-				driver_callback_command->callback(driver, r_command_buffer, driver_callback_command->userdata);
-			} break;
 			case RecordedCommand::TYPE_RAYTRACING_LIST: {
 				const RecordedRaytracingListCommand *raytracing_list_command = reinterpret_cast<const RecordedRaytracingListCommand *>(command);
 				_run_raytracing_list_command(r_command_buffer, raytracing_list_command->instruction_data(), raytracing_list_command->instruction_data_size);
 			} break;
+			// Native upscaler callbacks also record compute work. Apply the
+			// driver's command-buffer split before entering either path.
+			case RecordedCommand::TYPE_DRIVER_CALLBACK:
 			case RecordedCommand::TYPE_COMPUTE_LIST: {
 				if (driver_workarounds.avoid_compute_after_draw && workarounds_state.draw_list_found) {
 					// Avoid compute after draw workaround. Refer to the comment that enables this in the Vulkan driver for more information.
@@ -1176,6 +1178,11 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					driver->command_buffer_begin(r_command_buffer);
 				}
 
+				if (command->type == RecordedCommand::TYPE_DRIVER_CALLBACK) {
+					const RecordedDriverCallbackCommand *callback = reinterpret_cast<const RecordedDriverCallbackCommand *>(command);
+					callback->callback(driver, r_command_buffer, callback->userdata);
+					break;
+				}
 				const RecordedComputeListCommand *compute_list_command = reinterpret_cast<const RecordedComputeListCommand *>(command);
 				driver->command_begin_compute_pass(r_command_buffer);
 				_run_compute_list_command(r_command_buffer, compute_list_command->instruction_data(), compute_list_command->instruction_data_size);
@@ -1782,7 +1789,16 @@ void RenderingDeviceGraph::initialize(RDD *p_driver, RenderPassCreationFunction 
 	driver_textures_require_layout_transitions = driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS);
 }
 
+void RenderingDeviceGraph::_clear_callback_jobs() {
+	// A graph can be discarded without recording any of its commands.
+	for (DriverCallbackJob *job : callback_jobs) {
+		memdelete(job);
+	}
+	callback_jobs.clear();
+}
+
 void RenderingDeviceGraph::finalize() {
+	_clear_callback_jobs();
 	if (!frames.is_empty()) {
 		_wait_for_secondary_command_buffer_tasks();
 	}
@@ -1799,6 +1815,7 @@ void RenderingDeviceGraph::finalize() {
 }
 
 void RenderingDeviceGraph::begin() {
+	_clear_callback_jobs();
 	command_data.clear();
 	command_data_offsets.clear();
 	command_normalization_barriers.clear();
@@ -1969,8 +1986,14 @@ void RenderingDeviceGraph::add_driver_callback(RDD::DriverCallback p_callback, v
 	int32_t command_index;
 	RecordedDriverCallbackCommand *command = static_cast<RecordedDriverCallbackCommand *>(_allocate_command(sizeof(RecordedDriverCallbackCommand), command_index));
 	command->type = RecordedCommand::TYPE_DRIVER_CALLBACK;
+	// The graph knows the declared access masks but cannot inspect native
+	// commands. Cover all their stages for both incoming and outgoing barriers.
+	command->self_stages = RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	command->callback = p_callback;
 	command->userdata = p_userdata;
+	if (p_callback == DriverCallbackJob::invoke) {
+		callback_jobs.push_back(static_cast<DriverCallbackJob *>(p_userdata));
+	}
 	_add_command_to_graph((ResourceTracker **)p_trackers.ptr(), (ResourceUsage *)p_usages.ptr(), p_trackers.size(), command_index, command);
 }
 

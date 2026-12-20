@@ -31,6 +31,10 @@
 #include "register_types.h"
 
 #include "scene/resources/surface_tool.h"
+#if defined(FORWARD_RD_ENABLED)
+#include "apex_clusterlod_bridge.h"
+#include "servers/rendering/renderer_rd/apex/apex_cluster_cache.h"
+#endif
 
 #include <thirdparty/meshoptimizer/meshoptimizer.h>
 
@@ -48,12 +52,21 @@ void initialize_meshoptimizer_module(ModuleInitializationLevel p_level) {
 	SurfaceTool::remap_vertex_func = meshopt_remapVertexBuffer;
 	SurfaceTool::remap_index_func = meshopt_remapIndexBuffer;
 	SurfaceTool::generate_tangents_func = meshopt_generateTangents;
+#if defined(FORWARD_RD_ENABLED)
+	RendererRD::ApexClusterCache::build_dag_func.store(flintwake_apex_build_cluster_lod_dag, std::memory_order_release);
+#endif
 }
 
 void uninitialize_meshoptimizer_module(ModuleInitializationLevel p_level) {
 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
 		return;
 	}
+
+	// NOTE: Do NOT null RendererRD::ApexClusterCache::build_dag_func here.
+	// MODULE_INITIALIZATION_LEVEL_SCENE uninitialization runs before Main::cleanup()
+	// calls finalize_display() and joins ApexClusterCache worker threads. Because
+	// flintwake_apex_build_cluster_lod_dag is statically linked, keeping the pointer
+	// valid until display teardown avoids a shutdown race/SIGSEGV.
 
 	SurfaceTool::optimize_vertex_cache_func = nullptr;
 	SurfaceTool::optimize_vertex_fetch_remap_func = nullptr;

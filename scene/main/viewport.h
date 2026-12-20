@@ -91,6 +91,8 @@ public:
 
 	virtual Ref<Image> get_image() const override;
 
+	Viewport *fw_get_viewport() const { return vp; }
+
 	ViewportTexture();
 	~ViewportTexture();
 };
@@ -528,6 +530,7 @@ protected:
 	bool _is_size_allocated() const;
 
 	void _notification(int p_what);
+	void _flintwake_meta_changed(const StringName &p_name, const Variant &p_value) override;
 #if !defined(PHYSICS_2D_DISABLED) || !defined(PHYSICS_3D_DISABLED)
 	void _process_picking();
 #endif // !defined(PHYSICS_2D_DISABLED) || !defined(PHYSICS_3D_DISABLED)

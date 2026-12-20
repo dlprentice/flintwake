@@ -37,6 +37,12 @@
 #include "core/os/safe_binary_mutex.h"
 #include "core/os/thread_safe.h"
 
+#ifdef THREADS_ENABLED
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+#endif
+
 WorkerThreadPool::Task *const WorkerThreadPool::ThreadData::YIELDING = (Task *)1;
 
 HashMap<StringName, WorkerThreadPool *> WorkerThreadPool::named_pools;
@@ -52,6 +58,41 @@ WorkerThreadPool *WorkerThreadPool::singleton = nullptr;
 
 #ifdef THREADS_ENABLED
 thread_local WorkerThreadPool::UnlockableLocks WorkerThreadPool::unlockable_locks[MAX_UNLOCKABLE_LOCKS];
+
+// Tracks active low-priority task nesting depth per (pool, thread_index) so collaborative waiting
+// and _notify_threads() recognize a worker holding a low-priority slot even when nested inside a
+// high-priority task (e.g., 1-worker pool: low-prio A -> awaits high-prio B -> awaits low-prio C).
+// Uses C++ STL containers rather than Godot's Memory allocator to avoid static-teardown order issues.
+static std::mutex g_low_prio_depth_mutex;
+static std::unordered_map<const WorkerThreadPool *, std::vector<uint32_t>> g_low_prio_depth_by_pool;
+
+static void _adjust_low_prio_depth(const WorkerThreadPool *p_pool, uint32_t p_thread_index, int p_delta) {
+	std::lock_guard<std::mutex> lock(g_low_prio_depth_mutex);
+	std::vector<uint32_t> &depths = g_low_prio_depth_by_pool[p_pool];
+	if (p_thread_index >= depths.size()) {
+		depths.resize(p_thread_index + 1, 0);
+	}
+	if (p_delta > 0) {
+		depths[p_thread_index] += uint32_t(p_delta);
+	} else if (p_delta < 0 && depths[p_thread_index] >= uint32_t(-p_delta)) {
+		depths[p_thread_index] -= uint32_t(-p_delta);
+	}
+}
+
+static bool _thread_holds_low_prio_slot(const WorkerThreadPool *p_pool, uint32_t p_thread_index) {
+	std::lock_guard<std::mutex> lock(g_low_prio_depth_mutex);
+	auto it = g_low_prio_depth_by_pool.find(p_pool);
+	return it != g_low_prio_depth_by_pool.end() && p_thread_index < it->second.size() && it->second[p_thread_index] > 0;
+}
+
+static void _clear_low_prio_depths(const WorkerThreadPool *p_pool) {
+	std::lock_guard<std::mutex> lock(g_low_prio_depth_mutex);
+	g_low_prio_depth_by_pool.erase(p_pool);
+}
+#else
+static bool _thread_holds_low_prio_slot(const WorkerThreadPool *, uint32_t) {
+	return false;
+}
 #endif
 
 void WorkerThreadPool::_process_task(Task *p_task) {
@@ -79,6 +120,9 @@ void WorkerThreadPool::_process_task(Task *p_task) {
 		prev_task = curr_thread.current_task;
 		curr_thread.current_task = p_task;
 		curr_thread.has_pump_task = p_task->is_pump_task;
+		if (p_task->low_priority) {
+			_adjust_low_prio_depth(this, uint32_t(pool_thread_index), +1);
+		}
 		if (p_task->pending_notify_yield_over) {
 			curr_thread.yield_is_over = true;
 		}
@@ -156,6 +200,10 @@ void WorkerThreadPool::_process_task(Task *p_task) {
 		// Let awaiters know.
 		for (uint32_t i = 0; i < threads.size(); i++) {
 			if (threads[i].awaited_task == p_task) {
+				if (unlikely(runlevel == RUNLEVEL_PRE_EXIT_LANGUAGES && threads[i].pre_exited_languages)) {
+					threads[i].pre_exited_languages = false;
+					runlevel_data.pre_exit_languages.num_idle_threads--;
+				}
 				threads[i].cond_var.notify_one();
 				threads[i].signaled = true;
 			}
@@ -166,6 +214,7 @@ void WorkerThreadPool::_process_task(Task *p_task) {
 	{
 		curr_thread.current_task = prev_task;
 		if (low_priority) {
+			_adjust_low_prio_depth(this, uint32_t(pool_thread_index), -1);
 			low_priority_threads_used--;
 
 			if (_try_promote_low_priority_task()) {
@@ -212,6 +261,10 @@ void WorkerThreadPool::_thread_function(void *p_user) {
 				// Got a task to process! Remove it from the queue, then break into the task handling section.
 				task_to_process = thread_data->pool->task_queue.first()->self();
 				thread_data->pool->task_queue.remove(thread_data->pool->task_queue.first());
+				if (unlikely(thread_data->pool->runlevel == RUNLEVEL_PRE_EXIT_LANGUAGES && thread_data->pre_exited_languages)) {
+					thread_data->pre_exited_languages = false;
+					thread_data->pool->runlevel_data.pre_exit_languages.num_idle_threads--;
+				}
 				break;
 			}
 		}
@@ -290,7 +343,7 @@ void WorkerThreadPool::_notify_threads(const ThreadData *p_current_thread_data, 
 		}
 		if (th.current_task) {
 			// Good thread for promoting low-prio?
-			if (to_promote && th.awaited_task && th.current_task->low_priority) {
+			if (to_promote && th.awaited_task && (th.current_task->low_priority || _thread_holds_low_prio_slot(this, th.index))) {
 				if (likely(&th != p_current_thread_data)) {
 					th.cond_var.notify_one();
 				}
@@ -515,11 +568,15 @@ void WorkerThreadPool::_wait_collaboratively(ThreadData *p_caller_pool_thread, T
 			}
 
 			if (wait_is_over) {
+				if (unlikely(runlevel == RUNLEVEL_PRE_EXIT_LANGUAGES && p_caller_pool_thread->pre_exited_languages)) {
+					p_caller_pool_thread->pre_exited_languages = false;
+					runlevel_data.pre_exit_languages.num_idle_threads--;
+				}
 				if (was_signaled) {
 					// This thread was awaken for some additional reason, but it's about to exit.
 					// Let's find out what may be pending and forward the requests.
 					uint32_t to_process = task_queue.first() ? 1 : 0;
-					uint32_t to_promote = p_caller_pool_thread->current_task->low_priority && low_priority_task_queue.first() ? 1 : 0;
+					uint32_t to_promote = low_priority_task_queue.first() && (p_caller_pool_thread->current_task->low_priority || _thread_holds_low_prio_slot(this, p_caller_pool_thread->index)) ? 1 : 0;
 					if (to_process || to_promote) {
 						// This thread must be left alone since it won't loop again.
 						p_caller_pool_thread->signaled = true;
@@ -530,7 +587,7 @@ void WorkerThreadPool::_wait_collaboratively(ThreadData *p_caller_pool_thread, T
 				break;
 			}
 
-			if (p_caller_pool_thread->current_task->low_priority && low_priority_task_queue.first()) {
+			if (low_priority_task_queue.first() && (p_caller_pool_thread->current_task->low_priority || _thread_holds_low_prio_slot(this, p_caller_pool_thread->index))) {
 				if (_try_promote_low_priority_task()) {
 					_notify_threads(p_caller_pool_thread, 1, 0);
 				}
@@ -543,6 +600,10 @@ void WorkerThreadPool::_wait_collaboratively(ThreadData *p_caller_pool_thread, T
 					_notify_threads(p_caller_pool_thread, 1, 0);
 				} else {
 					task_queue.remove(task_queue.first());
+					if (unlikely(runlevel == RUNLEVEL_PRE_EXIT_LANGUAGES && p_caller_pool_thread->pre_exited_languages)) {
+						p_caller_pool_thread->pre_exited_languages = false;
+						runlevel_data.pre_exit_languages.num_idle_threads--;
+					}
 				}
 			}
 
@@ -555,6 +616,14 @@ void WorkerThreadPool::_wait_collaboratively(ThreadData *p_caller_pool_thread, T
 				relock_unlockables = true;
 
 				p_caller_pool_thread->cond_var.wait(lock);
+
+				// Revoke idle credit immediately under task_mutex BEFORE clearing awaited_task and
+				// releasing the lock for _lock_unlockable_mutexes(), so completion of awaited_task
+				// cannot race shutdown into RUNLEVEL_EXIT_LANGUAGES while this waiter is resuming.
+				if (unlikely(runlevel == RUNLEVEL_PRE_EXIT_LANGUAGES && p_caller_pool_thread->pre_exited_languages)) {
+					p_caller_pool_thread->pre_exited_languages = false;
+					runlevel_data.pre_exit_languages.num_idle_threads--;
+				}
 
 				p_caller_pool_thread->awaited_task = nullptr;
 			}
@@ -588,11 +657,22 @@ bool WorkerThreadPool::_handle_runlevel(ThreadData *p_thread_data, MutexLock<Bin
 		case RUNLEVEL_NORMAL: {
 		} break;
 		case RUNLEVEL_PRE_EXIT_LANGUAGES: {
-			if (!p_thread_data->pre_exited_languages) {
-				if (!task_queue.first() && !low_priority_task_queue.first()) {
+			if (!task_queue.first() && !low_priority_task_queue.first()) {
+				if (!p_thread_data->pre_exited_languages) {
 					p_thread_data->pre_exited_languages = true;
 					runlevel_data.pre_exit_languages.num_idle_threads++;
 					control_cond_var.notify_all();
+				}
+				// Wake any sleeping idle/awaiting threads that checked _handle_runlevel while
+				// task_queue/low_priority_task_queue were still draining and went back to sleep.
+				if (runlevel_data.pre_exit_languages.num_idle_threads < threads.size()) {
+					for (uint32_t i = 0; i < threads.size(); i++) {
+						if (&threads[i] != p_thread_data && !threads[i].pre_exited_languages &&
+								(!threads[i].current_task || threads[i].awaited_task != nullptr) && !threads[i].signaled) {
+							threads[i].cond_var.notify_one();
+							threads[i].signaled = true;
+						}
+					}
 				}
 			}
 		} break;
@@ -647,6 +727,10 @@ void WorkerThreadPool::notify_yield_over(TaskID p_task_id) {
 	}
 
 	ThreadData &td = threads[task->pool_thread_index];
+	if (unlikely(runlevel == RUNLEVEL_PRE_EXIT_LANGUAGES && td.pre_exited_languages)) {
+		td.pre_exited_languages = false;
+		runlevel_data.pre_exit_languages.num_idle_threads--;
+	}
 	td.yield_is_over = true;
 	td.signaled = true;
 	td.cond_var.notify_one();
@@ -815,7 +899,7 @@ void WorkerThreadPool::init(int p_thread_count, float p_low_priority_task_ratio)
 		p_thread_count = OS::get_singleton()->get_default_thread_pool_size();
 	}
 
-	max_low_priority_threads = CLAMP(p_thread_count * p_low_priority_task_ratio, 1, p_thread_count - 1);
+	max_low_priority_threads = CLAMP(p_thread_count * p_low_priority_task_ratio, 1, MAX(1, p_thread_count - 1));
 
 	print_verbose(vformat("WorkerThreadPool: %d threads, %d max low-priority.", p_thread_count, max_low_priority_threads));
 
@@ -841,9 +925,10 @@ void WorkerThreadPool::exit_languages_threads() {
 
 	MutexLock lock(task_mutex);
 
-	// Wait until all threads are idle.
+	// Wait until all threads are idle AND both queues are empty (a late _post_tasks()
+	// during PRE_EXIT_LANGUAGES must drain before entering RUNLEVEL_EXIT_LANGUAGES).
 	_switch_runlevel(RUNLEVEL_PRE_EXIT_LANGUAGES);
-	while (runlevel_data.pre_exit_languages.num_idle_threads != threads.size()) {
+	while (runlevel_data.pre_exit_languages.num_idle_threads != threads.size() || task_queue.first() || low_priority_task_queue.first()) {
 		control_cond_var.wait(lock);
 	}
 
@@ -874,12 +959,41 @@ void WorkerThreadPool::finish() {
 
 	{
 		MutexLock lock(task_mutex);
+		auto drain_queue = [&](SelfList<Task>::List &p_queue) {
+			while (p_queue.first()) {
+				Task *t = p_queue.first()->self();
+				p_queue.remove(p_queue.first());
+				if (t->group) {
+					Group *g = t->group;
+					const uint32_t max_users = g->tasks_used + 1;
+					if (g->finished.increment() == max_users) {
+						groups.erase(g->self);
+						group_allocator.free(g);
+					}
+					task_allocator.free(t);
+				}
+			}
+		};
+		drain_queue(task_queue);
+		drain_queue(low_priority_task_queue);
 		for (KeyValue<TaskID, Task *> &E : tasks) {
 			task_allocator.free(E.value);
 		}
+		tasks.clear();
+		for (KeyValue<GroupID, Group *> &E : groups) {
+			group_allocator.free(E.value);
+		}
+		groups.clear();
+		thread_ids.clear();
+		notify_index = 0;
+		low_priority_threads_used = 0;
+		pump_task_count = 0;
 	}
 
 	threads.clear();
+#ifdef THREADS_ENABLED
+	_clear_low_prio_depths(this);
+#endif
 }
 
 void WorkerThreadPool::_bind_methods() {

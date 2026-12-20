@@ -33,6 +33,7 @@
 #include "core/string/string_name.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/list.h"
+#include "core/templates/safe_refcount.h"
 
 class Object;
 class Dictionary;
@@ -60,6 +61,8 @@ private:
 	uint32_t _frame_delay = 0;
 	uint64_t _frame_ticks = 0;
 	double _process_step = 0;
+	SafeFlag _sim_clock_enabled;
+	SafeNumeric<uint64_t> _sim_clock_ticks_usec{ 0 };
 
 	int ips = 60;
 	int user_ips = 60;
@@ -76,6 +79,11 @@ private:
 	double _physics_interpolation_fraction = 0.0f;
 	bool abort_on_gpu_errors = false;
 	bool use_validation_layers = false;
+	bool use_validation_sync = false;
+	bool run_syncval_canary = false;
+	bool pso_telemetry_enabled = false;
+	uint64_t pso_telemetry_min_usec = 0;
+	bool lifetime_strict = false;
 	bool generate_spirv_debug_info = false;
 	bool extra_gpu_memory_tracking = false;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -83,7 +91,7 @@ private:
 #endif
 	int32_t gpu_idx = -1;
 
-	uint64_t _process_frames = 0;
+	SafeNumeric<uint64_t> _process_frames{ 0 };
 	bool _in_physics = false;
 
 	List<Singleton> singletons;
@@ -136,11 +144,15 @@ public:
 	uint64_t get_frames_drawn();
 
 	uint64_t get_physics_frames() const { return _physics_frames; }
-	uint64_t get_process_frames() const { return _process_frames; }
+	uint64_t get_process_frames() const { return _process_frames.get(); }
 	bool is_in_physics_frame() const { return _in_physics; }
 	uint64_t get_frame_ticks() const { return _frame_ticks; }
 	double get_process_step() const { return _process_step; }
 	double get_physics_interpolation_fraction() const { return _physics_interpolation_fraction; }
+	void set_sim_clock_enabled(bool p_enabled) { _sim_clock_enabled.set_to(p_enabled); }
+	bool is_sim_clock_enabled() const { return _sim_clock_enabled.is_set(); }
+	void set_sim_clock_ticks_usec(uint64_t p_ticks_usec) { _sim_clock_ticks_usec.set(p_ticks_usec); }
+	uint64_t get_sim_clock_ticks_usec() const { return _sim_clock_ticks_usec.get(); }
 
 	void set_time_scale(double p_scale);
 	double get_time_scale() const;
@@ -210,6 +222,11 @@ public:
 
 	bool is_abort_on_gpu_errors_enabled() const;
 	bool is_validation_layers_enabled() const;
+	bool is_validation_sync_enabled() const;
+	bool is_syncval_canary_enabled() const;
+	bool is_pso_telemetry_enabled() const;
+	uint64_t get_pso_telemetry_min_usec() const;
+	bool is_lifetime_strict_enabled() const;
 	bool is_generate_spirv_debug_info_enabled() const;
 	bool is_extra_gpu_memory_tracking_enabled() const;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)

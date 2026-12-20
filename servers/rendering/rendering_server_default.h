@@ -722,6 +722,7 @@ public:
 	FUNC4(camera_set_perspective, RID, float, float, float)
 	FUNC4(camera_set_orthogonal, RID, float, float, float)
 	FUNC5(camera_set_frustum, RID, float, Vector2, float, float)
+	FUNC3(camera_set_custom_projection, RID, Projection, bool)
 	FUNC3(camera_set_xr_projections, RID, TypedArray<Projection>, TypedArray<Transform3D>)
 	FUNC2(camera_set_transform, RID, const Transform3D &)
 	FUNC2(camera_set_cull_mask, RID, uint32_t)
@@ -754,6 +755,7 @@ public:
 	FUNC2(viewport_set_parent_viewport, RID, RID)
 
 	FUNC2(viewport_set_clear_mode, RID, RSE::ViewportClearMode)
+	FUNC1RC(RSE::ViewportClearMode, viewport_get_clear_mode, RID)
 
 	FUNC3(viewport_attach_to_screen, RID, const Rect2 &, int)
 	FUNC2(viewport_set_render_direct_to_screen, RID, bool)
@@ -785,6 +787,13 @@ public:
 	FUNC2(viewport_set_transparent_background, RID, bool)
 	FUNC2(viewport_set_use_hdr_2d, RID, bool)
 	FUNC1RC(bool, viewport_is_using_hdr_2d, RID)
+	FUNC2(viewport_set_raw_display_bypass, RID, bool)
+	FUNC1RC(bool, viewport_is_raw_display_bypass, RID)
+	FUNC2(viewport_set_directional_shadows_enabled, RID, bool)
+	FUNC1RC(bool, viewport_is_directional_shadows_enabled, RID)
+	FUNC1RC(Size2i, viewport_get_internal_render_size, RID)
+	FUNC1RC(int, viewport_get_directional_shadow_passes, RID)
+	FUNC1RC(int, viewport_get_positional_shadow_atlas_size, RID)
 	FUNC2(viewport_set_snap_2d_transforms_to_pixel, RID, bool)
 	FUNC2(viewport_set_snap_2d_vertices_to_pixel, RID, bool)
 

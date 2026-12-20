@@ -282,7 +282,122 @@ Transform3D Camera3D::get_camera_transform() const {
 	return _get_adjusted_camera_transform(get_global_transform());
 }
 
+static bool fw_valid_and_normalize_projection(Projection &r_p) {
+	for (int i = 0; i < 4; i++) {
+		if (!r_p[i].is_finite()) {
+			return false;
+		}
+	}
+
+	// Normalize uniform homogeneous scale (w-row magnitude) so downstream focal-plane epsilons remain consistent.
+	const real_t hscale = r_p.is_orthogonal() ? Math::abs(r_p[3][3]) : Math::abs(r_p[2][3]);
+	if (!Math::is_finite(hscale) || hscale < real_t(1e-6)) {
+		return false;
+	}
+	if (Math::abs(hscale - real_t(1.0)) > real_t(1e-6)) {
+		const real_t inv_s = real_t(1.0) / hscale;
+		for (int c = 0; c < 4; c++) {
+			r_p[c] *= inv_s;
+			if (!r_p[c].is_finite()) {
+				return false;
+			}
+		}
+	}
+
+	const real_t det = r_p.determinant();
+	// Reject singular or reflected optical axes (negative X/Y scale breaks culling parity and LOD scale).
+	if (!Math::is_finite(det) || det == 0 ||
+			r_p[0][0] <= 0 || r_p[1][1] <= 0 ||
+			r_p[2][3] == r_p[2][2] ||
+			r_p[2][3] == -r_p[2][2]) {
+		return false;
+	}
+
+	const real_t zn = r_p.get_z_near();
+	const real_t zf = r_p.get_z_far();
+	if (!Math::is_finite(zn) || !Math::is_finite(zf) ||
+			zf <= zn || zf <= 0 ||
+			(!r_p.is_orthogonal() && zn <= 0)) {
+		return false;
+	}
+
+	Vector3 ends[8];
+	if (!r_p.get_endpoints(Transform3D(), ends)) {
+		return false;
+	}
+
+	for (int i = 0; i < 8; i++) {
+		const Vector3 &v = ends[i];
+		const Vector4 h = r_p.xform(Vector4(v.x, v.y, v.z, 1));
+		if (!h.is_finite() || h.w <= 0 ||
+				(i < 4 && v.z >= ends[i + 4].z)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+void Camera3D::_flintwake_meta_changed(const StringName &p_name, const Variant &p_value) {
+	Node3D::_flintwake_meta_changed(p_name, p_value);
+	if (p_name != SNAME("flintwake_custom_projection") || is_class(SNAME("XRCamera3D"))) {
+		return;
+	}
+
+	const bool supplied = p_value.get_type() == Variant::PROJECTION;
+	Projection p = supplied ? static_cast<Projection>(p_value) : Projection();
+	bool enable = supplied && fw_valid_and_normalize_projection(p);
+
+	if (enable) {
+		custom_inverse = p.inverse();
+		for (int i = 0; i < 4; i++) {
+			enable &= custom_inverse[i].is_finite();
+		}
+	}
+
+	if (!enable && p_value.get_type() != Variant::NIL) {
+		WARN_PRINT_ONCE("Invalid flintwake_custom_projection, using the configured lens.");
+	}
+
+	use_custom_projection = enable;
+	custom_projection = enable ? p : Projection();
+	if (!enable) {
+		custom_inverse = Projection();
+	}
+
+	RS::get_singleton()->camera_set_custom_projection(camera, custom_projection, enable);
+	if (is_inside_tree() && Thread::is_main_thread()) {
+		update_gizmos();
+	}
+}
+
+bool Camera3D::_custom_segment(const Point2 &p_pos, bool p_camera_coords, Vector3 &r_a, Vector3 &r_b) const {
+	const Size2 s = p_camera_coords
+			? get_viewport()->get_camera_rect_size()
+			: get_viewport()->get_visible_rect().size;
+
+	if (s.x <= 0 || s.y <= 0) {
+		return false;
+	}
+
+	const Vector2 uv = (p_camera_coords ? get_viewport()->get_camera_coords(p_pos) : p_pos) / s;
+
+	auto point = [&](real_t z, Vector3 &out) {
+		const Vector4 h = custom_inverse.xform(Vector4(2 * uv.x - 1, 1 - 2 * uv.y, z, 1));
+		if (!h.is_finite() || h.w == 0) {
+			return false;
+		}
+		out = Vector3(h.x, h.y, h.z) / h.w;
+		return out.is_finite();
+	};
+
+	return point(-1, r_a) && point(1, r_b) && r_a != r_b;
+}
+
 Projection Camera3D::_get_camera_projection(real_t p_near) const {
+	if (use_custom_projection) {
+		return custom_projection;
+	}
 	Size2 viewport_size = get_viewport()->get_visible_rect().size;
 	Projection cm;
 
@@ -415,6 +530,12 @@ Vector3 Camera3D::project_ray_normal(const Point2 &p_pos) const {
 Vector3 Camera3D::project_local_ray_normal(const Point2 &p_pos) const {
 	ERR_FAIL_COND_V_MSG(!is_inside_tree(), Vector3(), "Camera is not inside scene.");
 
+	if (use_custom_projection) {
+		Vector3 a, b;
+		ERR_FAIL_COND_V(!_custom_segment(p_pos, true, a, b), Vector3());
+		return (b - a).normalized();
+	}
+
 	Size2 viewport_size = get_viewport()->get_camera_rect_size();
 	Vector2 cpos = get_viewport()->get_camera_coords(p_pos);
 	Vector3 ray;
@@ -432,6 +553,14 @@ Vector3 Camera3D::project_local_ray_normal(const Point2 &p_pos) const {
 
 Vector3 Camera3D::project_ray_origin(const Point2 &p_pos) const {
 	ERR_FAIL_COND_V_MSG(!is_inside_tree(), Vector3(), "Camera is not inside scene.");
+
+	if (use_custom_projection) {
+		Vector3 a, b;
+		ERR_FAIL_COND_V(!_custom_segment(p_pos, true, a, b), Vector3());
+		const Vector4 &eye = custom_inverse[2];
+		const Vector3 origin = eye.w == 0 ? a : Vector3(eye.x, eye.y, eye.z) / eye.w;
+		return get_camera_transform().xform(origin);
+	}
 
 	Size2 viewport_size = get_viewport()->get_camera_rect_size();
 	Vector2 cpos = get_viewport()->get_camera_coords(p_pos);
@@ -460,6 +589,9 @@ Vector3 Camera3D::project_ray_origin(const Point2 &p_pos) const {
 }
 
 bool Camera3D::is_position_behind(const Vector3 &p_pos) const {
+	if (use_custom_projection) {
+		return custom_projection.get_projection_plane(Projection::PLANE_NEAR).is_point_over(get_camera_transform().xform_inv(p_pos));
+	}
 	Transform3D t = get_global_transform();
 	Vector3 eyedir = -t.basis.get_column(2).normalized();
 	return eyedir.dot(p_pos - t.origin) < _near;
@@ -564,6 +696,14 @@ Point2 Camera3D::unproject_position(const Vector3 &p_pos) const {
 
 Vector3 Camera3D::project_position(const Point2 &p_point, real_t p_z_depth) const {
 	ERR_FAIL_COND_V_MSG(!is_inside_tree(), Vector3(), "Camera is not inside scene.");
+
+	if (use_custom_projection) {
+		Vector3 a, b;
+		ERR_FAIL_COND_V(!_custom_segment(p_point, false, a, b), Vector3());
+		const Vector3 d = b - a;
+		ERR_FAIL_COND_V(d.z == 0, Vector3());
+		return get_camera_transform().xform(a + d * ((-p_z_depth - a.z) / d.z));
+	}
 
 	if (p_z_depth == 0 && mode != PROJECTION_ORTHOGONAL) {
 		return get_global_transform().origin;

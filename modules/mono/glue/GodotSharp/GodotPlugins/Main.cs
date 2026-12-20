@@ -149,6 +149,7 @@ namespace GodotPlugins
                 string assemblyPath = new(nAssemblyPath);
 
                 (var projectAssembly, _projectLoadContext) = LoadPlugin(assemblyPath, isCollectible: _editorHint);
+                _projectAssembly = projectAssembly;
 
                 string loadedAssemblyPath = _projectLoadContext.AssemblyLoadedPath ?? assemblyPath;
                 *outLoadedAssemblyPath = Marshaling.ConvertStringToNative(loadedAssemblyPath);
@@ -198,6 +199,30 @@ namespace GodotPlugins
                 Console.Error.WriteLine(e);
                 return IntPtr.Zero;
             }
+        }
+
+        private static Assembly? _projectAssembly;
+
+        internal static (Assembly, PluginLoadContext?) LoadIsolatedTestAssembly(string assemblyPath)
+        {
+            string assemblyName = Path.GetFileNameWithoutExtension(assemblyPath);
+            if (_projectAssembly != null &&
+                string.Equals(assemblyName, _projectAssembly.GetName().Name, StringComparison.OrdinalIgnoreCase))
+            {
+                return (_projectAssembly, null);
+            }
+
+            var sharedAssemblies = new List<string>();
+            foreach (var sharedAssembly in SharedAssemblies)
+            {
+                string? sharedAssemblyName = sharedAssembly.Name;
+                if (sharedAssemblyName != null)
+                    sharedAssemblies.Add(sharedAssemblyName);
+            }
+
+            var context = new PluginLoadContext(assemblyPath, sharedAssemblies, MainLoadContext, isCollectible: false, _projectAssembly);
+            var assembly = context.LoadFromAssemblyName(new AssemblyName(assemblyName));
+            return (assembly, context);
         }
 
         private static (Assembly, PluginLoadContextWrapper) LoadPlugin(string assemblyPath, bool isCollectible)

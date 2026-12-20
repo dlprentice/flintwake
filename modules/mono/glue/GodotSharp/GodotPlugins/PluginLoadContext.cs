@@ -11,16 +11,18 @@ namespace GodotPlugins
         private readonly AssemblyDependencyResolver _resolver;
         private readonly ICollection<string> _sharedAssemblies;
         private readonly AssemblyLoadContext _mainLoadContext;
+        private readonly Assembly? _sharedProjectAssembly;
 
         public string? AssemblyLoadedPath { get; private set; }
 
         public PluginLoadContext(string pluginPath, ICollection<string> sharedAssemblies,
-            AssemblyLoadContext mainLoadContext, bool isCollectible)
+            AssemblyLoadContext mainLoadContext, bool isCollectible, Assembly? sharedProjectAssembly = null)
             : base(isCollectible)
         {
             _resolver = new AssemblyDependencyResolver(pluginPath);
             _sharedAssemblies = sharedAssemblies;
             _mainLoadContext = mainLoadContext;
+            _sharedProjectAssembly = sharedProjectAssembly;
 
             if (string.IsNullOrEmpty(AppContext.BaseDirectory))
             {
@@ -50,6 +52,12 @@ namespace GodotPlugins
 
             if (_sharedAssemblies.Contains(assemblyName.Name))
                 return _mainLoadContext.LoadFromAssemblyName(assemblyName);
+
+            if (_sharedProjectAssembly != null &&
+                string.Equals(assemblyName.Name, _sharedProjectAssembly.GetName().Name, StringComparison.OrdinalIgnoreCase))
+            {
+                return _sharedProjectAssembly;
+            }
 
             string? assemblyPath = _resolver.ResolveAssemblyToPath(assemblyName);
             if (assemblyPath != null)

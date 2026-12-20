@@ -32,25 +32,36 @@
 
 #include "rgb2yuv.h"
 
+#include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/file_access.h"
 
 #include <cstdlib>
 
 void MovieWriterOGV::push_audio(const int32_t *p_audio_data) {
-	// Read and process more audio.
-	float **vorbis_buffer = vorbis_analysis_buffer(&vd, audio_frames);
+	// Read and process exact cumulative rational audio samples for this frame.
+	const uint32_t frame_audio = get_current_frame_audio_frames();
+	float **vorbis_buffer = vorbis_analysis_buffer(&vd, frame_audio);
 
-	// Deinterleave samples.
-	uint32_t count = 0;
-	for (uint32_t i = 0; i < audio_frames; i++) {
+	// Deinterleave samples and remap Godot surround channels to Vorbis I §4.3.9 order.
+	static constexpr uint32_t MAP_IDENTITY[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+	static constexpr uint32_t MAP_51[6] = { 0, 2, 1, 4, 5, 3 };
+	static constexpr uint32_t MAP_71[8] = { 0, 2, 1, 6, 7, 4, 5, 3 };
+	const uint32_t *ch_map = MAP_IDENTITY;
+	if (audio_ch == 6) {
+		ch_map = MAP_51;
+	} else if (audio_ch == 8) {
+		ch_map = MAP_71;
+	}
+
+	for (uint32_t i = 0; i < frame_audio; i++) {
+		const int32_t *frame_ptr = p_audio_data + i * audio_ch;
 		for (uint32_t j = 0; j < audio_ch; j++) {
-			vorbis_buffer[j][i] = p_audio_data[count] / 2147483647.f;
-			count++;
+			vorbis_buffer[j][i] = frame_ptr[ch_map[j]] / 2147483647.f;
 		}
 	}
 
-	vorbis_analysis_wrote(&vd, audio_frames);
+	vorbis_analysis_wrote(&vd, frame_audio);
 }
 
 void MovieWriterOGV::pull_audio(bool p_last) {
@@ -139,12 +150,16 @@ Error MovieWriterOGV::write_begin(const Size2i &p_movie_size, uint32_t p_fps, co
 			audio_ch = 8;
 			break;
 	}
-	audio_frames = mix_rate / fps;
 
-	// Set up Ogg output streams.
-	srand(time(nullptr));
-	ogg_stream_init(&to, rand()); // Video.
-	ogg_stream_init(&vo, rand()); // Audio.
+	// Set up Ogg output streams (deterministic serials under SimClock).
+	if (Engine::get_singleton() && Engine::get_singleton()->is_sim_clock_enabled()) {
+		ogg_stream_init(&to, 0x46575649); // "FWVI"
+		ogg_stream_init(&vo, 0x46574155); // "FWAU"
+	} else {
+		srand(time(nullptr));
+		ogg_stream_init(&to, rand()); // Video.
+		ogg_stream_init(&vo, rand()); // Audio.
+	}
 
 	// Initialize Vorbis audio encoding.
 	vorbis_info_init(&vi);
@@ -371,16 +386,21 @@ void MovieWriterOGV::write_to_file(bool p_finish) {
 
 	bool finishing = p_finish && (audio_flag || video_flag);
 	while (finishing || (audio_flag && video_flag)) {
-		double audiotime = vorbis_granule_time(&vd, ogg_page_granulepos(&audio_page));
-		double videotime = th_granule_time(td, ogg_page_granulepos(&video_page));
-		bool video_first = audiotime >= videotime;
+		bool write_video = false;
+		if (video_flag && audio_flag) {
+			double audiotime = vorbis_granule_time(&vd, ogg_page_granulepos(&audio_page));
+			double videotime = th_granule_time(td, ogg_page_granulepos(&video_page));
+			write_video = audiotime >= videotime;
+		} else {
+			write_video = video_flag;
+		}
 
-		if (video_flag && video_first) {
+		if (write_video) {
 			// Flush a video page.
 			f->store_buffer(video_page.header, video_page.header_len);
 			f->store_buffer(video_page.body, video_page.body_len);
 			video_flag = ogg_stream_flush(&to, &video_page) > 0;
-		} else {
+		} else if (audio_flag) {
 			// Flush an audio page.
 			f->store_buffer(audio_page.header, audio_page.header_len);
 			f->store_buffer(audio_page.body, audio_page.body_len);

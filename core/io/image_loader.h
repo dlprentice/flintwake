@@ -88,6 +88,19 @@ class ImageLoader {
 
 protected:
 public:
+	class FWPreserve16BitScope {
+		bool prev;
+
+	public:
+		explicit FWPreserve16BitScope(bool p_enable);
+		~FWPreserve16BitScope();
+		FWPreserve16BitScope(const FWPreserve16BitScope &) = delete;
+		FWPreserve16BitScope &operator=(const FWPreserve16BitScope &) = delete;
+		FWPreserve16BitScope(FWPreserve16BitScope &&) = delete;
+		FWPreserve16BitScope &operator=(FWPreserve16BitScope &&) = delete;
+	};
+	static bool fw_is_preserve_16bit();
+
 	static Error load_image(const String &p_file, Ref<Image> p_image, Ref<FileAccess> p_custom = Ref<FileAccess>(), BitField<ImageFormatLoader::LoaderFlags> p_flags = ImageFormatLoader::FLAG_NONE, float p_scale = 1.0);
 	static void get_recognized_extensions(List<String> *p_extensions);
 	static Ref<ImageFormatLoader> recognize(const String &p_extension);

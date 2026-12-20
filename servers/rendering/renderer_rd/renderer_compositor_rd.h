@@ -110,6 +110,7 @@ protected:
 
 	double time = 0.0;
 	double delta = 0.0;
+	bool apex_frame_defer_active = false;
 
 	static uint64_t frame;
 	static RendererCompositorRD *singleton;

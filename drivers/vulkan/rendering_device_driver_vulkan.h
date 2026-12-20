@@ -30,12 +30,15 @@
 
 #pragma once
 
+#include "core/object/ref_counted.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/paged_allocator.h"
 #include "core/templates/rb_map.h"
 #include "drivers/vulkan/rendering_context_driver_vulkan.h"
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
 #include "servers/rendering/rendering_device_driver.h"
+
+#include <atomic>
 
 #ifdef DEBUG_ENABLED
 #ifndef _MSC_VER
@@ -166,12 +169,27 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool ray_query_support = false;
 	RaytracingCapabilities raytracing_capabilities;
 	bool pipeline_cache_control_support = false;
+	bool pipeline_creation_feedback_support = false;
 	bool device_fault_support = false;
 	bool framebuffer_depth_resolve = false;
 #if defined(VK_TRACK_DEVICE_MEMORY)
 	bool device_memory_report_support = false;
 #endif
 	bool device_local_host_visible_host_coherent_memory_support = false;
+	bool memory_budget_support = false;
+	bool is_uma_device = false;
+	uint32_t last_budget_frame_index = 0;
+	uint64_t last_budget_refresh_usec = 0;
+	std::atomic<uint64_t> device_local_spill_count{ 0 };
+	std::atomic<uint64_t> device_local_spill_bytes{ 0 };
+	std::atomic<uint64_t> pso_graphics_count{ 0 };
+	std::atomic<uint64_t> pso_compute_count{ 0 };
+	std::atomic<uint64_t> pso_total_wall_us{ 0 };
+	std::atomic<uint64_t> pso_max_wall_us{ 0 };
+	std::atomic<uint64_t> pso_cache_hits{ 0 };
+	std::atomic<uint64_t> pso_cache_misses{ 0 };
+
+	void _record_pso_compile(const char *p_kind, const String &p_shader_name, uint64_t p_spirv_hash, uint64_t p_wall_us, bool p_has_feedback, uint64_t p_driver_ns, bool p_cache_hit, uint32_t p_spec_count);
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	// Swappy frame pacer for Android.
 	bool swappy_frame_pacer_enable = false;
@@ -411,9 +429,21 @@ private:
 		VkCommandBuffer vk_command_buffer = VK_NULL_HANDLE;
 		Framebuffer *active_framebuffer = nullptr;
 		RenderPassInfo *active_render_pass = nullptr;
+		LocalVector<Ref<RefCounted>> retained_objects;
 	};
 
 public:
+	// For native driver callbacks only. Keep their resources alive until the
+	// command buffer is recycled after its fence, or its pool is destroyed.
+	VkCommandBuffer command_buffer_get_native_handle(CommandBufferID p_cmd_buffer) const {
+		return reinterpret_cast<CommandBufferInfo *>(p_cmd_buffer.id)->vk_command_buffer;
+	}
+	void command_buffer_retain(CommandBufferID p_cmd_buffer, const Ref<RefCounted> &p_object) {
+		reinterpret_cast<CommandBufferInfo *>(p_cmd_buffer.id)->retained_objects.push_back(p_object);
+	}
+	bool has_instance_extension(const CharString &p_name) const { return context_driver->has_instance_extension(p_name); }
+	bool has_device_extension(const CharString &p_name) const { return enabled_device_extension_names.has(p_name); }
+
 	virtual CommandBufferID command_buffer_create(CommandPoolID p_cmd_pool) override final;
 	virtual bool command_buffer_begin(CommandBufferID p_cmd_buffer) override final;
 	virtual bool command_buffer_begin_secondary(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, uint32_t p_subpass, FramebufferID p_framebuffer) override final;
@@ -432,6 +462,7 @@ private:
 		VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 		RDD::ColorSpace rdd_color_space = RDD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
 		TightLocalVector<VkImage> images;
+		TightLocalVector<VmaAllocation> offscreen_allocations;
 		TightLocalVector<VkImageView> image_views;
 		TightLocalVector<VkSemaphore> present_semaphores;
 		TightLocalVector<FramebufferID> framebuffers;
@@ -440,6 +471,8 @@ private:
 		RenderPassID render_pass;
 		int pre_transform_rotation_degrees = 0;
 		uint32_t image_index = 0;
+		uint32_t next_offscreen_index = 0;
+		bool is_offscreen = false;
 #ifdef ANDROID_ENABLED
 		uint64_t refresh_duration = 0;
 #endif
@@ -475,6 +508,7 @@ private:
 		VkImage swap_chain_image = VK_NULL_HANDLE;
 		VkImageSubresourceRange swap_chain_image_subresource_range = {};
 		bool swap_chain_acquired = false;
+		bool swap_chain_is_offscreen = false;
 	};
 
 public:
@@ -487,6 +521,7 @@ public:
 private:
 	struct ShaderInfo {
 		String name;
+		uint64_t spirv_hash = 0;
 		VkShaderStageFlags vk_push_constant_stages = 0;
 		TightLocalVector<VkPipelineShaderStageCreateInfo> vk_stages_create_info;
 		TightLocalVector<VkDescriptorSetLayout> vk_descriptor_set_layouts;
@@ -795,6 +830,10 @@ public:
 	virtual uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) override final;
 	virtual uint64_t get_total_memory_used() override final;
 	virtual uint64_t get_lazily_memory_used() override final;
+	virtual bool query_memory_budget(FlintwakeMemoryBudgetSnapshot &r_snapshot, bool p_force_refresh = false) override final;
+	virtual bool consume_last_allocation_oom() override final;
+	virtual void run_syncval_canary() override final;
+	virtual bool get_pso_telemetry_stats(FlintwakePsoTelemetryStats &r_stats) const override final;
 	virtual uint64_t limit_get(Limit p_limit) override final;
 	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
 	virtual bool has_feature(Features p_feature) override final;

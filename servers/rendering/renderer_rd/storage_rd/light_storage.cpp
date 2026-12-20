@@ -726,7 +726,7 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 	directional_light_buffer = RD::get_singleton()->uniform_buffer_create(directional_light_buffer_size);
 }
 
-void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows) {
+void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, bool p_using_directional_shadows) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -794,10 +794,11 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				light_data.size = 1.0 - Math::cos(Math::deg_to_rad(size)); //angle to cosine offset
 
-				light_data.shadow_opacity = (p_using_shadows && light->shadow)
+				const bool dir_shadow_active = p_using_shadows && p_using_directional_shadows && light->shadow;
+				light_data.shadow_opacity = dir_shadow_active
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
-				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
+				light_data.sscs_index = (dir_shadow_active && light->allow_contact_shadows)
 						? directional_contact_shadows_count++
 						: 0xffffffff;
 
@@ -807,7 +808,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					// technically this will keep expanding until reaching the sun, but all we care
 					// is expand until we reach the radius of the near plane (there can't be more occluders than that)
 					angular_diameter = Math::tan(Math::deg_to_rad(angular_diameter));
-					if (light->shadow && light->param[RSE::LIGHT_PARAM_SHADOW_BLUR] > 0.0) {
+					if (dir_shadow_active && light->param[RSE::LIGHT_PARAM_SHADOW_BLUR] > 0.0) {
 						// Only enable PCSS-like soft shadows if blurring is enabled.
 						// Otherwise, performance would decrease with no visual difference.
 						r_directional_light_soft_shadows = true;
@@ -879,6 +880,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					float fade_start = light->param[RSE::LIGHT_PARAM_SHADOW_FADE_START];
 					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
 					light_data.fade_to = -light_data.shadow_split_offsets[limit];
+				} else {
+					light_data.blend_splits = 0;
 				}
 
 				r_directional_light_count++;
@@ -1277,6 +1280,72 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 	if (r_directional_light_count) {
 		RD::get_singleton()->buffer_update(directional_light_buffer, 0, sizeof(DirectionalLightData) * r_directional_light_count, directional_lights);
+	}
+}
+
+void LightStorage::refresh_directional_shadow_matrices(const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, bool p_using_shadows, bool p_using_directional_shadows) {
+	if (!p_using_shadows || !p_using_directional_shadows) {
+		return;
+	}
+	const Transform3D inverse_transform = p_camera_transform.affine_inverse();
+	uint32_t dir_idx = 0;
+	bool dirty = false;
+
+	for (int i = 0; i < (int)p_lights.size(); i++) {
+		LightInstance *light_instance = light_instance_owner.get_or_null(p_lights[i]);
+		if (!light_instance) {
+			continue;
+		}
+		Light *light = light_owner.get_or_null(light_instance->light);
+		if (!light || light->type != RSE::LIGHT_DIRECTIONAL) {
+			continue;
+		}
+		if (dir_idx >= max_directional_lights || light->directional_sky_mode == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
+			continue;
+		}
+		DirectionalLightData &light_data = directional_lights[dir_idx];
+		if (light->shadow && light_data.shadow_opacity > 0.001) {
+			for (int j = 0; j < 4; j++) {
+				const Rect2 atlas_rect = light_instance->shadow_transform[j].atlas_rect;
+				Projection correction;
+				correction.set_depth_correction(false, true, false);
+				Projection matrix = correction * light_instance->shadow_transform[j].camera;
+				Projection bias;
+				bias.set_light_bias();
+				Projection rectm;
+				rectm.set_light_atlas_rect(atlas_rect);
+				Transform3D modelview = (inverse_transform * light_instance->shadow_transform[j].transform).inverse();
+				Projection shadow_mtx = rectm * bias * matrix * modelview;
+				RendererRD::MaterialStorage::store_camera(shadow_mtx, light_data.shadow_matrices[j]);
+
+				Vector2 uv_scale = light_instance->shadow_transform[j].uv_scale;
+				uv_scale *= atlas_rect.size;
+				switch (j) {
+					case 0: {
+						light_data.uv_scale1[0] = uv_scale.x;
+						light_data.uv_scale1[1] = uv_scale.y;
+					} break;
+					case 1: {
+						light_data.uv_scale2[0] = uv_scale.x;
+						light_data.uv_scale2[1] = uv_scale.y;
+					} break;
+					case 2: {
+						light_data.uv_scale3[0] = uv_scale.x;
+						light_data.uv_scale3[1] = uv_scale.y;
+					} break;
+					case 3: {
+						light_data.uv_scale4[0] = uv_scale.x;
+						light_data.uv_scale4[1] = uv_scale.y;
+					} break;
+				}
+			}
+			dirty = true;
+		}
+		dir_idx++;
+	}
+
+	if (dirty && dir_idx) {
+		RD::get_singleton()->buffer_update(directional_light_buffer, 0, sizeof(DirectionalLightData) * dir_idx, directional_lights);
 	}
 }
 

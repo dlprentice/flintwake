@@ -319,6 +319,7 @@ public:
 
 		RID fog_uniform_set;
 		RID copy_uniform_set;
+		RID bound_directional_shadow_depth;
 
 		struct {
 			RID process_uniform_set_density;

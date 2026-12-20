@@ -476,6 +476,10 @@ bool OS::has_feature(const String &p_feature) {
 		return _writing_movie;
 	}
 
+	if (p_feature == "flintwake_audio_capture") {
+		return _audio_capture;
+	}
+
 #ifdef DEBUG_ENABLED
 	if (p_feature == "debug") {
 		return true;

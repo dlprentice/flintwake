@@ -80,6 +80,23 @@ void ImageFormatLoaderExtension::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("remove_format_loader"), &ImageFormatLoaderExtension::remove_format_loader);
 }
 
+namespace {
+thread_local bool g_fw_preserve_16bit = false;
+} // namespace
+
+ImageLoader::FWPreserve16BitScope::FWPreserve16BitScope(bool p_enable) :
+		prev(g_fw_preserve_16bit) {
+	g_fw_preserve_16bit = p_enable;
+}
+
+ImageLoader::FWPreserve16BitScope::~FWPreserve16BitScope() {
+	g_fw_preserve_16bit = prev;
+}
+
+bool ImageLoader::fw_is_preserve_16bit() {
+	return g_fw_preserve_16bit;
+}
+
 Error ImageLoader::load_image(const String &p_file, Ref<Image> p_image, Ref<FileAccess> p_custom, BitField<ImageFormatLoader::LoaderFlags> p_flags, float p_scale) {
 	ERR_FAIL_COND_V_MSG(p_image.is_null(), ERR_INVALID_PARAMETER, "Can't load an image: invalid Image object.");
 	const String file = ResourceUID::ensure_path(p_file);

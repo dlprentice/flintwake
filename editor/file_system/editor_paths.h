@@ -50,6 +50,9 @@ class EditorPaths : public Object {
 	String feature_profiles_folder = "feature_profiles";
 
 	static EditorPaths *singleton;
+	static String export_templates_dir_override;
+	static String no_write_original_root;
+	static String no_write_staging_root;
 
 protected:
 	static void _bind_methods();
@@ -78,6 +81,12 @@ public:
 	static EditorPaths *get_singleton() {
 		return singleton;
 	}
+
+	static void set_export_templates_dir_override(const String &p_dir);
+	static String get_export_templates_dir_override();
+	static void set_no_write_project_roots(const String &p_original_root, const String &p_staging_root);
+	static String get_no_write_original_root();
+	static String get_no_write_staging_root();
 
 	static void create();
 	static void free();

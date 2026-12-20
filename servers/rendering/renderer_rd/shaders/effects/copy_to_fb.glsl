@@ -190,5 +190,8 @@ void main() {
 	}
 
 	frag_color = color / params.luminance_multiplier;
+	if (!bool(params.flags & FLAG_LINEAR)) {
+		frag_color.a = color.a;
+	}
 #endif // MODE_SET_COLOR
 }

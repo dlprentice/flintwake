@@ -396,3 +396,13 @@ $RECYCLE.BIN/
 *.msp
 *.lnk
 *.generated.props
+
+#########################
+### Flintwake local   ###
+#########################
+
+local-data/
+.worktrees/
+.claude/worktrees/
+!tools/flintwake/tests/**/nuget.config
+

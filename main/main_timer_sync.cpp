@@ -535,8 +535,32 @@ void MainTimerSync::set_fixed_fps(int p_fixed_fps) {
 	fixed_fps = p_fixed_fps;
 }
 
+void MainTimerSync::set_sim_clock_enabled(bool p_enabled) {
+	sim_clock_enabled = p_enabled;
+}
+
 // advance one physics frame, return timesteps to take
 MainFrameTime MainTimerSync::advance(double p_physics_step, int p_physics_ticks_per_second) {
+	if (sim_clock_enabled && fixed_fps > 0) {
+		const uint64_t fps_u = static_cast<uint64_t>(fixed_fps);
+		const uint64_t ptps = static_cast<uint64_t>(MAX(1, p_physics_ticks_per_second));
+		if (sim_physics_accum >= fps_u) {
+			sim_physics_accum %= fps_u;
+		}
+		sim_physics_accum += ptps;
+		const int steps = static_cast<int>(sim_physics_accum / fps_u);
+		sim_physics_accum %= fps_u;
+
+		sim_frame_index++;
+		sim_ticks_usec = (sim_frame_index * 1000000ULL) / fps_u;
+
+		MainFrameTime ret;
+		ret.process_step = 1.0 / static_cast<double>(fps_u);
+		ret.physics_steps = steps;
+		ret.interpolation_fraction = static_cast<double>(sim_physics_accum) / static_cast<double>(fps_u);
+		return ret;
+	}
+
 	double cpu_process_step = get_cpu_process_step();
 
 	return advance_checked(p_physics_step, p_physics_ticks_per_second, cpu_process_step);

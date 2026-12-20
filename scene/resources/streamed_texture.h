@@ -98,7 +98,7 @@ class StreamedTexture2D : public Texture2D {
 	}
 
 	void update_texture();
-	void texture_reload(uint8_t p_mip_level);
+	bool texture_reload(uint8_t p_mip_level);
 	std::atomic<uint8_t> _current_mip = 0; // Atomic for thread-safe access from I/O thread
 	bool use_streaming = false;
 

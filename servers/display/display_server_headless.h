@@ -57,6 +57,9 @@ private:
 
 protected:
 	Vector2i size = Size2i(64, 64);
+	Callable rect_changed_callback;
+	Callable window_event_callback;
+	bool window_focused = true;
 
 public:
 	bool has_feature(DisplayServerEnums::Feature p_feature) const override { return false; }
@@ -88,9 +91,19 @@ public:
 	void window_attach_instance_id(ObjectID p_instance, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
 	ObjectID window_get_attached_instance_id(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return ObjectID(); }
 
-	void window_set_rect_changed_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
+	void window_set_rect_changed_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {
+		if (p_window == DisplayServerEnums::MAIN_WINDOW_ID) {
+			rect_changed_callback = p_callable;
+		}
+	}
 
-	void window_set_window_event_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
+	void window_set_window_event_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {
+		if (p_window == DisplayServerEnums::MAIN_WINDOW_ID) {
+			window_event_callback = p_callable;
+		}
+	}
+
+	virtual void inject_window_event(DisplayServerEnums::WindowEvent p_event, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID);
 
 	void window_set_input_event_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {
 		input_event_callback = p_callable;
@@ -118,7 +131,19 @@ public:
 	void window_set_min_size(const Size2i p_size, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
 	Size2i window_get_min_size(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return Size2i(); }
 
-	void window_set_size(const Size2i p_size, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override { size = p_size; }
+	void window_set_size(const Size2i p_size, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {
+		if (p_window != DisplayServerEnums::MAIN_WINDOW_ID) {
+			return;
+		}
+		Size2i clamped(MAX(1, p_size.x), MAX(1, p_size.y));
+		if (clamped == size) {
+			return;
+		}
+		size = clamped;
+		if (rect_changed_callback.is_valid()) {
+			rect_changed_callback.call(Rect2i(Point2i(), size));
+		}
+	}
 	Size2i window_get_size(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return size; }
 	Size2i window_get_size_with_decorations(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return size; }
 
@@ -137,7 +162,9 @@ public:
 	void window_set_taskbar_progress_value(float p_value, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
 	void window_set_taskbar_progress_state(DisplayServerEnums::ProgressState p_state, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
 	void window_move_to_foreground(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
-	bool window_is_focused(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return true; }
+	bool window_is_focused(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override {
+		return p_window == DisplayServerEnums::MAIN_WINDOW_ID ? window_focused : false;
+	}
 
 	bool window_can_draw(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return false; }
 
@@ -173,6 +200,9 @@ public:
 
 	void virtual_keyboard_show(const String &p_existing_text, const Rect2 &p_screen_rect = Rect2(), DisplayServerEnums::VirtualKeyboardType p_type = DisplayServerEnums::KEYBOARD_TYPE_DEFAULT, int p_max_length = -1, int p_cursor_start = -1, int p_cursor_end = -1) override {}
 	void virtual_keyboard_hide() override {}
+
+	Key keyboard_get_keycode_from_physical(Key p_keycode) const override { return p_keycode; }
+	Key keyboard_get_label_from_physical(Key p_keycode) const override { return p_keycode; }
 
 	void cursor_set_shape(DisplayServerEnums::CursorShape p_shape) override {}
 	void cursor_set_custom_image(const Ref<Resource> &p_cursor, DisplayServerEnums::CursorShape p_shape = DisplayServerEnums::CURSOR_ARROW, const Vector2 &p_hotspot = Vector2()) override {}

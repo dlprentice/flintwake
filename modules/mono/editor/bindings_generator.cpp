@@ -2881,6 +2881,7 @@ Error BindingsGenerator::_generate_cs_method(const BindingsGenerator::TypeInterf
 
 	String arguments_sig;
 	StringBuilder cs_in_statements;
+	StringBuilder cs_keepalive_statements;
 	bool cs_in_expr_is_unsafe = false;
 
 	String icall_params = method_bind_field;
@@ -2961,6 +2962,7 @@ Error BindingsGenerator::_generate_cs_method(const BindingsGenerator::TypeInterf
 
 		icall_params += ", ";
 
+		String arg_local;
 		if (iarg.default_argument.size() && iarg.def_param_mode != ArgumentInterface::CONSTANT && !use_span_for_arg) {
 			// The default value of an argument must be constant. Otherwise we make it Nullable and do the following:
 			// Type arg_in = arg.HasValue ? arg.Value : <non-const default value>;
@@ -2997,11 +2999,7 @@ Error BindingsGenerator::_generate_cs_method(const BindingsGenerator::TypeInterf
 						String(), String(), String(), INDENT2);
 			}
 
-			if (arg_type->cs_in_expr.is_empty()) {
-				icall_params += arg_or_defval_local;
-			} else {
-				icall_params += sformat(arg_type->cs_in_expr, arg_or_defval_local, arg_type->c_type);
-			}
+			arg_local = arg_or_defval_local;
 
 			// Apparently the name attribute must not include the @
 			String param_tag_name = iarg.name.begins_with("@") ? iarg.name.substr(1) : iarg.name;
@@ -3015,7 +3013,33 @@ Error BindingsGenerator::_generate_cs_method(const BindingsGenerator::TypeInterf
 						String(), String(), String(), INDENT2);
 			}
 
-			icall_params += arg_type->cs_in_expr.is_empty() ? iarg.name : sformat(arg_type->cs_in_expr, iarg.name, arg_type->c_type);
+			arg_local = iarg.name;
+		}
+
+		bool is_native_array_arg = !use_span_for_arg &&
+				(arg_type->cname == name_cache.type_Array ||
+						arg_type->cname == name_cache.type_Array_generic);
+		bool is_native_dict_arg = !use_span_for_arg &&
+				(arg_type->cname == name_cache.type_Dictionary ||
+						arg_type->cname == name_cache.type_Dictionary_generic);
+		if (is_native_array_arg || is_native_dict_arg) {
+			// Stack-scoped native fallback avoids managed heap/WeakReference/finalizer allocations
+			// on null/omitted optional collections while preserving GC.KeepAlive(arg) (godot#125198).
+			String def_local = "__def_" + iarg.name.trim_prefix("@");
+			const char *native_ctor = is_native_array_arg
+					? "global::Godot.NativeInterop.NativeFuncs.godotsharp_array_new()"
+					: "global::Godot.NativeInterop.NativeFuncs.godotsharp_dictionary_new()";
+			cs_in_statements << INDENT2 "using " << arg_type->c_type << " " << def_local << " = " << arg_local << " == null ? " << native_ctor << " : default;\n";
+			icall_params += "(" + arg_local + " != null ? (" + arg_type->c_type + ")" + arg_local + ".NativeValue : " + def_local + ")";
+			cs_keepalive_statements << INDENT2 "global::System.GC.KeepAlive(" << arg_local << ");\n";
+		} else {
+			icall_params += arg_type->cs_in_expr.is_empty() ? arg_local : sformat(arg_type->cs_in_expr, arg_local, arg_type->c_type);
+			if (!use_span_for_arg &&
+					(arg_type->is_object_type ||
+							arg_type->cname == name_cache.type_StringName ||
+							arg_type->cname == name_cache.type_NodePath)) {
+				cs_keepalive_statements << INDENT2 "global::System.GC.KeepAlive(" << arg_local << ");\n";
+			}
 		}
 
 		cs_in_expr_is_unsafe |= arg_type->cs_in_expr_is_unsafe;
@@ -3154,6 +3178,10 @@ Error BindingsGenerator::_generate_cs_method(const BindingsGenerator::TypeInterf
 
 		if (!p_itype.is_singleton && !p_imethod.is_static) {
 			p_output << INDENT2 "global::System.GC.KeepAlive(this);\n";
+		}
+
+		if (cs_keepalive_statements.get_string_length() > 0) {
+			p_output.append(cs_keepalive_statements.as_string());
 		}
 
 		if (return_type->cname != name_cache.type_void) {
@@ -3400,6 +3428,7 @@ Error BindingsGenerator::_generate_cs_native_calls(const InternalCall &p_icall, 
 	StringBuilder c_func_sig;
 	StringBuilder c_in_statements;
 	StringBuilder c_args_var_content;
+	Vector<String> variant_keepalive_args;
 
 	c_func_sig << "IntPtr " CS_PARAM_METHODBIND;
 
@@ -3439,6 +3468,9 @@ Error BindingsGenerator::_generate_cs_native_calls(const InternalCall &p_icall, 
 			if (arg_type->c_in.size()) {
 				c_in_statements << sformat(arg_type->c_in, arg_type->c_type, c_param_name,
 						String(), String(), String(), INDENT2);
+			}
+			if (arg_type->cname == name_cache.type_Variant) {
+				variant_keepalive_args.push_back(c_param_name);
 			}
 			c_args_var_content << sformat(arg_type->c_arg_in, c_param_name);
 		}
@@ -3524,6 +3556,12 @@ Error BindingsGenerator::_generate_cs_native_calls(const InternalCall &p_icall, 
 					 << ", " << (p_icall.get_arguments_count() ? "(godot_variant**)" C_LOCAL_PTRCALL_ARGS : "null")
 					 << ", total_length, vcall_error);\n";
 
+			String vararg_arg = "arg" + argc_str;
+			r_output << base_indent << "for (int i = 0; i < vararg_length; i++)\n"
+					 << base_indent << "{\n"
+					 << base_indent << INDENT1 << vararg_arg << "[i].KeepAlive();\n"
+					 << base_indent << "}\n";
+
 			if (!ret_void) {
 				if (return_type->cname != name_cache.type_Variant) {
 					if (return_type->cname == name_cache.enum_Error) {
@@ -3541,6 +3579,10 @@ Error BindingsGenerator::_generate_cs_native_calls(const InternalCall &p_icall, 
 					 << CS_PARAM_METHODBIND ", " << (p_icall.is_static ? "IntPtr.Zero" : CS_PARAM_INSTANCE)
 					 << ", " << (p_icall.get_arguments_count() ? C_LOCAL_PTRCALL_ARGS : "null")
 					 << ", " << (!ret_void ? "&" C_LOCAL_RET ");\n" : "null);\n");
+
+			for (const String &varg : variant_keepalive_args) {
+				r_output << base_indent << varg << ".KeepAlive();\n";
+			}
 		}
 
 		// Return statement
@@ -5013,7 +5055,7 @@ void BindingsGenerator::_populate_builtin_type_interfaces() {
 	// Reuse Array's itype
 	itype.name = "Array_@generic";
 	itype.cname = itype.name;
-	itype.cs_out = "%5%4 new %2(%0(%1));";
+	itype.cs_out = "%5%4 %2.CreateTakingOwnershipOfArray(%0(%1));";
 	// For generic Godot collections, Variant.From<T>/As<T> is slower, so we need this special case
 	itype.cs_variant_to_managed = "VariantUtils.ConvertToArray(%0)";
 	itype.cs_managed_to_variant = "VariantUtils.CreateFromArray(%0)";
@@ -5040,7 +5082,7 @@ void BindingsGenerator::_populate_builtin_type_interfaces() {
 	// Reuse Dictionary's itype
 	itype.name = "Dictionary_@generic";
 	itype.cname = itype.name;
-	itype.cs_out = "%5%4 new %2(%0(%1));";
+	itype.cs_out = "%5%4 %2.CreateTakingOwnershipOfDictionary(%0(%1));";
 	// For generic Godot collections, Variant.From<T>/As<T> is slower, so we need this special case
 	itype.cs_variant_to_managed = "VariantUtils.ConvertToDictionary(%0)";
 	itype.cs_managed_to_variant = "VariantUtils.CreateFromDictionary(%0)";

@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/string/ustring.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/list.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
@@ -164,11 +165,13 @@ private:
 		CompletionType completion_type = COMPLETION_TYPE_NONE;
 		HashSet<Ref<ShaderInclude>> shader_includes;
 		bool completion_show_defines = false;
+		const HashMap<String, String> *include_overrides = nullptr;
 	};
 
 private:
 	LocalVector<char32_t> output;
 	State *state = nullptr;
+	const HashMap<String, String> *include_overrides = nullptr;
 
 private:
 	static bool is_char_word(char32_t p_char);
@@ -222,6 +225,7 @@ private:
 	void _prepare_state(ShaderPreprocessor::State &rp_state, const String &p_filename, bool p_save_regions);
 
 public:
+	void set_include_overrides(const HashMap<String, String> *p_overrides) { include_overrides = p_overrides; }
 	Error preprocess(const String &p_code, const String &p_filename, String &r_result, HashSet<Ref<ShaderInclude>> *r_includes = nullptr);
 
 #ifdef TOOLS_ENABLED

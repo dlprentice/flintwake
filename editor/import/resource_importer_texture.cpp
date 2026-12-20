@@ -297,6 +297,10 @@ void ResourceImporterTexture::get_import_options(const String &p_path, List<Impo
 	r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "detect_3d/compress_to", PROPERTY_HINT_ENUM, "Disabled,VRAM Compressed,Basis Universal"), (p_preset == PRESET_DETECT) ? 1 : 0));
 
 	// Do path based customization only if a path was passed.
+	if (p_path.is_empty() || p_path.get_extension().to_lower() == "png") {
+		// Opt-in raw-linear 16-bit PNG preservation (ignores sRGB/gAMA chunks and avoids alpha premultiplication).
+		r_options->push_back(ImportOption(PropertyInfo(Variant::BOOL, "png/preserve_16bit"), false));
+	}
 	if (p_path.is_empty() || p_path.get_extension() == "svg") {
 		r_options->push_back(ImportOption(PropertyInfo(Variant::FLOAT, "svg/scale", PROPERTY_HINT_RANGE, "0.001,100,0.001"), 1.0));
 
@@ -582,6 +586,18 @@ void ResourceImporterTexture::_remap_channels(Ref<Image> &r_image, ChannelRemap 
 				r_image->convert(Image::FORMAT_RGF);
 			}
 		} break;
+		case Image::FORMAT_R16:
+		case Image::FORMAT_RG16:
+		case Image::FORMAT_RGB16: {
+			// Convert to either RGBA16, RGB16 or RG16.
+			if (needs_rgba) {
+				r_image->convert(Image::FORMAT_RGBA16);
+			} else if (needs_rgb) {
+				r_image->convert(Image::FORMAT_RGB16);
+			} else if (needs_rg) {
+				r_image->convert(Image::FORMAT_RG16);
+			}
+		} break;
 		case Image::FORMAT_L8: {
 			const bool uniform_rgb = (p_options[0] == p_options[1] && p_options[1] == p_options[2]) || !(remap_r || remap_g || remap_b);
 			if (uniform_rgb) {
@@ -767,25 +783,8 @@ Error ResourceImporterTexture::import(ResourceUID::ID p_source_id, const String 
 		p_options["compress/rdo_quality_loss"],
 	};
 
-	bool using_fallback_size_limit = false;
-	if (size_limit == 0) {
-		using_fallback_size_limit = true;
-		// If no size limit is defined, use a fallback size limit to prevent textures from looking incorrect or failing to import.
-		switch (compress_mode) {
-			case COMPRESS_LOSSY:
-				// Maximum WebP size on either axis.
-				size_limit = 16383;
-				break;
-			case COMPRESS_BASIS_UNIVERSAL:
-				// Maximum Basis Universal size on either axis.
-				size_limit = 16384;
-				break;
-			default:
-				// As of June 2024, no GPU can correctly display a texture larger than 32768 pixels on either axis.
-				size_limit = 32768;
-				break;
-		}
-	}
+	// PNG-specific options.
+	const bool preserve_16bit = p_options.has("png/preserve_16bit") && bool(p_options["png/preserve_16bit"]);
 
 	// SVG-specific options.
 	float scale = p_options.has("svg/scale") ? float(p_options["svg/scale"]) : 1.0f;
@@ -815,8 +814,37 @@ Error ResourceImporterTexture::import(ResourceUID::ID p_source_id, const String 
 	// Load the main image.
 	Ref<Image> image;
 	image.instantiate();
-	RETURN_IF_ERROR(ImageLoader::load_image(p_source_file, image, nullptr, loader_flags, scale));
+	{
+		ImageLoader::FWPreserve16BitScope preserve_16bit_scope(preserve_16bit);
+		RETURN_IF_ERROR(ImageLoader::load_image(p_source_file, image, nullptr, loader_flags, scale));
+	}
 	images_imported.push_back(image);
+
+	const bool is_unorm16 = image->get_format() >= Image::FORMAT_R16 && image->get_format() <= Image::FORMAT_RGBA16;
+	if (preserve_16bit && is_unorm16 && compress_mode != COMPRESS_VRAM_UNCOMPRESSED) {
+		WARN_PRINT(vformat("%s: png/preserve_16bit reads raw linear 16-bit samples (ignoring sRGB/gAMA chunks) and requires VRAM Uncompressed storage; overriding compress/mode from %d to VRAM Uncompressed.", p_source_file, compress_mode));
+		compress_mode = COMPRESS_VRAM_UNCOMPRESSED;
+	}
+
+	bool using_fallback_size_limit = false;
+	if (size_limit == 0) {
+		using_fallback_size_limit = true;
+		// If no size limit is defined, use a fallback size limit to prevent textures from looking incorrect or failing to import.
+		switch (compress_mode) {
+			case COMPRESS_LOSSY:
+				// Maximum WebP size on either axis.
+				size_limit = 16383;
+				break;
+			case COMPRESS_BASIS_UNIVERSAL:
+				// Maximum Basis Universal size on either axis.
+				size_limit = 16384;
+				break;
+			default:
+				// As of June 2024, no GPU can correctly display a texture larger than 32768 pixels on either axis.
+				size_limit = 32768;
+				break;
+		}
+	}
 
 	// Load the editor-only image.
 	Ref<Image> editor_image;
@@ -909,6 +937,12 @@ Error ResourceImporterTexture::import(ResourceUID::ID p_source_id, const String 
 	bool detect_normal = normal == 0;
 	bool force_normal = normal == 1;
 	bool srgb_friendly_pack = pack_channels == 0;
+
+	if (preserve_16bit && is_unorm16) {
+		detect_3d = false;
+		detect_roughness = false;
+		detect_normal = false;
+	}
 
 	Array formats_imported;
 

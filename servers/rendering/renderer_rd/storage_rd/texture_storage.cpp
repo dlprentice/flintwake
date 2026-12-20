@@ -1037,13 +1037,17 @@ void TextureStorage::texture_2d_initialize(RID p_texture, const Ref<Image> &p_im
 	Vector<Vector<uint8_t>> data_slices;
 	data_slices.push_back(data);
 	texture.rd_texture = RD::get_singleton()->texture_create(rd_format, rd_view, data_slices);
-	ERR_FAIL_COND(texture.rd_texture.is_null());
+	if (texture.rd_texture.is_null()) {
+		texture_owner.initialize_rid(p_texture, Texture());
+		ERR_FAIL_MSG("Failed to allocate RD texture in texture initialize.");
+	}
 	if (texture.rd_format_srgb != RD::DATA_FORMAT_MAX) {
 		rd_view.format_override = texture.rd_format_srgb;
 		texture.rd_texture_srgb = RD::get_singleton()->texture_create_shared(rd_view, texture.rd_texture);
 		if (texture.rd_texture_srgb.is_null()) {
 			RD::get_singleton()->free_rid(texture.rd_texture);
-			ERR_FAIL_COND(texture.rd_texture_srgb.is_null());
+			texture_owner.initialize_rid(p_texture, Texture());
+			ERR_FAIL_MSG("Failed to create sRGB shared view in texture initialize.");
 		}
 	}
 
@@ -1149,13 +1153,17 @@ void TextureStorage::texture_2d_layered_initialize(RID p_texture, const Vector<R
 		data_slices.push_back(data);
 	}
 	texture.rd_texture = RD::get_singleton()->texture_create(rd_format, rd_view, data_slices);
-	ERR_FAIL_COND(texture.rd_texture.is_null());
+	if (texture.rd_texture.is_null()) {
+		texture_owner.initialize_rid(p_texture, Texture());
+		ERR_FAIL_MSG("Failed to allocate RD texture in texture initialize.");
+	}
 	if (texture.rd_format_srgb != RD::DATA_FORMAT_MAX) {
 		rd_view.format_override = texture.rd_format_srgb;
 		texture.rd_texture_srgb = RD::get_singleton()->texture_create_shared(rd_view, texture.rd_texture);
 		if (texture.rd_texture_srgb.is_null()) {
 			RD::get_singleton()->free_rid(texture.rd_texture);
-			ERR_FAIL_COND(texture.rd_texture_srgb.is_null());
+			texture_owner.initialize_rid(p_texture, Texture());
+			ERR_FAIL_MSG("Failed to create sRGB shared view in texture initialize.");
 		}
 	}
 
@@ -1276,13 +1284,17 @@ void TextureStorage::texture_3d_initialize(RID p_texture, Image::Format p_format
 	data_slices.push_back(all_data); //one slice
 
 	texture.rd_texture = RD::get_singleton()->texture_create(rd_format, rd_view, data_slices);
-	ERR_FAIL_COND(texture.rd_texture.is_null());
+	if (texture.rd_texture.is_null()) {
+		texture_owner.initialize_rid(p_texture, Texture());
+		ERR_FAIL_MSG("Failed to allocate RD texture in texture initialize.");
+	}
 	if (texture.rd_format_srgb != RD::DATA_FORMAT_MAX) {
 		rd_view.format_override = texture.rd_format_srgb;
 		texture.rd_texture_srgb = RD::get_singleton()->texture_create_shared(rd_view, texture.rd_texture);
 		if (texture.rd_texture_srgb.is_null()) {
 			RD::get_singleton()->free_rid(texture.rd_texture);
-			ERR_FAIL_COND(texture.rd_texture_srgb.is_null());
+			texture_owner.initialize_rid(p_texture, Texture());
+			ERR_FAIL_MSG("Failed to create sRGB shared view in texture initialize.");
 		}
 	}
 
@@ -1396,13 +1408,17 @@ void TextureStorage::texture_drawable_initialize(RID p_texture, int p_width, int
 	Vector<Vector<uint8_t>> data_slices;
 	data_slices.push_back(data);
 	texture.rd_texture = RD::get_singleton()->texture_create(rd_format, rd_view, data_slices);
-	ERR_FAIL_COND(texture.rd_texture.is_null());
+	if (texture.rd_texture.is_null()) {
+		texture_owner.initialize_rid(p_texture, Texture());
+		ERR_FAIL_MSG("Failed to allocate RD texture in texture initialize.");
+	}
 	if (texture.rd_format_srgb != RD::DATA_FORMAT_MAX) {
 		rd_view.format_override = texture.rd_format_srgb;
 		texture.rd_texture_srgb = RD::get_singleton()->texture_create_shared(rd_view, texture.rd_texture);
 		if (texture.rd_texture_srgb.is_null()) {
 			RD::get_singleton()->free_rid(texture.rd_texture);
-			ERR_FAIL_COND(texture.rd_texture_srgb.is_null());
+			texture_owner.initialize_rid(p_texture, Texture());
+			ERR_FAIL_MSG("Failed to create sRGB shared view in texture initialize.");
 		}
 	}
 
@@ -4892,6 +4908,20 @@ bool TextureStorage::render_target_is_using_hdr(RID p_render_target) const {
 	return rt->use_hdr;
 }
 
+void TextureStorage::render_target_set_raw_display_bypass(RID p_render_target, bool p_enabled) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL(rt);
+
+	rt->raw_display_bypass = p_enabled;
+}
+
+bool TextureStorage::render_target_is_raw_display_bypass(RID p_render_target) const {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL_V(rt, false);
+
+	return rt->raw_display_bypass;
+}
+
 void TextureStorage::render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) {
 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
 	ERR_FAIL_NULL(rt);
@@ -4998,7 +5028,7 @@ void TextureStorage::render_target_do_clear_request(RID p_render_target) {
 		return;
 	}
 	Vector<Color> clear_colors;
-	clear_colors.push_back(rt->use_hdr ? rt->clear_color.srgb_to_linear() : rt->clear_color);
+	clear_colors.push_back((rt->use_hdr && !rt->raw_display_bypass) ? rt->clear_color.srgb_to_linear() : rt->clear_color);
 	RD::get_singleton()->draw_list_begin(rt->get_framebuffer(), RD::DRAW_CLEAR_COLOR_0, clear_colors);
 	RD::get_singleton()->draw_list_end();
 	rt->clear_requested = false;

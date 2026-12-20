@@ -186,7 +186,7 @@ def run_msbuild(tools: ToolsLocation, sln: str, chdir_to: str, msbuild_args: lis
     return subprocess.call(args, env=msbuild_env, cwd=chdir_to)
 
 
-def build_godot_api(msbuild_tool, module_dir, output_dir, push_nupkgs_local, precision, no_deprecated, werror):
+def build_godot_api(msbuild_tool, module_dir, output_dir, push_nupkgs_local, precision, no_deprecated, werror, extra_msbuild_args=None):
     target_filenames = [
         "GodotSharp.dll",
         "GodotSharp.pdb",
@@ -213,6 +213,8 @@ def build_godot_api(msbuild_tool, module_dir, output_dir, push_nupkgs_local, pre
             args += ["/p:GodotNoDeprecated=true"]
         if werror:
             args += ["/p:TreatWarningsAsErrors=true"]
+        if extra_msbuild_args:
+            args += list(extra_msbuild_args)
 
         sln = os.path.join(module_dir, "glue/GodotSharp/GodotSharp.sln")
         exit_code = run_msbuild(msbuild_tool, sln=sln, chdir_to=module_dir, msbuild_args=args)
@@ -259,10 +261,11 @@ def write_file_if_different(path, content):
         f.write(content)
 
 
-def generate_sdk_package_versions():
+def generate_sdk_package_versions(package_version_override=""):
     # I can't believe importing files in Python is so convoluted when not
     # following the golden standard for packages/modules.
     import os
+    import re
     import sys
     from os.path import dirname
 
@@ -279,7 +282,11 @@ def generate_sdk_package_versions():
     version_status = version_info["status"]
     godotsharp_version_str = "{major}.{minor}.{patch}".format(**version_info)
     godot_dotnet_version_str = "{major}.{minor}.{patch}".format(**version_info)
-    if version_status == "stable":
+    if package_version_override:
+        if not re.fullmatch(r"[0-9A-Za-z.+-]+", package_version_override):
+            raise ValueError(f"Invalid --package-version: {package_version_override!r}")
+        godotsharp_version_str = package_version_override
+    elif version_status == "stable":
         # For stable versions, use the latest revision version available
         # of the Godot .NET packages.
         godot_dotnet_version_str = ".*"
@@ -288,8 +295,6 @@ def generate_sdk_package_versions():
 
         # If version was overridden to be e.g. "beta3", we insert a dot between
         # "beta" and "3" to follow SemVer 2.0.
-        import re
-
         match = re.search(r"[\d]+$", version_status)
         if match:
             pos = match.start()
@@ -310,6 +315,9 @@ def generate_sdk_package_versions():
 
         godotsharp_version_str += f"-{godotsharp_version_status}"
         godot_dotnet_version_str += f"-{godot_dotnet_version_status}"
+
+    if package_version_override and version_status == "stable":
+        godot_dotnet_version_str = ".*"
 
     import version
 
@@ -335,11 +343,8 @@ def generate_sdk_package_versions():
 </Project>
 """
 
-    # We write in ../SdkPackageVersions.props.
-    write_file_if_different(os.path.join(dirname(script_path), "SdkPackageVersions.props"), props)
-
-    # Also write the versioned docs URL to a constant for the Source Generators.
-
+    # Always write the versioned docs URL to a constant for the Source Generators
+    # (gitignored; required on clean clones even when --package-version is set).
     constants = """namespace Godot.SourceGenerators
 {{
 // TODO: This is currently disabled because of https://github.com/dotnet/roslyn/issues/52904
@@ -362,45 +367,87 @@ def generate_sdk_package_versions():
 
     write_file_if_different(os.path.join(generators_dir, "Common.Constants.cs"), constants)
 
+    # We write in ../SdkPackageVersions.props unless overriding package version cleanly in a temp file.
+    if package_version_override:
+        return props
+    write_file_if_different(os.path.join(dirname(script_path), "SdkPackageVersions.props"), props)
+    return None
+
 
 def build_all(
-    msbuild_tool, module_dir, output_dir, godot_platform, dev_debug, push_nupkgs_local, precision, no_deprecated, werror
+    msbuild_tool,
+    module_dir,
+    output_dir,
+    godot_platform,
+    dev_debug,
+    push_nupkgs_local,
+    precision,
+    no_deprecated,
+    werror,
+    package_version="",
 ):
+    import tempfile
+
     # Generate SdkPackageVersions.props and VersionDocsUrl constant
-    generate_sdk_package_versions()
+    override_props = generate_sdk_package_versions(package_version)
+    temp_ctx = tempfile.TemporaryDirectory(prefix="godot-sdk-props-") if override_props else None
+    extra_msbuild_args = []
+    try:
+        if temp_ctx is not None:
+            props_path = os.path.join(temp_ctx.name, "SdkPackageVersions.props")
+            with open(props_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(override_props)
+            extra_msbuild_args = [
+                "/p:GodotSdkPackageVersionsFilePath=" + props_path,
+                "/p:PackageVersion_GodotSharp=" + package_version,
+                "/p:PackageVersion_Godot_NET_Sdk=" + package_version,
+                "/p:PackageVersion_Godot_SourceGenerators=" + package_version,
+            ]
 
-    # Godot API
-    exit_code = build_godot_api(
-        msbuild_tool, module_dir, output_dir, push_nupkgs_local, precision, no_deprecated, werror
-    )
-    if exit_code != 0:
-        return exit_code
+        # Godot API
+        exit_code = build_godot_api(
+            msbuild_tool,
+            module_dir,
+            output_dir,
+            push_nupkgs_local,
+            precision,
+            no_deprecated,
+            werror,
+            extra_msbuild_args=extra_msbuild_args,
+        )
+        if exit_code != 0:
+            return exit_code
 
-    # GodotTools
-    sln = os.path.join(module_dir, "editor/GodotTools/GodotTools.sln")
-    args = ["/restore", "/t:Build", "/p:Configuration=" + ("Debug" if dev_debug else "Release")] + (
-        ["/p:GodotPlatform=" + godot_platform] if godot_platform else []
-    )
-    if push_nupkgs_local:
-        args += ["/p:ClearNuGetLocalCache=true", "/p:PushNuGetToLocalSource=" + push_nupkgs_local]
-    if precision == "double":
-        args += ["/p:GodotFloat64=true"]
-    exit_code = run_msbuild(msbuild_tool, sln=sln, chdir_to=module_dir, msbuild_args=args)
-    if exit_code != 0:
-        return exit_code
+        # GodotTools
+        sln = os.path.join(module_dir, "editor/GodotTools/GodotTools.sln")
+        args = ["/restore", "/t:Build", "/p:Configuration=" + ("Debug" if dev_debug else "Release")] + (
+            ["/p:GodotPlatform=" + godot_platform] if godot_platform else []
+        )
+        if push_nupkgs_local:
+            args += ["/p:ClearNuGetLocalCache=true", "/p:PushNuGetToLocalSource=" + push_nupkgs_local]
+        if precision == "double":
+            args += ["/p:GodotFloat64=true"]
+        args += extra_msbuild_args
+        exit_code = run_msbuild(msbuild_tool, sln=sln, chdir_to=module_dir, msbuild_args=args)
+        if exit_code != 0:
+            return exit_code
 
-    # Godot.NET.Sdk
-    args = ["/restore", "/t:Build", "/p:Configuration=Release"]
-    if push_nupkgs_local:
-        args += ["/p:ClearNuGetLocalCache=true", "/p:PushNuGetToLocalSource=" + push_nupkgs_local]
-    if precision == "double":
-        args += ["/p:GodotFloat64=true"]
-    if no_deprecated:
-        args += ["/p:GodotNoDeprecated=true"]
-    sln = os.path.join(module_dir, "editor/Godot.NET.Sdk/Godot.NET.Sdk.sln")
-    exit_code = run_msbuild(msbuild_tool, sln=sln, chdir_to=module_dir, msbuild_args=args)
-    if exit_code != 0:
-        return exit_code
+        # Godot.NET.Sdk
+        args = ["/restore", "/t:Build", "/p:Configuration=Release"]
+        if push_nupkgs_local:
+            args += ["/p:ClearNuGetLocalCache=true", "/p:PushNuGetToLocalSource=" + push_nupkgs_local]
+        if precision == "double":
+            args += ["/p:GodotFloat64=true"]
+        if no_deprecated:
+            args += ["/p:GodotNoDeprecated=true"]
+        args += extra_msbuild_args
+        sln = os.path.join(module_dir, "editor/Godot.NET.Sdk/Godot.NET.Sdk.sln")
+        exit_code = run_msbuild(msbuild_tool, sln=sln, chdir_to=module_dir, msbuild_args=args)
+        if exit_code != 0:
+            return exit_code
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
 
     return 0
 
@@ -430,6 +477,12 @@ def main():
         help="Build GodotSharp without using deprecated features. This is required, if the engine was built with 'deprecated=no'.",
     )
     parser.add_argument("--werror", action="store_true", default=False, help="Treat compiler warnings as errors.")
+    parser.add_argument(
+        "--package-version",
+        type=str,
+        default="",
+        help="Optional SemVer override for all bundled NuGet packages (GodotSharp, GodotSharpEditor, Godot.NET.Sdk, Godot.SourceGenerators).",
+    )
 
     args = parser.parse_args()
 
@@ -456,6 +509,7 @@ def main():
         args.precision,
         args.no_deprecated,
         args.werror,
+        package_version=args.package_version,
     )
     sys.exit(exit_code)
 

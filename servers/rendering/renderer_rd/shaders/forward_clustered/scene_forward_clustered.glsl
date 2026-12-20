@@ -19,6 +19,20 @@
 
 /* INPUT ATTRIBS */
 
+#ifdef APEX_VERTEX_PULLING
+// Apex pulls packed 32B vertices directly via gl_VertexIndex = (vis_slot << 6) | local_v.
+// Keep identically named fallback globals so every Godot spatial shader compiles cleanly in SHADER_GROUP_APEX.
+vec4 color_attrib = vec4(1.0);
+vec2 uv_attrib = vec2(0.0);
+vec2 uv2_attrib = vec2(0.0);
+vec4 custom0_attrib = vec4(0.0);
+vec4 custom1_attrib = vec4(0.0);
+vec4 custom2_attrib = vec4(0.0);
+vec4 custom3_attrib = vec4(0.0);
+uvec4 bone_attrib = uvec4(0u);
+vec4 weight_attrib = vec4(0.0);
+uint apex_draw_instance_flags = 0u;
+#else
 // Always contains vertex position in XYZ, can contain tangent angle in W.
 layout(location = 0) in vec4 vertex_angle_attrib;
 
@@ -75,6 +89,7 @@ layout(location = 13) in vec4 previous_normal_attrib;
 #endif
 
 #endif // MOTION_VECTORS
+#endif // APEX_VERTEX_PULLING
 
 void axis_angle_to_tbn(vec3 axis, float angle, out vec3 tangent, out vec3 binormal, out vec3 normal) {
 	float c = cos(angle);
@@ -252,11 +267,20 @@ void vertex_shader(vec3 vertex_input,
 #endif
 
 	mat3 model_normal_matrix;
+#ifdef APEX_VERTEX_PULLING
+	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE) || bool(apex_draw_instance_flags & 4u)) {
+		mat3 m3 = mat3(model_matrix);
+		model_normal_matrix = (abs(determinant(m3)) > 1e-12) ? transpose(inverse(m3)) : m3;
+	} else {
+		model_normal_matrix = mat3(model_matrix);
+	}
+#else
 	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
 		model_normal_matrix = transpose(inverse(mat3(model_matrix)));
 	} else {
 		model_normal_matrix = mat3(model_matrix);
 	}
+#endif
 
 	mat4 matrix;
 	mat4 read_model_matrix = model_matrix;
@@ -365,6 +389,7 @@ void vertex_shader(vec3 vertex_input,
 
 	vec4 uv_scale = instances.data[instance_index].uv_scale;
 
+#ifndef APEX_VERTEX_PULLING
 	if (uv_scale != vec4(0.0)) { // Compression enabled
 #ifdef UV_USED
 		uv_interp = (uv_interp - 0.5) * uv_scale.xy;
@@ -373,6 +398,7 @@ void vertex_shader(vec3 vertex_input,
 		uv2_interp = (uv2_interp - 0.5) * uv_scale.zw;
 #endif
 	}
+#endif
 
 #ifdef OVERRIDE_POSITION
 	vec4 position = vec4(1.0);
@@ -765,6 +791,78 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 #endif
 }
 
+#ifdef APEX_VERTEX_PULLING
+void main() {
+	uint vis_slot = uint(gl_VertexIndex) >> 6u;
+	uint local_v = uint(gl_VertexIndex) & 63u;
+
+	ApexVisibleCluster vis = apex_visible_clusters.data[vis_slot];
+	ApexDrawInstance inst = apex_draw_instances.data[vis.draw_instance_id];
+	ApexCluster cl = apex_clusters.data[vis.cluster_id];
+	uint vtx_idx = apex_meshlet_vertices.data[cl.refs.x + local_v];
+	ApexVertex vtx = apex_vertices.data[vtx_idx];
+
+	uint instance_index = inst.base_instance_index;
+	instance_index_interp = instance_index;
+	apex_draw_instance_flags = inst.flags;
+
+	color_attrib = unpackUnorm4x8(vtx.color_rgba8) * inst.color;
+	uv_attrib = vec2(vtx.u, vtx.v);
+
+	vec3 vertex = vec3(vtx.px, vtx.py, vtx.pz);
+#if defined(NORMAL_USED) || defined(TANGENT_USED)
+	vec3 n_unpacked = oct_to_vec3(unpackSnorm2x16(vtx.oct_normal));
+#endif
+#ifdef NORMAL_USED
+	vec3 normal = n_unpacked;
+#endif
+#ifdef TANGENT_USED
+	vec2 st = unpackSnorm2x16(vtx.oct_tangent);
+	vec3 tangent = oct_to_vec3(vec2(st.x, abs(st.y) * 2.0 - 1.0));
+	float binormal_sign = st.y >= 0.0 ? 1.0 : -1.0;
+	vec3 b_raw = cross(n_unpacked, tangent);
+	float b_len = length(b_raw);
+	vec3 binormal = (b_len > 1e-6 ? (b_raw / b_len) : vec3(0.0, 0.0, 1.0)) * binormal_sign;
+#endif
+
+	mat3x4 curr_xform = mat3x4(inst.transform_r0, inst.transform_r1, inst.transform_r2);
+
+#ifdef MOTION_VECTORS
+	mat3x4 prev_xform = mat3x4(inst.prev_transform_r0, inst.prev_transform_r1, inst.prev_transform_r2);
+	global_time = scene_data_block.prev_data.time;
+	vertex_shader(vertex,
+#ifdef NORMAL_USED
+			normal,
+#endif
+#ifdef TANGENT_USED
+			tangent,
+			binormal,
+#endif
+			instance_index, 0u, scene_data_block.prev_data, prev_xform,
+#ifdef USE_DOUBLE_PRECISION
+			instances.data[instance_index].prev_model_precision.xyz,
+#endif
+			prev_screen_position);
+#else
+	vec4 screen_position;
+#endif
+
+	global_time = scene_data_block.data.time;
+	vertex_shader(vertex,
+#ifdef NORMAL_USED
+			normal,
+#endif
+#ifdef TANGENT_USED
+			tangent,
+			binormal,
+#endif
+			instance_index, 0u, scene_data_block.data, curr_xform,
+#ifdef USE_DOUBLE_PRECISION
+			instances.data[instance_index].model_precision.xyz,
+#endif
+			screen_position);
+}
+#else
 void main() {
 	uint instance_index = draw_call.instance_index;
 	if (!sc_multimesh()) {
@@ -858,6 +956,7 @@ void main() {
 
 			screen_position);
 }
+#endif // APEX_VERTEX_PULLING
 
 #[fragment]
 
@@ -890,7 +989,7 @@ void main() {
 #define TEXTURE_STREAMING_MAY_DISCARD
 #endif
 
-#if defined(DEPTH_TEST_DISABLED_USED) || defined(DEPTH_DRAW_NEVER_USED) || (defined(TEXTURE_STREAMING_DEPTH_PREPASS) && !defined(DEPTH_DRAW_ALWAYS_USED))
+#if defined(DEPTH_TEST_DISABLED_USED) || defined(DEPTH_DRAW_NEVER_USED) || (defined(TEXTURE_STREAMING_DEPTH_PREPASS) && !defined(DEPTH_DRAW_ALWAYS_USED) && !defined(DEPTH_TEST_ALWAYS_USED))
 #define TEXTURE_STREAMING_NO_DEPTH_WRITE
 #endif
 
@@ -1202,7 +1301,11 @@ void fragment_shader(in SceneData scene_data) {
 	float anisotropy = 0.0;
 	vec2 anisotropy_flow = vec2(1.0, 0.0);
 	vec3 energy_compensation = vec3(1.0);
+#if defined(CUSTOM_FOG_USED) && defined(FOG_BLEND_USED)
+	vec4 fog = vec4(0.0);
+#else
 	vec4 fog = vec4(0.0, 0.0, 0.0, 1.0);
+#endif
 #if defined(CUSTOM_RADIANCE_USED)
 	vec4 custom_radiance = vec4(0.0);
 #endif
@@ -1488,10 +1591,16 @@ void fragment_shader(in SceneData scene_data) {
 #ifndef MODE_RENDER_DEPTH
 
 #ifndef FOG_DISABLED
-#ifndef CUSTOM_FOG_USED
+#if !defined(CUSTOM_FOG_USED) || defined(FOG_BLEND_USED)
 	// fog must be processed as early as possible and then packed.
 	// to maximize VGPR usage
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
+#ifdef CUSTOM_FOG_USED
+	// Premultiply custom FOG by clamped opacity and convert opacity to transmittance to match volumetric fog.
+	float custom_fog_a = clamp(fog.a, 0.0, 1.0);
+	vec4 custom_fog = vec4(fog.rgb * custom_fog_a, 1.0 - custom_fog_a);
+	fog = vec4(0.0, 0.0, 0.0, 1.0);
+#endif
 
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 		fog = fog_process(vertex);
@@ -1500,6 +1609,12 @@ void fragment_shader(in SceneData scene_data) {
 		fog.a = 1.0 - fog.a;
 	}
 
+#ifdef CUSTOM_FOG_USED
+	// Compose custom FOG behind depth fog before volumetric fog.
+	fog.rgb = custom_fog.rgb * fog.a + fog.rgb;
+	fog.a = custom_fog.a * fog.a;
+#endif
+
 	if (implementation_data.volumetric_fog_enabled) {
 #ifdef USE_MULTIVIEW
 		vec4 volumetric_fog = volumetric_fog_process(combined_uv, -vertex.z);
@@ -1507,7 +1622,12 @@ void fragment_shader(in SceneData scene_data) {
 		vec4 volumetric_fog = volumetric_fog_process(screen_uv, -vertex.z);
 #endif
 		vec4 res = vec4(0.0);
-		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+#ifdef CUSTOM_FOG_USED
+		const bool has_base_fog = true;
+#else
+		const bool has_base_fog = bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG);
+#endif
+		if (has_base_fog) {
 			//must use the full blending equation here to blend fogs
 			if (sc_fog_use_legacy_blending()) {
 				res.a = mix(0.0, fog.a, volumetric_fog.a);
@@ -1528,7 +1648,7 @@ void fragment_shader(in SceneData scene_data) {
 	// Premultiply by opacity and convert opacity to transmittance to match volumetric fog.
 	fog.rgb *= fog.a;
 	fog.a = 1.0 - fog.a;
-#endif //!CUSTOM_FOG_USED
+#endif //!CUSTOM_FOG_USED || FOG_BLEND_USED
 
 	uint fog_rg = packHalf2x16(fog.rg);
 	uint fog_ba = packHalf2x16(fog.ba);

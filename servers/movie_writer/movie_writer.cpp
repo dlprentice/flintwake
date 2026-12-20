@@ -112,27 +112,36 @@ void MovieWriter::begin(const Size2i &p_movie_size, uint32_t p_fps, const String
 		path = "res://" + path;
 	}
 	Ref<DirAccess> dir = DirAccess::open(path);
-	if (dir->get_space_left() < 10 * Math::pow(1024.0, 3.0)) {
+	if (dir.is_valid() && dir->get_space_left() < 10 * Math::pow(1024.0, 3.0)) {
 		// Less than 10 GiB available.
 		WARN_PRINT(vformat("Current available space on disk is low (%s). MovieWriter will fail during movie recording if the disk runs out of available space.", String::humanize_size(dir->get_space_left())));
 	}
 
+	begun = false;
+	frames_written = 0;
 	cpu_time = 0.0f;
 	gpu_time = 0.0f;
 	encoding_time_usec = 0;
 
+	ERR_FAIL_COND_MSG(p_fps == 0, "MovieWriter FPS must be greater than 0.");
 	mix_rate = get_audio_mix_rate();
 	AudioDriverDummy::get_dummy_singleton()->set_mix_rate(mix_rate);
 	AudioDriverDummy::get_dummy_singleton()->set_speaker_mode(AudioDriver::SpeakerMode(get_audio_speaker_mode()));
 	fps = p_fps;
-	if ((mix_rate % fps) != 0) {
+	audio_frame_accum = 0;
+	current_audio_frames = uint32_t(mix_rate / fps);
+	const bool variable_audio = supports_variable_audio_frame_block();
+	if (!variable_audio && (mix_rate % fps) != 0) {
 		WARN_PRINT("MovieWriter's audio mix rate (" + itos(mix_rate) + ") can not be divided by the recording FPS (" + itos(fps) + "). Audio may go out of sync over time.");
 	}
 
 	audio_channels = AudioDriverDummy::get_dummy_singleton()->get_channels();
-	audio_mix_buffer.resize(mix_rate * audio_channels / fps);
+	const uint64_t max_audio_frames = (mix_rate / fps) + ((variable_audio && (mix_rate % fps) != 0) ? 1 : 0);
+	audio_mix_buffer.resize(max_audio_frames * audio_channels);
 
-	write_begin(movie_size, p_fps, p_base_path);
+	Error err = write_begin(movie_size, p_fps, p_base_path);
+	ERR_FAIL_COND_MSG(err != OK, vformat("MovieWriter failed to begin recording '%s' (error %d).", p_base_path, err));
+	begun = true;
 }
 
 void MovieWriter::_bind_methods() {
@@ -184,6 +193,9 @@ void MovieWriter::set_extensions_hint() {
 }
 
 void MovieWriter::add_frame() {
+	if (!begun || fps == 0) {
+		return;
+	}
 	const int movie_time_seconds = Engine::get_singleton()->get_frames_drawn() / fps;
 	const int frame_remainder = Engine::get_singleton()->get_frames_drawn() % fps;
 	const String movie_time = vformat("%s:%s:%s:%s",
@@ -200,6 +212,7 @@ void MovieWriter::add_frame() {
 	RID main_vp_rid = RenderingServer::get_singleton()->viewport_find_from_screen_attachment(DisplayServerEnums::MAIN_WINDOW_ID);
 	RID main_vp_texture = RenderingServer::get_singleton()->viewport_get_texture(main_vp_rid);
 	Ref<Image> vp_tex = RenderingServer::get_singleton()->texture_2d_get(main_vp_texture);
+	ERR_FAIL_COND_MSG(vp_tex.is_null(), "MovieWriter could not read viewport texture (use --display-driver offscreen instead of --headless for GPU rendering).");
 
 	if (vp_tex->get_size() != movie_size) {
 		// Resize the texture to the output resolution if it differs from the current viewport size.
@@ -232,7 +245,7 @@ void MovieWriter::add_frame() {
 	}
 
 	if (RenderingServer::get_singleton()->viewport_is_using_hdr_2d(main_vp_rid)) {
-		if (RenderingServer::get_singleton()->get_current_rendering_method() != "gl_compatibility") {
+		if (RenderingServer::get_singleton()->get_current_rendering_method() != "gl_compatibility" && !RenderingServer::get_singleton()->viewport_is_raw_display_bypass(main_vp_rid)) {
 			vp_tex->linear_to_srgb();
 		}
 		vp_tex->convert(Image::FORMAT_RGBA8);
@@ -243,15 +256,32 @@ void MovieWriter::add_frame() {
 	cpu_time += RenderingServer::get_singleton()->get_frame_setup_time_cpu();
 	gpu_time += RenderingServer::get_singleton()->viewport_get_measured_render_time_gpu(main_vp_rid);
 
-	AudioDriverDummy::get_dummy_singleton()->mix_audio(mix_rate / fps, audio_mix_buffer.ptr());
+	if (supports_variable_audio_frame_block()) {
+		audio_frame_accum += mix_rate;
+		current_audio_frames = uint32_t(audio_frame_accum / fps);
+		audio_frame_accum %= fps;
+	} else {
+		current_audio_frames = uint32_t(mix_rate / fps);
+	}
+
+	AudioDriverDummy::get_dummy_singleton()->mix_audio(current_audio_frames, audio_mix_buffer.ptr());
 
 	uint64_t encoding_start_usec = Time::get_singleton()->get_ticks_usec();
-	write_frame(vp_tex, audio_mix_buffer.ptr());
+	Error frame_err = write_frame(vp_tex, audio_mix_buffer.ptr());
 	uint64_t encoding_end_usec = Time::get_singleton()->get_ticks_usec();
 	encoding_time_usec += encoding_end_usec - encoding_start_usec;
+	if (frame_err == OK) {
+		frames_written++;
+	} else {
+		ERR_PRINT(vformat("MovieWriter failed writing frame %d (error %d).", int64_t(frames_written), frame_err));
+	}
 }
 
 void MovieWriter::end() {
+	if (!begun || fps == 0) {
+		return;
+	}
+	begun = false;
 	uint64_t encoding_start_usec = Time::get_singleton()->get_ticks_usec();
 	write_end();
 	uint64_t encoding_end_usec = Time::get_singleton()->get_ticks_usec();
@@ -267,8 +297,9 @@ void MovieWriter::end() {
 	}
 	print_line(vformat("Done recording movie at path: %s", movie_path));
 
-	const int movie_time_seconds = Engine::get_singleton()->get_frames_drawn() / fps;
-	const int frame_remainder = Engine::get_singleton()->get_frames_drawn() % fps;
+	const uint64_t total_frames = frames_written;
+	const int movie_time_seconds = total_frames / fps;
+	const int frame_remainder = total_frames % fps;
 	const String movie_time = vformat("%s:%s:%s:%s",
 			String::num(movie_time_seconds / 3600, 0).pad_zeros(2),
 			String::num((movie_time_seconds % 3600) / 60, 0).pad_zeros(2),
@@ -281,9 +312,10 @@ void MovieWriter::end() {
 			String::num((real_time_seconds % 3600) / 60, 0).pad_zeros(2),
 			String::num(real_time_seconds % 60, 0).pad_zeros(2));
 
-	print_line(vformat("%d frames at %d FPS (movie length: %s), recorded in %s (%d%% of real-time speed).", Engine::get_singleton()->get_frames_drawn(), fps, movie_time, real_time, (float(MAX(1, movie_time_seconds)) / MAX(1, real_time_seconds)) * 100));
-	print_line(vformat("CPU render time: %.2f seconds (average: %.2f ms/frame)", cpu_time / 1000, cpu_time / Engine::get_singleton()->get_frames_drawn()));
-	print_line(vformat("GPU render time: %.2f seconds (average: %.2f ms/frame)", gpu_time / 1000, gpu_time / Engine::get_singleton()->get_frames_drawn()));
-	print_line(vformat("Encoding time: %.2f seconds (average: %.2f ms/frame)", encoding_time_usec / 1000000.f, encoding_time_usec / 1000.f / Engine::get_singleton()->get_frames_drawn()));
+	const double denom_frames = double(MAX(uint64_t(1), total_frames));
+	print_line(vformat("%d frames at %d FPS (movie length: %s), recorded in %s (%d%% of real-time speed).", int64_t(total_frames), fps, movie_time, real_time, (float(MAX(1, movie_time_seconds)) / MAX(1, real_time_seconds)) * 100));
+	print_line(vformat("CPU render time: %.2f seconds (average: %.2f ms/frame)", cpu_time / 1000, cpu_time / denom_frames));
+	print_line(vformat("GPU render time: %.2f seconds (average: %.2f ms/frame)", gpu_time / 1000, gpu_time / denom_frames));
+	print_line(vformat("Encoding time: %.2f seconds (average: %.2f ms/frame)", encoding_time_usec / 1000000.f, encoding_time_usec / 1000.f / denom_frames));
 	print_line("--------------------------------------------------------------------------------");
 }

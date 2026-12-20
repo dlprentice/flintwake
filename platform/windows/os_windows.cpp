@@ -39,6 +39,7 @@
 #include "core/config/engine.h"
 #include "core/debugger/engine_debugger.h"
 #include "core/debugger/script_debugger.h"
+#include "core/error/error_pipe.h"
 #include "core/os/main_loop.h"
 #include "core/profiling/profiling.h"
 #include "core/version_generated.gen.h"
@@ -49,6 +50,10 @@
 #include "drivers/windows/net_socket_winsock.h"
 #include "drivers/windows/thread_windows.h"
 #include "main/main.h"
+#if defined(RD_ENABLED) && defined(VULKAN_ENABLED)
+#include "drivers/vulkan/display_server_offscreen.h"
+#include "drivers/vulkan/rendering_context_driver_vulkan_offscreen.h"
+#endif
 #include "servers/rendering/rendering_server.h"
 #include "servers/text/text_server.h"
 
@@ -247,6 +252,19 @@ BOOL WINAPI HandlerRoutine(_In_ DWORD dwCtrlType) {
 }
 
 void OS_Windows::alert(const String &p_alert, const String &p_title) {
+	bool headless_or_offscreen = false;
+	if (DisplayServer *ds = DisplayServer::get_singleton()) {
+		const String ds_name = ds->get_name();
+		headless_or_offscreen = (ds_name == "headless" || ds_name == "offscreen");
+	}
+	if (headless_or_offscreen || ErrorPipe::is_headless_alerts_suppressed() || ErrorPipe::is_enabled() || get_environment("FLINTWAKE_NO_GUI_ALERTS") == "1") {
+		if (ErrorPipe::is_enabled()) {
+			const String fields = String("\"title\":") + ErrorPipe::json_escape(p_title) + String(",\"message\":") + ErrorPipe::json_escape(p_alert);
+			ErrorPipe::emit_event("os_alert", "warning", fields.utf8().get_data());
+		}
+		::print_error(vformat("ALERT [%s]: %s", p_title, p_alert));
+		return;
+	}
 	MessageBoxW(nullptr, (LPCWSTR)(p_alert.utf16().get_data()), (LPCWSTR)(p_title.utf16().get_data()), MB_OK | MB_ICONEXCLAMATION | MB_TASKMODAL);
 }
 
@@ -2750,7 +2768,11 @@ bool OS_Windows::_test_create_rendering_device(const String &p_display_driver) c
 	RenderingContextDriver *rcd = nullptr;
 
 #if defined(VULKAN_ENABLED)
-	rcd = memnew(RenderingContextDriverVulkan);
+	if (p_display_driver == "offscreen") {
+		rcd = memnew(RenderingContextDriverVulkanOffscreen);
+	} else {
+		rcd = memnew(RenderingContextDriverVulkan);
+	}
 #endif
 #ifdef D3D12_ENABLED
 	if (rcd == nullptr) {
@@ -2975,6 +2997,9 @@ OS_Windows::OS_Windows(HINSTANCE _hInstance) {
 #endif
 
 	DisplayServerWindows::register_windows_driver();
+#if defined(RD_ENABLED) && defined(VULKAN_ENABLED)
+	DisplayServerOffscreen::register_offscreen_driver();
+#endif
 
 	// Enable ANSI escape code support on Windows 10 v1607 (Anniversary Update) and later.
 	// This lets the engine and projects use ANSI escape codes to color text just like on macOS and Linux.

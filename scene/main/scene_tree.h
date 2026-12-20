@@ -259,6 +259,7 @@ private:
 	friend class Viewport;
 
 	SelfList<Node>::List xform_change_list;
+	bool flushing_transform_notifications = false;
 
 #ifdef DEBUG_ENABLED // No live editor in release build.
 	friend class LiveEditor;
@@ -363,6 +364,8 @@ public:
 	void set_quit_on_go_back(bool p_enable);
 
 	void quit(int p_exit_code = EXIT_SUCCESS);
+	bool is_quit_requested() const { return _quit; }
+	bool is_scene_change_pending() const { return pending_new_scene_id.is_valid(); }
 
 	_FORCE_INLINE_ double get_physics_process_time() const { return physics_process_time; }
 	_FORCE_INLINE_ double get_process_time() const { return process_time; }

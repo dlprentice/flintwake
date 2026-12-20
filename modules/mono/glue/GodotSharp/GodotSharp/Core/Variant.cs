@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Godot.NativeInterop;
 
 namespace Godot;
@@ -19,6 +20,7 @@ public partial struct Variant : IDisposable
     {
         private godot_variant.movable _native;
 
+        private int _disposed;
         private WeakReference<IDisposable>? _weakReferenceToSelf;
 
         public Disposer(in godot_variant.movable nativeVar)
@@ -40,11 +42,25 @@ public partial struct Variant : IDisposable
 
         private void Dispose(bool disposing)
         {
-            _native.DangerousSelfRef.Dispose();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
 
-            if (_weakReferenceToSelf != null)
+            if (DisposablesTracker.TryEnterDisposal())
             {
-                DisposablesTracker.UnregisterDisposable(_weakReferenceToSelf);
+                try
+                {
+                    _native.DangerousSelfRef.Dispose();
+                }
+                finally
+                {
+                    DisposablesTracker.ExitDisposal();
+                }
+            }
+
+            var weakRef = Interlocked.Exchange(ref _weakReferenceToSelf, null);
+            if (weakRef != null)
+            {
+                DisposablesTracker.TryUnregisterDisposable(weakRef);
             }
         }
     }
@@ -95,8 +111,19 @@ public partial struct Variant : IDisposable
     /// Constructs a new <see cref="Godot.NativeInterop.godot_variant"/> from this instance.
     /// The caller is responsible of disposing the new instance to avoid memory leaks.
     /// </summary>
-    public godot_variant CopyNativeVariant() =>
-        NativeFuncs.godotsharp_variant_new_copy((godot_variant)NativeVar);
+    public godot_variant CopyNativeVariant()
+    {
+        godot_variant copy = NativeFuncs.godotsharp_variant_new_copy((godot_variant)NativeVar);
+        KeepAlive();
+        return copy;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly void KeepAlive()
+    {
+        GC.KeepAlive(_disposer);
+        GC.KeepAlive(_obj);
+    }
 
     public void Dispose()
     {

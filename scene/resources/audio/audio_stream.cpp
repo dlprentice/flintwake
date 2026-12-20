@@ -164,8 +164,19 @@ void AudioStreamPlaybackResampled::begin_resample() {
 	internal_buffer[1] = AudioFrame(0.0, 0.0);
 	internal_buffer[2] = AudioFrame(0.0, 0.0);
 	internal_buffer[3] = AudioFrame(0.0, 0.0);
-	//mix buffer
-	_mix_internal(internal_buffer + 4, INTERNAL_BUFFER_LEN);
+	//mix buffer and track EOF in internal_buffer array coordinates
+	int mixed_frames = _mix_internal(internal_buffer + CUBIC_INTERP_HISTORY, INTERNAL_BUFFER_LEN);
+	mixed_frames = CLAMP(mixed_frames, 0, int(INTERNAL_BUFFER_LEN));
+	for (int j = mixed_frames; j < INTERNAL_BUFFER_LEN; j++) {
+		internal_buffer[CUBIC_INTERP_HISTORY + j] = AudioFrame(0.0, 0.0);
+	}
+	if (mixed_frames == 0) {
+		internal_buffer_end = 0;
+	} else if (mixed_frames < INTERNAL_BUFFER_LEN) {
+		internal_buffer_end = int64_t(CUBIC_INTERP_HISTORY) + mixed_frames;
+	} else {
+		internal_buffer_end = -1;
+	}
 	mix_offset = 0;
 }
 
@@ -188,10 +199,25 @@ void AudioStreamPlaybackResampled::_bind_methods() {
 }
 
 int AudioStreamPlaybackResampled::mix(AudioFrame *p_buffer, float p_rate_scale, int p_frames) {
-	float target_rate = AudioServer::get_singleton()->get_mix_rate();
-	float playback_speed_scale = AudioServer::get_singleton()->get_playback_speed_scale();
+	if (p_frames <= 0) {
+		return 0;
+	}
+	const double target_rate = double(AudioServer::get_singleton()->get_mix_rate());
+	const double playback_speed_scale = double(AudioServer::get_singleton()->get_playback_speed_scale());
+	const double stream_rate = double(get_stream_sampling_rate());
 
-	uint64_t mix_increment = uint64_t(((get_stream_sampling_rate() * p_rate_scale * playback_speed_scale) / double(target_rate)) * double(FP_LEN));
+	double effective_ratio = (target_rate > 0.0) ? ((stream_rate * double(p_rate_scale) * playback_speed_scale) / target_rate) : 0.0;
+	if (!Math::is_finite(effective_ratio) || effective_ratio <= 0.0) {
+		for (int j = 0; j < p_frames; j++) {
+			p_buffer[j] = AudioFrame(0.0f, 0.0f);
+		}
+		return 0;
+	}
+	constexpr double MAX_RESAMPLE_RATIO = 64.0;
+	if (effective_ratio > MAX_RESAMPLE_RATIO) {
+		effective_ratio = MAX_RESAMPLE_RATIO;
+	}
+	uint64_t mix_increment = MAX(uint64_t(1), uint64_t(effective_ratio * double(FP_LEN)));
 
 	int mixed_frames_total = -1;
 
@@ -206,18 +232,24 @@ int AudioStreamPlaybackResampled::mix(AudioFrame *p_buffer, float p_rate_scale, 
 		AudioFrame y2 = internal_buffer[idx - 1];
 		AudioFrame y3 = internal_buffer[idx - 0];
 
-		if (idx >= internal_buffer_end && mixed_frames_total == -1) {
-			// The internal buffer ends somewhere in this range, and we haven't yet recorded the number of good frames we have.
+		// Output at mu=0 is y1 = internal_buffer[idx - 2]. Valid samples occupy [0 .. internal_buffer_end - 1].
+		// Only declare EOF once y1 reaches internal_buffer_end so the final source samples are never truncated.
+		if (internal_buffer_end >= 0 && (int64_t(idx) - 2) >= internal_buffer_end && mixed_frames_total == -1) {
 			mixed_frames_total = i;
 		}
 
-		float mu2 = mu * mu;
-		float h11 = mu2 * (mu - 1);
-		float z = mu2 - h11;
-		float h01 = z - h11;
-		float h10 = mu - z;
+		if (mixed_frames_total != -1) {
+			p_buffer[i] = AudioFrame(0.0f, 0.0f);
+			continue;
+		} else {
+			float mu2 = mu * mu;
+			float h11 = mu2 * (mu - 1);
+			float z = mu2 - h11;
+			float h01 = z - h11;
+			float h10 = mu - z;
 
-		p_buffer[i] = y1 + (y2 - y1) * h01 + ((y2 - y0) * h10 + (y3 - y1) * h11) * 0.5;
+			p_buffer[i] = y1 + (y2 - y1) * h01 + ((y2 - y0) * h10 + (y3 - y1) * h11) * 0.5;
+		}
 
 		mix_offset += mix_increment;
 
@@ -226,15 +258,19 @@ int AudioStreamPlaybackResampled::mix(AudioFrame *p_buffer, float p_rate_scale, 
 			internal_buffer[1] = internal_buffer[INTERNAL_BUFFER_LEN + 1];
 			internal_buffer[2] = internal_buffer[INTERNAL_BUFFER_LEN + 2];
 			internal_buffer[3] = internal_buffer[INTERNAL_BUFFER_LEN + 3];
-			int mixed_frames = _mix_internal(internal_buffer + 4, INTERNAL_BUFFER_LEN);
-			if (mixed_frames != INTERNAL_BUFFER_LEN) {
-				// internal_buffer[mixed_frames] is the first frame of silence.
-				internal_buffer_end = mixed_frames;
-			} else {
-				// The internal buffer does not contain the first frame of silence.
-				internal_buffer_end = -1;
+			int64_t shifted_end = (internal_buffer_end >= 0) ? MAX(int64_t(0), internal_buffer_end - INTERNAL_BUFFER_LEN) : -1;
+			int mixed_frames = _mix_internal(internal_buffer + CUBIC_INTERP_HISTORY, INTERNAL_BUFFER_LEN);
+			mixed_frames = CLAMP(mixed_frames, 0, int(INTERNAL_BUFFER_LEN));
+			for (int j = mixed_frames; j < INTERNAL_BUFFER_LEN; j++) {
+				internal_buffer[CUBIC_INTERP_HISTORY + j] = AudioFrame(0.0, 0.0);
 			}
-			mix_offset -= (INTERNAL_BUFFER_LEN << FP_BITS);
+			if (mixed_frames > 0) {
+				internal_buffer_end = (mixed_frames < INTERNAL_BUFFER_LEN) ? (int64_t(CUBIC_INTERP_HISTORY) + mixed_frames) : -1;
+			} else {
+				// Preserve rolled-over EOF position in [0..3], or mark EOF at [4] when the prior chunk was full.
+				internal_buffer_end = (shifted_end >= 0) ? shifted_end : int64_t(CUBIC_INTERP_HISTORY);
+			}
+			mix_offset -= (uint64_t(INTERNAL_BUFFER_LEN) << FP_BITS);
 		}
 	}
 	if (mixed_frames_total == -1 && i == p_frames) {

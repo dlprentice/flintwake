@@ -151,6 +151,9 @@ private:
 			uint64_t particles_render_pass = 0;
 
 			RID uniform_set;
+
+			uint64_t apex_mutation_generation = 0;
+			bool apex_external_buffer_exposed = false;
 		};
 
 		uint32_t blend_shape_count = 0;
@@ -483,6 +486,46 @@ public:
 		return s->uv_scale;
 	}
 
+	_FORCE_INLINE_ uint64_t mesh_surface_get_apex_mutation_generation(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->apex_mutation_generation;
+	}
+
+	_FORCE_INLINE_ bool mesh_surface_is_apex_external_buffer_exposed(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->apex_external_buffer_exposed;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_vertex_buffer_rd_rid_internal(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->vertex_buffer;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_attribute_buffer_rd_rid_internal(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->attribute_buffer;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_index_buffer_rd_rid_internal(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->index_buffer;
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_vertex_buffer_size(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->vertex_buffer_size;
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_attribute_buffer_size(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->attribute_buffer_size;
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_index_buffer_size(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->index_buffer_size;
+	}
+
 	_FORCE_INLINE_ uint32_t mesh_surface_get_lod(void *p_surface, float p_model_scale, float p_distance_threshold, float p_mesh_lod_threshold, uint32_t &r_index_count) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 
@@ -511,6 +554,14 @@ public:
 		} else {
 			return s->lods[p_lod - 1].index_array;
 		}
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_vertices_drawn_count(void *p_surface, uint32_t p_lod) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		if (p_lod > 0 && p_lod <= s->lod_count) {
+			return s->lods[p_lod - 1].index_count;
+		}
+		return s->index_count ? s->index_count : s->vertex_count;
 	}
 
 	_FORCE_INLINE_ void mesh_surface_get_vertex_arrays_and_format(void *p_surface, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, RID &r_vertex_array_rd, RD::VertexFormatID &r_vertex_format) {
@@ -699,6 +750,27 @@ public:
 	void _multimesh_get_motion_vectors_offsets(RID p_multimesh, uint32_t &r_current_offset, uint32_t &r_prev_offset);
 	bool _multimesh_uses_motion_vectors_offsets(RID p_multimesh);
 	bool _multimesh_uses_motion_vectors(RID p_multimesh);
+
+	_FORCE_INLINE_ void multimesh_peek_motion_vectors_offsets(RID p_multimesh, uint32_t &r_current_offset, uint32_t &r_prev_offset) const {
+		const MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+		if (!multimesh || !multimesh->motion_vectors_enabled) {
+			r_current_offset = 0;
+			r_prev_offset = 0;
+			return;
+		}
+		r_current_offset = multimesh->motion_vectors_current_offset;
+		// Match _multimesh_uses_motion_vectors(): previous buffer remains valid while age < 2 frames.
+		r_prev_offset = ((RSG::rasterizer->get_frame_number() - multimesh->motion_vectors_last_change) < 2) ? multimesh->motion_vectors_previous_offset : multimesh->motion_vectors_current_offset;
+	}
+
+	_FORCE_INLINE_ uint64_t multimesh_get_buffer_byte_size(RID p_multimesh) const {
+		const MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+		if (!multimesh || multimesh->instances <= 0 || multimesh->stride_cache == 0) {
+			return 0;
+		}
+		const uint64_t mult = multimesh->motion_vectors_enabled ? 2ULL : 1ULL;
+		return uint64_t(multimesh->instances) * uint64_t(multimesh->stride_cache) * uint64_t(sizeof(float)) * mult;
+	}
 
 	_FORCE_INLINE_ bool multimesh_uses_indirect(RID p_multimesh) const {
 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);

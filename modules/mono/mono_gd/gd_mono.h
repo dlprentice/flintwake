@@ -87,6 +87,8 @@ class GDMono {
 
 #ifdef TOOLS_ENABLED
 	gdmono::PluginCallbacks plugin_callbacks;
+	using FuncRunDotnetTests = int(GD_CLR_STDCALL *)(const char16_t *, const char16_t *, const char16_t *, bool);
+	FuncRunDotnetTests run_dotnet_tests_fn = nullptr;
 #endif
 
 protected:
@@ -147,6 +149,10 @@ public:
 	bool should_initialize();
 
 	void initialize();
+
+#ifdef TOOLS_ENABLED
+	int run_dotnet_tests(const String &p_dll_path, const String &p_filter, const String &p_trx_path, bool p_allow_skip);
+#endif
 
 	GDMono();
 	~GDMono();

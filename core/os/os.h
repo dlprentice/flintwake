@@ -94,6 +94,7 @@ private:
 	bool _stdout_enabled = true;
 	bool _stderr_enabled = true;
 	bool _writing_movie = false;
+	bool _audio_capture = false;
 	bool _in_editor = false;
 	bool _embedded_in_editor = false;
 

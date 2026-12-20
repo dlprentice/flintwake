@@ -35,6 +35,7 @@
 #include "core/core_globals.h"
 #include "core/crypto/crypto.h"
 #include "core/debugger/engine_debugger.h"
+#include "core/error/error_pipe.h"
 #include "core/extension/extension_api_dump.h"
 #include "core/extension/gdextension_interface_dump.gen.h"
 #include "core/extension/gdextension_interface_header_generator.h"
@@ -70,6 +71,7 @@
 #include "scene/register_scene_types.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/theme/theme_db.h"
+#include "servers/audio/audio_capture_tap.h"
 #include "servers/audio/audio_driver_dummy.h"
 #include "servers/audio/audio_server.h"
 #include "servers/camera/camera_server.h"
@@ -148,7 +150,19 @@
 #include "modules/modules_enabled.gen.h" // For mono.
 
 #if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+#include "modules/mono/csharp_script.h"
 #include "modules/mono/editor/bindings_generator.h"
+#endif
+
+#ifdef UNIX_ENABLED
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #ifdef MODULE_GDSCRIPT_ENABLED
@@ -157,6 +171,26 @@
 #include "modules/gdscript/language_server/gdscript_language_server.h"
 #endif // TOOLS_ENABLED && !GDSCRIPT_NO_LSP
 #endif // MODULE_GDSCRIPT_ENABLED
+
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+#include "modules/agent_bridge/agent_bridge_hooks.h"
+#endif // MODULE_AGENT_BRIDGE_ENABLED
+
+#ifdef WINDOWS_ENABLED
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifdef ERROR
+#undef ERROR
+#endif
+#ifdef DELETE
+#undef DELETE
+#endif
+#endif
 
 /* Static members */
 
@@ -213,6 +247,10 @@ static bool project_manager = false;
 static bool cmdline_tool = false;
 static String locale;
 static String log_file;
+static String mcp_socket_path;
+static String agent_journal_dir;
+static bool mcp_paused = false;
+static bool dump_mcp_schema = false;
 static bool show_help = false;
 static uint64_t quit_after = 0;
 #ifdef TOOLS_ENABLED
@@ -276,6 +314,8 @@ static int frame_delay = 0;
 static int audio_output_latency = 0;
 static bool disable_render_loop = false;
 static int fixed_fps = -1;
+static bool sim_clock = false;
+static int configured_error_fd = -1;
 static MovieWriter *movie_writer = nullptr;
 static bool disable_vsync = false;
 static bool print_fps = false;
@@ -287,6 +327,23 @@ static bool dump_extension_api = false;
 static bool include_docs_in_extension_api_dump = false;
 static bool validate_extension_api = false;
 static String validate_extension_api_file;
+static String export_templates_dir_cli;
+#endif
+static bool no_write_project = false;
+static String original_project_path;
+static String saved_initial_cwd;
+static String no_write_staging_dir;
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+static String test_dotnet_dll;
+static String test_dotnet_filter;
+static String test_dotnet_trx;
+static bool test_dotnet_allow_skip = false;
+static bool test_dotnet_executed = false;
+#endif
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+static String dump_skills_dir;
+static bool validate_shaders = false;
+static String validate_shaders_path;
 #endif
 bool profile_gpu = false;
 
@@ -295,6 +352,437 @@ bool profile_gpu = false;
 static const String NULL_DISPLAY_DRIVER("headless");
 static const String EMBEDDED_DISPLAY_DRIVER("embedded");
 static const String NULL_AUDIO_DRIVER("Dummy");
+
+namespace {
+
+#ifdef UNIX_ENABLED
+bool resolve_canonical_posix(const String &p_path, String &r_out) {
+	CharString u8 = p_path.utf8();
+	char resolved[PATH_MAX];
+	if (::realpath(u8.get_data(), resolved) == nullptr) {
+		return false;
+	}
+	r_out = String::utf8(resolved);
+	return true;
+}
+
+bool is_path_inside_or_equal(const String &p_child, const String &p_parent) {
+	String parent = p_parent.trim_suffix("/");
+	String child = p_child.trim_suffix("/");
+	if (parent.is_empty()) {
+		return child.begins_with("/");
+	}
+	return child == parent || child.begins_with(parent + "/");
+}
+
+String compute_relative_path(const String &p_from_dir, const String &p_target) {
+	Vector<String> from_parts = p_from_dir.trim_suffix("/").split("/", false);
+	Vector<String> to_parts = p_target.trim_suffix("/").split("/", false);
+	int common = 0;
+	while (common < from_parts.size() && common < to_parts.size() && from_parts[common] == to_parts[common]) {
+		common++;
+	}
+	String rel;
+	for (int i = common; i < from_parts.size(); i++) {
+		if (!rel.is_empty()) {
+			rel += "/";
+		}
+		rel += "..";
+	}
+	for (int i = common; i < to_parts.size(); i++) {
+		if (!rel.is_empty()) {
+			rel += "/";
+		}
+		rel += to_parts[i];
+	}
+	return rel.is_empty() ? String(".") : rel;
+}
+
+bool copy_file_writable_posix(int p_src_dirfd, int p_dst_dirfd, const char *p_name) {
+	int in_fd = ::openat(p_src_dirfd, p_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (in_fd < 0) {
+		return false;
+	}
+	struct stat fst = {};
+	if (::fstat(in_fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+		::close(in_fd);
+		return false;
+	}
+	mode_t dst_mode = 0600 | (fst.st_mode & 0111);
+	int out_fd = ::openat(p_dst_dirfd, p_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, dst_mode);
+	if (out_fd < 0) {
+		::close(in_fd);
+		return false;
+	}
+	uint8_t buf[65536];
+	bool ok = true;
+	while (true) {
+		ssize_t r = ::read(in_fd, buf, sizeof(buf));
+		if (r == 0) {
+			break;
+		}
+		if (r < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			ok = false;
+			break;
+		}
+		ssize_t off = 0;
+		while (off < r) {
+			ssize_t w = ::write(out_fd, buf + off, size_t(r - off));
+			if (w < 0) {
+				if (errno == EINTR) {
+					continue;
+				}
+				ok = false;
+				break;
+			}
+			off += w;
+		}
+		if (!ok) {
+			break;
+		}
+	}
+	if (ok && ::fchmod(out_fd, dst_mode) != 0) {
+		ok = false;
+	}
+	if (::close(out_fd) != 0) {
+		ok = false;
+	}
+	::close(in_fd);
+	return ok;
+}
+
+// Takes ownership of p_src_dirfd and always closes it (via closedir or close).
+bool copy_tree_writable_posix(int p_src_dirfd, int p_dst_dirfd, const String &p_src_dir, const String &p_src_root_canon, bool p_is_root) {
+	DIR *dir = ::fdopendir(p_src_dirfd);
+	if (!dir) {
+		::close(p_src_dirfd);
+		return false;
+	}
+	bool ok = true;
+	struct dirent *ent = nullptr;
+	while (true) {
+		errno = 0;
+		ent = ::readdir(dir);
+		if (!ent) {
+			if (errno != 0) {
+				ok = false;
+			}
+			break;
+		}
+		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0 ||
+				strcmp(ent->d_name, ".git") == 0 || strcmp(ent->d_name, ".worktrees") == 0 ||
+				strcmp(ent->d_name, "local-data") == 0) {
+			continue;
+		}
+		if (p_is_root && strcmp(ent->d_name, ".godot") == 0) {
+			// Always isolate .godot cache inside staging; never follow or copy a source .godot symlink.
+#ifdef MODULE_MONO_ENABLED
+			// Preserve pre-built managed assemblies (.godot/mono/temp/bin) via O_NOFOLLOW openat chain.
+			static const char *const k_mono_bin_parts[] = { ".godot", "mono", "temp", "bin" };
+			int cur_src_fd = ::dup(p_src_dirfd);
+			String cur_src = p_src_dir;
+			bool chain_ok = (cur_src_fd >= 0);
+			for (const char *part : k_mono_bin_parts) {
+				if (!chain_ok) {
+					break;
+				}
+				int next_src_fd = ::openat(cur_src_fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+				::close(cur_src_fd);
+				cur_src_fd = next_src_fd;
+				if (cur_src_fd < 0) {
+					chain_ok = false;
+					break;
+				}
+				cur_src = cur_src.path_join(String::utf8(part));
+			}
+			if (chain_ok) {
+				int cur_fd = ::dup(p_dst_dirfd);
+				if (cur_fd < 0) {
+					::close(cur_src_fd);
+					ok = false;
+					break;
+				}
+				for (const char *part : k_mono_bin_parts) {
+					if (::mkdirat(cur_fd, part, 0700) != 0 && errno != EEXIST) {
+						::close(cur_fd);
+						cur_fd = -1;
+						ok = false;
+						break;
+					}
+					int next_fd = ::openat(cur_fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+					::close(cur_fd);
+					cur_fd = next_fd;
+					if (cur_fd < 0) {
+						ok = false;
+						break;
+					}
+				}
+				if (cur_fd >= 0) {
+					// Transfers ownership of cur_src_fd to copy_tree_writable_posix.
+					bool sub_ok = copy_tree_writable_posix(cur_src_fd, cur_fd, cur_src, p_src_root_canon, false);
+					::close(cur_fd);
+					if (!sub_ok) {
+						ok = false;
+						break;
+					}
+				} else {
+					::close(cur_src_fd);
+				}
+				if (!ok) {
+					break;
+				}
+			}
+#endif
+			continue;
+		}
+		String name = String::utf8(ent->d_name);
+		String src_item = p_src_dir.path_join(name);
+		struct stat st = {};
+		if (::fstatat(p_src_dirfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+			ok = false;
+			break;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			int sub_src_fd = ::openat(p_src_dirfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			if (sub_src_fd < 0) {
+				ok = false;
+				break;
+			}
+			// Skip subdirectories ignored by Godot (.gdignore) to keep staging lean.
+			struct stat ign_st = {};
+			if (::fstatat(sub_src_fd, ".gdignore", &ign_st, AT_SYMLINK_NOFOLLOW) == 0) {
+				::close(sub_src_fd);
+				continue;
+			}
+			if (::mkdirat(p_dst_dirfd, ent->d_name, 0700) != 0) {
+				::close(sub_src_fd);
+				ok = false;
+				break;
+			}
+			int sub_fd = ::openat(p_dst_dirfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			if (sub_fd < 0) {
+				::close(sub_src_fd);
+				ok = false;
+				break;
+			}
+			bool sub_ok = copy_tree_writable_posix(sub_src_fd, sub_fd, src_item, p_src_root_canon, false);
+			::close(sub_fd);
+			if (!sub_ok) {
+				ok = false;
+				break;
+			}
+		} else if (S_ISLNK(st.st_mode)) {
+			// Fail closed on symlinks escaping the staged project tree so writes can never leak into source.
+			String canon_target;
+			if (!resolve_canonical_posix(src_item, canon_target) || !is_path_inside_or_equal(canon_target, p_src_root_canon)) {
+				OS::get_singleton()->print("Error: --no-write-project refuses symlink '%s' pointing outside the project root.\n", src_item.utf8().get_data());
+				ok = false;
+				break;
+			}
+			String src_dir_canon;
+			if (!resolve_canonical_posix(p_src_dir, src_dir_canon)) {
+				ok = false;
+				break;
+			}
+			String safe_rel = compute_relative_path(src_dir_canon, canon_target);
+			CharString rel_u8 = safe_rel.utf8();
+			if (::symlinkat(rel_u8.get_data(), p_dst_dirfd, ent->d_name) != 0) {
+				ok = false;
+				break;
+			}
+		} else if (S_ISREG(st.st_mode)) {
+			if (!copy_file_writable_posix(p_src_dirfd, p_dst_dirfd, ent->d_name)) {
+				ok = false;
+				break;
+			}
+		}
+	}
+	::closedir(dir);
+	return ok;
+}
+
+void remove_tree_fd_posix(int p_dirfd) {
+	::fchmod(p_dirfd, 0700);
+	DIR *dir = ::fdopendir(p_dirfd);
+	if (!dir) {
+		::close(p_dirfd);
+		return;
+	}
+	struct dirent *ent = nullptr;
+	while ((ent = ::readdir(dir)) != nullptr) {
+		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+			continue;
+		}
+		struct stat st = {};
+		if (::fstatat(p_dirfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+			continue;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			int sub_fd = ::openat(p_dirfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			if (sub_fd >= 0) {
+				remove_tree_fd_posix(sub_fd);
+			}
+			::unlinkat(p_dirfd, ent->d_name, AT_REMOVEDIR);
+		} else {
+			::unlinkat(p_dirfd, ent->d_name, 0);
+		}
+	}
+	::closedir(dir);
+}
+
+void remove_tree_posix(const String &p_dir) {
+	CharString dir_u8 = p_dir.utf8();
+	int root_fd = ::open(dir_u8.get_data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (root_fd < 0) {
+		return;
+	}
+	remove_tree_fd_posix(root_fd);
+	::rmdir(dir_u8.get_data());
+}
+#elif defined(WINDOWS_ENABLED)
+String normalize_win32_final_path(const String &p_raw) {
+	String out = p_raw.replace_char('\\', '/');
+	String low = out.to_lower();
+	if (low.begins_with("//?/unc/")) {
+		out = "//" + out.substr(8);
+	} else if (low.begins_with("//?/")) {
+		out = out.substr(4);
+	}
+	while (out.length() > 3 && out.ends_with("/")) {
+		out = out.left(out.length() - 1);
+	}
+	return out;
+}
+
+bool resolve_canonical_win32_from_handle(HANDLE p_handle, String &r_out) {
+	DWORD needed = ::GetFinalPathNameByHandleW(p_handle, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+	if (needed == 0) {
+		return false;
+	}
+	Vector<wchar_t> buf;
+	buf.resize(int64_t(needed) + 1);
+	DWORD written = ::GetFinalPathNameByHandleW(p_handle, buf.ptrw(), needed + 1, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+	if (written == 0 || written >= needed + 1) {
+		return false;
+	}
+	String raw = String::utf16((const char16_t *)buf.ptr(), written);
+	r_out = normalize_win32_final_path(raw);
+	return !r_out.is_empty();
+}
+
+bool resolve_canonical_win32(const String &p_path, String &r_out) {
+	if (p_path.is_empty()) {
+		return false;
+	}
+	String win_path = p_path.replace_char('/', '\\');
+	Char16String w = win_path.utf16();
+	HANDLE h = ::CreateFileW((LPCWSTR)w.get_data(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (h == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	BY_HANDLE_FILE_INFORMATION bhfi = {};
+	bool is_dir = ::GetFileInformationByHandle(h, &bhfi) && ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+	bool ok = is_dir && resolve_canonical_win32_from_handle(h, r_out);
+	::CloseHandle(h);
+	return ok;
+}
+
+bool is_path_inside_or_equal_win32(const String &p_child, const String &p_parent) {
+	String child = p_child.replace_char('\\', '/').to_lower();
+	String parent = p_parent.replace_char('\\', '/').to_lower();
+	while (!child.is_empty() && child.ends_with("/")) {
+		child = child.left(child.length() - 1);
+	}
+	while (!parent.is_empty() && parent.ends_with("/")) {
+		parent = parent.left(parent.length() - 1);
+	}
+	if (child.is_empty() || parent.is_empty()) {
+		return true; // Fail closed on empty canonical paths.
+	}
+	return child == parent || child.begins_with(parent + "/");
+}
+
+bool allocate_exclusive_staging_dir_win32(const String &p_tmp_root_canon, const String &p_src_proj_canon, String &r_stage_dir) {
+	for (int attempt = 0; attempt < 64; attempt++) {
+		uint8_t rnd[12] = {};
+		if (OS::get_singleton()->get_entropy(rnd, sizeof(rnd)) != OK) {
+			return false;
+		}
+		String candidate = p_tmp_root_canon.path_join("flintwake-nowrite-" + String::hex_encode_buffer(rnd, sizeof(rnd)));
+		String candidate_win = candidate.replace_char('/', '\\');
+		Char16String w = candidate_win.utf16();
+		if (!::CreateDirectoryW((LPCWSTR)w.get_data(), nullptr)) {
+			if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+				continue;
+			}
+			return false;
+		}
+		// Inspect the created path without following a swapped reparse point, then re-verify
+		// canonical containment against parent-junction swap races.
+		HANDLE h = ::CreateFileW((LPCWSTR)w.get_data(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (h == INVALID_HANDLE_VALUE) {
+			return false;
+		}
+		BY_HANDLE_FILE_INFORMATION bhfi = {};
+		bool valid_dir = ::GetFileInformationByHandle(h, &bhfi) &&
+				((bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) &&
+				((bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+		String created_canon;
+		bool canon_ok = valid_dir && resolve_canonical_win32_from_handle(h, created_canon);
+		::CloseHandle(h);
+		if (!valid_dir) {
+			return false;
+		}
+		if (!canon_ok || is_path_inside_or_equal_win32(created_canon, p_src_proj_canon)) {
+			::RemoveDirectoryW((LPCWSTR)w.get_data());
+			return false;
+		}
+		r_stage_dir = created_canon;
+		return true;
+	}
+	return false;
+}
+#endif
+
+void cleanup_no_write_staging() {
+	if (no_write_staging_dir.is_empty()) {
+		return;
+	}
+	if (OS::get_singleton() && !saved_initial_cwd.is_empty()) {
+		OS::get_singleton()->set_cwd(saved_initial_cwd);
+	}
+#ifdef TOOLS_ENABLED
+	EditorPaths::set_no_write_project_roots(String(), String());
+#endif
+#ifdef UNIX_ENABLED
+	remove_tree_posix(no_write_staging_dir);
+#elif defined(WINDOWS_ENABLED)
+	String stage_win = no_write_staging_dir.replace_char('/', '\\');
+	Char16String w = stage_win.utf16();
+	DWORD attrs = ::GetFileAttributesW((LPCWSTR)w.get_data());
+	if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+		Ref<DirAccess> da = DirAccess::open(no_write_staging_dir);
+		if (da.is_valid()) {
+			da->erase_contents_recursive();
+		}
+		::RemoveDirectoryW((LPCWSTR)w.get_data());
+	}
+#else
+	Ref<DirAccess> da = DirAccess::open(no_write_staging_dir);
+	if (da.is_valid()) {
+		da->erase_contents_recursive();
+	}
+	DirAccess::remove_absolute(no_write_staging_dir);
+#endif
+	no_write_staging_dir = "";
+	original_project_path = "";
+	saved_initial_cwd = "";
+}
+
+} // namespace
 
 // The length of the longest column in the command-line help we should align to
 // (excluding the 2-space left and right margins).
@@ -564,6 +1052,9 @@ void Main::print_help(const char *p_binary) {
 	OS::get_singleton()->print("].\n");
 	print_help_option("--audio-output-latency <ms>", "Override audio output latency in milliseconds (default is 15 ms).\n");
 	print_help_option("", "Lower values make sound playback more reactive but increase CPU usage, and may result in audio cracking if the CPU can't keep up.\n");
+	print_help_option("--audio-out <wav_path>", "Enable deterministic offline PCM WAV capture synchronized to SimClock (implies --audio-driver Capture and --sim-clock; incompatible with --write-movie).\n");
+	print_help_option("--audio-out-rate <hz>", "Override sample rate for --audio-out WAV capture (8000..192000, default configured mix rate).\n");
+	print_help_option("--audio-out-format <fmt>", "Sample format for --audio-out WAV capture: 'pcm16' (default) or 'f32'.\n");
 
 	print_help_option("--rendering-method <renderer>", "Renderer name. Requires driver support.\n");
 	print_help_option("--rendering-driver <driver>", "Rendering driver (depends on display driver).\n");
@@ -573,6 +1064,19 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--headless", "Enable headless mode (--display-driver headless --audio-driver Dummy). Useful for servers and with --script.\n");
 	print_help_option("--log-file <file>", "Write output/error log to the specified path instead of the default location defined by the project.\n");
 	print_help_option("", "<file> path should be absolute or relative to the project directory.\n");
+	print_help_option("--error-fd <fd>", "Stream structured JSONL engine/script/shader errors to an inherited writable file descriptor (>2).\n");
+#if defined(LINUXBSD_ENABLED) || defined(WINDOWS_ENABLED)
+	print_help_option("--isolated-xdg <dir>", "Isolate user config/data/cache under <dir>/{config,data,cache} (Windows maps APPDATA=config, LOCALAPPDATA=cache).\n");
+#endif
+	print_help_option("--lifetime=<mode>", "Set C# native lifetime diagnostics mode ('default' or 'strict': reports undisposed wrappers at shutdown and late finalizers on --error-fd).\n");
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	print_help_option("--mcp-socket <path>", "Start the Flintwake Unix-socket MCP agent bridge at <path> (runtime only, supports empty-scene launch).\n");
+	print_help_option("--mcp-paused", "Start the MCP agent bridge in step-gated paused mode (implies --sim-clock).\n");
+	print_help_option("--agent-journal <dir>", "Directory for durable Baku scene snapshots and captures (default: user://flintwake_journal).\n");
+	print_help_option("--dump-mcp-schema", "Print the exact MCP tools/list JSON schema to stdout and exit.\n");
+	print_help_option("--dump-skills <dir>", "Generate live-introspected Flintwake agent skills (SKILL.md, tools_reference.md, classdb_summary.json) into <dir> and exit.\n");
+	print_help_option("--validate-shaders [res://path]", "Headless pre-validation of project .gdshader files (JSONL to --error-fd, JSON summary to stdout, exit 1 on failure).\n");
+#endif
 	print_help_option("--write-movie <file>", "Write a video to the specified path (usually with .avi or .png extension).\n");
 	print_help_option("", "--fixed-fps is forced when enabled, but it can be used to change movie FPS.\n");
 	print_help_option("", "--disable-vsync can speed up movie writing but makes interaction more difficult.\n");
@@ -603,14 +1107,21 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--profiling", "Enable profiling in the script debugger.\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
 #endif
 	print_help_option("--gpu-profile", "Show a GPU profile of the tasks that took the most time during frame rendering.\n");
-	print_help_option("--gpu-validation", "Enable graphics API validation layers for debugging.\n");
+	print_help_option("--gpu-validation", "Enable graphics API validation layers for debugging (use --gpu-validation=sync for Vulkan synchronization validation, fail-closed if layers missing).\n");
+	print_help_option("--pso-telemetry[=min_us]", "Emit per-pipeline compile timing events to --error-fd (optional minimum duration in microseconds).\n");
 #ifdef DEBUG_ENABLED
 	print_help_option("--gpu-abort", "Abort on graphics API usage errors (usually validation layer errors). May help see the problem if your system freezes.\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
 #endif
 	print_help_option("--generate-spirv-debug-info", "Generate SPIR-V debug information (Vulkan only). This allows source-level shader debugging with RenderDoc.\n");
 	print_help_option("--clear-shader-cache", "Clear the shader_cache directory at launch, so it's re-generated.\n");
-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED) || defined(RELEASE_PROFILE_ENABLED)
+#if defined(RELEASE_PROFILE_ENABLED) && !defined(DEBUG_ENABLED)
+	print_help_option("--extra-gpu-memory-tracking", "Enables additional memory tracking (see class reference for `RenderingDevice.get_driver_and_device_memory_report()` and linked methods). Currently only implemented for Vulkan. Enabling this feature may cause crashes on some systems due to buggy drivers or bugs in the Vulkan Loader. See https://github.com/godotengine/godot/issues/95967\n");
+#else
 	print_help_option("--extra-gpu-memory-tracking", "Enables additional memory tracking (see class reference for `RenderingDevice.get_driver_and_device_memory_report()` and linked methods). Currently only implemented for Vulkan. Enabling this feature may cause crashes on some systems due to buggy drivers or bugs in the Vulkan Loader. See https://github.com/godotengine/godot/issues/95967\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
+#endif
+#endif
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	print_help_option("--accurate-breadcrumbs", "Force barriers between breadcrumbs. Useful for narrowing down a command causing GPU resets. Currently only implemented for Vulkan.\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
 #endif
 #ifdef DEBUG_ENABLED
@@ -630,6 +1141,7 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--disable-render-loop", "Disable render loop so rendering only occurs when called explicitly from script.\n");
 	print_help_option("--disable-crash-handler", "Disable crash handler when supported by the platform code.\n");
 	print_help_option("--fixed-fps <fps>", "Force a fixed number of frames per second. This setting disables real-time synchronization.\n");
+	print_help_option("--sim-clock", "Enable deterministic rational SimClock (exact physics accumulator and virtualized script Time.get_ticks_*, defaults to 60 FPS if --fixed-fps is unset).\n");
 	print_help_option("--delta-smoothing <enable>", "Enable or disable frame delta smoothing [\"enable\", \"disable\"].\n");
 	print_help_option("--print-fps", "Print the frames per second to the stdout.\n");
 #ifdef TOOLS_ENABLED
@@ -648,6 +1160,14 @@ void Main::print_help(const char *p_binary) {
 #ifdef TOOLS_ENABLED
 	print_help_option("--import", "Starts the editor, waits for any resources to be imported, and then quits.\n", CLI_OPTION_AVAILABILITY_EDITOR);
 	print_help_option("--export-release <preset> <path>", "Export the project in release mode using the given preset and output path. The preset name should match one defined in \"export_presets.cfg\".\n", CLI_OPTION_AVAILABILITY_EDITOR);
+	print_help_option("--export-templates-dir <dir>", "Override the export templates root directory (fail-closed if missing; never falls back to default user templates).\n", CLI_OPTION_AVAILABILITY_EDITOR);
+	print_help_option("--no-write-project", "Stage an ephemeral writable copy of the project tree so --import / --export-* never creates .godot/.uid/.import files in the source tree.\n");
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+	print_help_option("--test-dotnet <dll>", "Execute C# unit/engine tests from <dll> on the live Godot main thread and exit with 0 (pass), 1 (fail), 2 (empty), or 3 (skipped).\n");
+	print_help_option("--test-filter <substr>", "Case-insensitive substring filter for --test-dotnet test names.\n");
+	print_help_option("--test-trx <path>", "Write VSTest TRX XML results for --test-dotnet to <path>.\n");
+	print_help_option("--test-allow-skip", "Allow skipped test cases in --test-dotnet without failing closed.\n");
+#endif
 	print_help_option("", "<path> should be absolute or relative to the project directory, and include the filename for the binary (e.g. \"builds/game.exe\").\n");
 	print_help_option("", "The target directory must exist.\n");
 	print_help_option("--export-debug <preset> <path>", "Export the project in debug mode using the given preset and output path. See --export-release description for other considerations.\n", CLI_OPTION_AVAILABILITY_EDITOR);
@@ -700,6 +1220,7 @@ Error Main::test_setup() {
 	OS::get_singleton()->initialize();
 
 	CoreGlobals::print_ready = true;
+	const String startup_cwd = OS::get_singleton()->get_cwd();
 
 	engine = memnew(Engine);
 
@@ -924,6 +1445,10 @@ void Main::test_cleanup() {
 
 	unregister_core_types();
 
+	// Flush and close structured error pipe after shutdown/leak diagnostics finish.
+	ErrorPipe::shutdown();
+	configured_error_fd = -1;
+
 	OS::get_singleton()->finalize_core();
 
 	Thread::release_main_thread();
@@ -991,6 +1516,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	OS::get_singleton()->initialize();
 
 	CoreGlobals::print_ready = true;
+	const String startup_cwd = OS::get_singleton()->get_cwd();
 
 #if !defined(OVERRIDE_PATH_ENABLED) && !defined(TOOLS_ENABLED)
 	String old_cwd = OS::get_singleton()->get_cwd();
@@ -1088,6 +1614,11 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 	bool delta_smoothing_override = false;
 	bool load_shell_env = false;
+	bool requested_capture_audio_driver = false;
+	String audio_out_path;
+	int audio_out_rate = -1;
+	bool audio_out_float32 = false;
+	const String initial_cwd = OS::get_singleton()->get_cwd();
 
 	String rendering_driver = "";
 	String rendering_method = "";
@@ -1113,6 +1644,8 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 	packed_data->add_pack_source(zip_packed_data);
 #endif
+
+	Engine::singleton->lifetime_strict = (OS::get_singleton()->get_environment("FLINTWAKE_LIFETIME_STRICT") == "1");
 
 	// Exit error code used in the `goto error` conditions.
 	// It's returned as the program exit code. ERR_HELP is special cased and handled as success (0).
@@ -1196,9 +1729,15 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				audio_driver = N->get();
 
 				bool found = false;
-				for (int i = 0; i < AudioDriverManager::get_driver_count(); i++) {
-					if (audio_driver == AudioDriverManager::get_driver(i)->get_name()) {
-						found = true;
+				if (audio_driver == "Capture") {
+					requested_capture_audio_driver = true;
+					audio_driver = NULL_AUDIO_DRIVER;
+					found = true;
+				} else {
+					for (int i = 0; i < AudioDriverManager::get_driver_count(); i++) {
+						if (audio_driver == AudioDriverManager::get_driver(i)->get_name()) {
+							found = true;
+						}
 					}
 				}
 
@@ -1216,7 +1755,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 						OS::get_singleton()->print("'%s'", AudioDriverManager::get_driver(i)->get_name());
 					}
 
-					OS::get_singleton()->print(".\n");
+					OS::get_singleton()->print(", and 'Capture'.\n");
 
 					goto error;
 				}
@@ -1224,6 +1763,64 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				N = N->next();
 			} else {
 				OS::get_singleton()->print("Missing audio driver argument, aborting.\n");
+				goto error;
+			}
+		} else if (arg == "--audio-out" || arg.begins_with("--audio-out=")) {
+			if (arg.begins_with("--audio-out=")) {
+				audio_out_path = arg.substr(12);
+			} else if (N) {
+				if (N->get().begins_with("--") || N->get() == "-") {
+					OS::get_singleton()->print("Missing output WAV path argument for --audio-out (got flag '%s'), aborting.\n", N->get().utf8().get_data());
+					goto error;
+				}
+				audio_out_path = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing output WAV path argument for --audio-out, aborting.\n");
+				goto error;
+			}
+			if (audio_out_path.is_empty()) {
+				OS::get_singleton()->print("Empty output WAV path argument for --audio-out, aborting.\n");
+				goto error;
+			}
+		} else if (arg == "--audio-out-rate" || arg.begins_with("--audio-out-rate=")) {
+			String rate_str;
+			if (arg.begins_with("--audio-out-rate=")) {
+				rate_str = arg.substr(17);
+			} else if (N) {
+				rate_str = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing sample rate argument for --audio-out-rate, aborting.\n");
+				goto error;
+			}
+			if (!rate_str.is_valid_int()) {
+				OS::get_singleton()->print("Invalid --audio-out-rate '%s', aborting.\n", rate_str.utf8().get_data());
+				goto error;
+			}
+			int64_t rate_val = rate_str.to_int();
+			if (rate_val < 8000 || rate_val > 192000) {
+				OS::get_singleton()->print("--audio-out-rate '%s' out of range (8000..192000), aborting.\n", rate_str.utf8().get_data());
+				goto error;
+			}
+			audio_out_rate = int(rate_val);
+		} else if (arg == "--audio-out-format" || arg.begins_with("--audio-out-format=")) {
+			String fmt;
+			if (arg.begins_with("--audio-out-format=")) {
+				fmt = arg.substr(19).to_lower();
+			} else if (N) {
+				fmt = N->get().to_lower();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing format argument for --audio-out-format (expected 'pcm16' or 'f32'), aborting.\n");
+				goto error;
+			}
+			if (fmt == "pcm16") {
+				audio_out_float32 = false;
+			} else if (fmt == "f32") {
+				audio_out_float32 = true;
+			} else {
+				OS::get_singleton()->print("Invalid --audio-out-format '%s' (expected 'pcm16' or 'f32'), aborting.\n", fmt.utf8().get_data());
 				goto error;
 			}
 		} else if (arg == "--audio-output-latency") {
@@ -1315,6 +1912,44 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			}
 		} else if (arg == "--gpu-validation") {
 			Engine::singleton->use_validation_layers = true;
+		} else if (arg == "--gpu-validation=sync") {
+			Engine::singleton->use_validation_layers = true;
+			Engine::singleton->use_validation_sync = true;
+		} else if (arg == "--flintwake-syncval-canary") {
+			Engine::singleton->use_validation_layers = true;
+			Engine::singleton->use_validation_sync = true;
+			Engine::singleton->run_syncval_canary = true;
+		} else if (arg == "--pso-telemetry" || arg.begins_with("--pso-telemetry=")) {
+			Engine::singleton->pso_telemetry_enabled = true;
+			if (arg.begins_with("--pso-telemetry=")) {
+				String val = arg.substr(16);
+				if (!val.is_valid_int() || val.to_int() < 0) {
+					OS::get_singleton()->print("Invalid --pso-telemetry threshold (expected non-negative microseconds), aborting.\n");
+					goto error;
+				}
+				Engine::singleton->pso_telemetry_min_usec = static_cast<uint64_t>(val.to_int());
+			}
+		} else if (arg == "--lifetime" || arg.begins_with("--lifetime=")) {
+			String mode;
+			if (arg.begins_with("--lifetime=")) {
+				mode = arg.substr(11);
+			} else if (N) {
+				mode = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing mode argument for --lifetime (expected 'default' or 'strict'), aborting.\n");
+				goto error;
+			}
+			if (mode == "strict") {
+				Engine::singleton->lifetime_strict = true;
+				OS::get_singleton()->set_environment("FLINTWAKE_LIFETIME_STRICT", "1");
+			} else if (mode == "default" || mode == "normal") {
+				Engine::singleton->lifetime_strict = false;
+				OS::get_singleton()->unset_environment("FLINTWAKE_LIFETIME_STRICT");
+			} else {
+				OS::get_singleton()->print("Invalid --lifetime mode '%s' (expected 'default' or 'strict'), aborting.\n", mode.utf8().get_data());
+				goto error;
+			}
 #ifdef DEBUG_ENABLED
 		} else if (arg == "--gpu-abort") {
 			Engine::singleton->abort_on_gpu_errors = true;
@@ -1323,9 +1958,11 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			Engine::singleton->generate_spirv_debug_info = true;
 		} else if (arg == "--clear-shader-cache") {
 			clear_shader_cache = true;
-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED) || defined(RELEASE_PROFILE_ENABLED)
 		} else if (arg == "--extra-gpu-memory-tracking") {
 			Engine::singleton->extra_gpu_memory_tracking = true;
+#endif
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 		} else if (arg == "--accurate-breadcrumbs") {
 			Engine::singleton->accurate_breadcrumbs = true;
 #endif
@@ -1484,6 +2121,114 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				OS::get_singleton()->print("Missing log file path argument, aborting.\n");
 				goto error;
 			}
+		} else if (arg == "--error-fd" || arg.begins_with("--error-fd=")) { // structured JSONL error pipe
+			String fd_str;
+			if (arg.begins_with("--error-fd=")) {
+				fd_str = arg.substr(11);
+			} else if (N) {
+				fd_str = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing file descriptor argument for --error-fd, aborting.\n");
+				goto error;
+			}
+			if (!fd_str.is_valid_int()) {
+				OS::get_singleton()->print("Invalid file descriptor '%s' for --error-fd, aborting.\n", fd_str.utf8().get_data());
+				goto error;
+			}
+			int64_t error_fd_64 = fd_str.to_int();
+			if (error_fd_64 <= 2 || error_fd_64 > INT32_MAX) {
+				OS::get_singleton()->print("File descriptor '%s' for --error-fd out of valid range (3..%d), aborting.\n", fd_str.utf8().get_data(), INT32_MAX);
+				goto error;
+			}
+			int error_fd = int(error_fd_64);
+			if (configured_error_fd >= 0 && configured_error_fd != error_fd) {
+				OS::get_singleton()->print("Conflicting --error-fd values (%d and %d), aborting.\n", configured_error_fd, error_fd);
+				goto error;
+			}
+			Error ep_err = ErrorPipe::initialize(error_fd);
+			if (ep_err != OK) {
+				OS::get_singleton()->print("Invalid or non-writable file descriptor %d for --error-fd, aborting.\n", error_fd);
+				goto error;
+			}
+			configured_error_fd = error_fd;
+		} else if (arg == "--mcp-socket" || arg.begins_with("--mcp-socket=")) {
+			if (arg.begins_with("--mcp-socket=")) {
+				mcp_socket_path = arg.substr(13);
+			} else if (N) {
+				mcp_socket_path = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing path argument for --mcp-socket, aborting.\n");
+				goto error;
+			}
+		} else if (arg == "--agent-journal" || arg.begins_with("--agent-journal=")) {
+			if (arg.begins_with("--agent-journal=")) {
+				agent_journal_dir = arg.substr(16);
+			} else if (N) {
+				agent_journal_dir = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing directory argument for --agent-journal, aborting.\n");
+				goto error;
+			}
+		} else if (arg == "--mcp-paused") {
+			mcp_paused = true;
+		} else if (arg == "--dump-mcp-schema") {
+			dump_mcp_schema = true;
+		} else if (arg == "--dump-skills" || arg.begins_with("--dump-skills=")) {
+			String raw_dir;
+			if (arg.begins_with("--dump-skills=")) {
+				raw_dir = arg.substr(14);
+			} else if (N) {
+				raw_dir = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing directory argument for --dump-skills, aborting.\n");
+				goto error;
+			}
+#ifndef MODULE_AGENT_BRIDGE_ENABLED
+			OS::get_singleton()->print("Error: --dump-skills requires a build with module_agent_bridge_enabled=yes. Aborting.\n");
+			goto error;
+#else
+			raw_dir = raw_dir.strip_edges();
+			if (raw_dir.is_empty()) {
+				OS::get_singleton()->print("Error: --dump-skills directory cannot be empty. Aborting.\n");
+				goto error;
+			}
+			if (raw_dir.is_relative_path()) {
+				raw_dir = startup_cwd.path_join(raw_dir);
+			}
+			dump_skills_dir = raw_dir;
+			cmdline_tool = true;
+			display_driver = NULL_DISPLAY_DRIVER;
+			audio_driver = NULL_AUDIO_DRIVER;
+#endif
+		} else if (arg == "--validate-shaders" || arg.begins_with("--validate-shaders=")) {
+#ifndef MODULE_AGENT_BRIDGE_ENABLED
+			OS::get_singleton()->print("Error: --validate-shaders requires a build with module_agent_bridge_enabled=yes. Aborting.\n");
+			goto error;
+#else
+			String raw_target;
+			bool empty_target = false;
+			if (arg.begins_with("--validate-shaders=")) {
+				raw_target = arg.substr(19).strip_edges();
+				if (raw_target.is_empty()) {
+					empty_target = true;
+				}
+			} else if (N && !N->get().begins_with("-") && N->get() != "++") {
+				raw_target = N->get().strip_edges();
+				N = N->next();
+				if (raw_target.is_empty()) {
+					empty_target = true;
+				}
+			}
+			validate_shaders = true;
+			validate_shaders_path = empty_target ? String() : (raw_target.is_empty() ? String("res://") : raw_target);
+			cmdline_tool = true;
+			display_driver = NULL_DISPLAY_DRIVER;
+			audio_driver = NULL_AUDIO_DRIVER;
+#endif
 		} else if (arg == "--profiling") { // enable profiling
 #ifdef DEBUG_ENABLED
 			use_debug_profiler = true;
@@ -1650,6 +2395,63 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			cmdline_tool = true;
 			wait_for_import = true;
 			quit_after = 1;
+		} else if (arg == "--no-write-project") {
+			no_write_project = true;
+#ifdef TOOLS_ENABLED
+		} else if (arg == "--export-templates-dir" || arg.begins_with("--export-templates-dir=")) {
+			if (arg.begins_with("--export-templates-dir=")) {
+				export_templates_dir_cli = arg.substr(23);
+			} else if (N) {
+				export_templates_dir_cli = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing directory argument for --export-templates-dir, aborting.\n");
+				goto error;
+			}
+			if (export_templates_dir_cli.is_empty()) {
+				OS::get_singleton()->print("Empty directory argument for --export-templates-dir, aborting.\n");
+				goto error;
+			}
+#endif
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+		} else if (arg == "--test-dotnet" || arg.begins_with("--test-dotnet=")) {
+			if (arg.begins_with("--test-dotnet=")) {
+				test_dotnet_dll = arg.substr(14);
+			} else if (N) {
+				test_dotnet_dll = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing assembly path argument for --test-dotnet, aborting.\n");
+				goto error;
+			}
+			if (test_dotnet_dll.is_empty()) {
+				OS::get_singleton()->print("Empty assembly path argument for --test-dotnet, aborting.\n");
+				goto error;
+			}
+			cmdline_tool = true;
+		} else if (arg == "--test-filter" || arg.begins_with("--test-filter=")) {
+			if (arg.begins_with("--test-filter=")) {
+				test_dotnet_filter = arg.substr(14);
+			} else if (N) {
+				test_dotnet_filter = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing filter argument for --test-filter, aborting.\n");
+				goto error;
+			}
+		} else if (arg == "--test-trx" || arg.begins_with("--test-trx=")) {
+			if (arg.begins_with("--test-trx=")) {
+				test_dotnet_trx = arg.substr(11);
+			} else if (N) {
+				test_dotnet_trx = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing output path argument for --test-trx, aborting.\n");
+				goto error;
+			}
+		} else if (arg == "--test-allow-skip") {
+			test_dotnet_allow_skip = true;
+#endif
 		} else if (arg == "--export-release" || arg == "--export-debug" ||
 				arg == "--export-pack" || arg == "--export-patch") { // Export project
 			// Actually handling is done in start().
@@ -1933,6 +2735,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				OS::get_singleton()->print("Missing fixed-fps argument, aborting.\n");
 				goto error;
 			}
+			if (fixed_fps == 0 || fixed_fps < -1) {
+				OS::get_singleton()->print("--fixed-fps must be -1 (disabled) or greater than 0, aborting.\n");
+				goto error;
+			}
+		} else if (arg == "--sim-clock") {
+			sim_clock = true;
 		} else if (arg == "--write-movie") {
 			if (N) {
 				Engine::get_singleton()->set_write_movie_path(N->get());
@@ -2052,6 +2860,143 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		I = N;
 	}
 
+	if (display_driver == NULL_DISPLAY_DRIVER || display_driver == "offscreen" ||
+			ErrorPipe::is_enabled() || OS::get_singleton()->get_environment("FLINTWAKE_NO_GUI_ALERTS") == "1") {
+		ErrorPipe::set_headless_alerts_suppressed(true);
+	}
+
+	if (!mcp_socket_path.is_empty() && mcp_socket_path.is_relative_path()) {
+		mcp_socket_path = initial_cwd.path_join(mcp_socket_path).simplify_path();
+	}
+	if (!agent_journal_dir.is_empty() && agent_journal_dir.is_relative_path()) {
+		agent_journal_dir = initial_cwd.path_join(agent_journal_dir).simplify_path();
+	}
+
+	if (dump_mcp_schema || !mcp_socket_path.is_empty() || mcp_paused || !agent_journal_dir.is_empty()) {
+#ifndef MODULE_AGENT_BRIDGE_ENABLED
+		OS::get_singleton()->print("Error: --mcp-socket / --mcp-paused / --agent-journal / --dump-mcp-schema require a build with module_agent_bridge_enabled=yes. Aborting.\n");
+		goto error;
+#else
+		if (dump_mcp_schema) {
+			if (!dump_skills_dir.is_empty() || validate_shaders) {
+				if (validate_shaders) {
+					AgentBridgeHooks::emit_validate_shaders_error(validate_shaders_path, "Error: --validate-shaders cannot be combined with --dump-mcp-schema.");
+				} else {
+					OS::get_singleton()->print("Error: --dump-mcp-schema cannot be combined with --dump-skills or --validate-shaders. Aborting.\n");
+				}
+				goto error;
+			}
+			OS::get_singleton()->print("%s\n", AgentBridgeHooks::dump_mcp_schema_json().utf8().get_data());
+			exit_err = ERR_HELP;
+			goto error;
+		}
+		if (mcp_paused && mcp_socket_path.is_empty()) {
+			OS::get_singleton()->print("Error: --mcp-paused requires --mcp-socket <path>. Aborting.\n");
+			goto error;
+		}
+		if (!mcp_socket_path.is_empty()) {
+			if (!dump_skills_dir.is_empty() || validate_shaders) {
+				if (validate_shaders) {
+					AgentBridgeHooks::emit_validate_shaders_error(validate_shaders_path, "Error: --validate-shaders cannot be combined with --mcp-socket.");
+				} else {
+					OS::get_singleton()->print("Error: --mcp-socket cannot be combined with --dump-skills or --validate-shaders. Aborting.\n");
+				}
+				goto error;
+			}
+			if (editor || project_manager) {
+				OS::get_singleton()->print("Error: --mcp-socket cannot be combined with --editor or --project-manager. Aborting.\n");
+				goto error;
+			}
+			if (mcp_paused) {
+				sim_clock = true;
+			}
+			if (AgentBridgeHooks::configure_cli(mcp_socket_path, mcp_paused, agent_journal_dir) != OK) {
+				OS::get_singleton()->print("Error: failed to configure --mcp-socket '%s'. Aborting.\n", mcp_socket_path.utf8().get_data());
+				goto error;
+			}
+		}
+#endif
+	}
+
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	if (validate_shaders) {
+		ErrorPipe::set_headless_alerts_suppressed(true);
+		if (validate_shaders_path.is_empty()) {
+			AgentBridgeHooks::emit_validate_shaders_error("", "Error: --validate-shaders= requires a non-empty path argument.");
+			goto error;
+		}
+		bool has_competing_mode = !dump_skills_dir.is_empty() || editor || project_manager ||
+				!audio_out_path.is_empty() || requested_capture_audio_driver ||
+				!Engine::get_singleton()->get_write_movie_path().is_empty() || Engine::singleton->use_validation_layers;
+#if defined(TOOLS_ENABLED) && (defined(WINDOWS_ENABLED) || defined(LINUXBSD_ENABLED))
+		if (test_rd_support || test_rd_creation) {
+			has_competing_mode = true;
+		}
+#endif
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+		if (!test_dotnet_dll.is_empty()) {
+			has_competing_mode = true;
+		}
+#endif
+		for (const String &ma : main_args) {
+			if (ma == "-s" || ma == "--script" || ma == "--main-loop" || ma == "--check-only" ||
+					ma == "--doctool" || ma == "--gdscript-docs" ||
+					ma == "--export-release" || ma == "--export-debug" || ma == "--export-pack" || ma == "--export-patch" ||
+					ma == "--convert-3to4" || ma == "--validate-conversion-3to4") {
+				has_competing_mode = true;
+				break;
+			}
+		}
+		if (has_competing_mode) {
+			AgentBridgeHooks::emit_validate_shaders_error(validate_shaders_path, "Error: --validate-shaders cannot be combined with competing execution modes (--dump-skills, --editor, --project-manager, --write-movie, --audio-out, --gpu-validation, --test-dotnet, --script, --check-only, --doctool, --import, --export-*).");
+			goto error;
+		}
+		display_driver = NULL_DISPLAY_DRIVER;
+		audio_driver = NULL_AUDIO_DRIVER;
+		quiet_stdout = true;
+		Engine::get_singleton()->_print_header = false;
+	}
+#endif
+
+	if (requested_capture_audio_driver && audio_out_path.is_empty()) {
+		OS::get_singleton()->print("Error: --audio-driver Capture requires --audio-out <wav_path>. Aborting.\n");
+		goto error;
+	}
+	if (!audio_out_path.is_empty()) {
+		if (!Engine::get_singleton()->get_write_movie_path().is_empty()) {
+			OS::get_singleton()->print("Error: --audio-out cannot be combined with --write-movie. Aborting.\n");
+			goto error;
+		}
+		if (audio_out_path.is_relative_path()) {
+			audio_out_path = initial_cwd.path_join(audio_out_path).simplify_path();
+		}
+		audio_driver = NULL_AUDIO_DRIVER;
+		sim_clock = true;
+		AudioCaptureTap::configure(audio_out_path, audio_out_rate, audio_out_float32);
+		OS::get_singleton()->_audio_capture = requested_capture_audio_driver;
+	}
+
+	if (sim_clock) {
+		if (fixed_fps <= 0) {
+			fixed_fps = 60;
+		}
+		Engine::get_singleton()->set_sim_clock_ticks_usec(0);
+		Engine::get_singleton()->set_sim_clock_enabled(true);
+	}
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	AgentBridgeHooks::set_runtime_config(fixed_fps, profile_gpu);
+	AgentBridgeHooks::set_edge_clear_callback([](bool p_bump_physics, bool p_bump_process) {
+		if (Engine::get_singleton()) {
+			if (p_bump_physics) {
+				Engine::get_singleton()->_physics_frames++;
+			}
+			if (p_bump_process) {
+				Engine::get_singleton()->_process_frames.increment();
+			}
+		}
+	});
+#endif
+
 #ifdef TOOLS_ENABLED
 	if (editor && project_manager) {
 		OS::get_singleton()->print(
@@ -2087,6 +3032,251 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	}
 #endif // DEBUG_ENABLED
 
+#ifdef TOOLS_ENABLED
+	if (!export_templates_dir_cli.is_empty()) {
+		if (export_templates_dir_cli.is_relative_path()) {
+			export_templates_dir_cli = initial_cwd.path_join(export_templates_dir_cli).simplify_path();
+		}
+		if (!DirAccess::dir_exists_absolute(export_templates_dir_cli)) {
+			OS::get_singleton()->print("Error: --export-templates-dir '%s' does not exist. Aborting.\n", export_templates_dir_cli.utf8().get_data());
+			goto error;
+		}
+		EditorPaths::set_export_templates_dir_override(export_templates_dir_cli);
+	}
+#endif
+
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+	if (!test_dotnet_dll.is_empty()) {
+		if (test_dotnet_dll.is_relative_path()) {
+			test_dotnet_dll = initial_cwd.path_join(test_dotnet_dll).simplify_path();
+		}
+		if (!FileAccess::exists(test_dotnet_dll)) {
+			OS::get_singleton()->print("Error: --test-dotnet assembly '%s' not found. Aborting.\n", test_dotnet_dll.utf8().get_data());
+			goto error;
+		}
+		if (!test_dotnet_trx.is_empty() && test_dotnet_trx.is_relative_path()) {
+			test_dotnet_trx = initial_cwd.path_join(test_dotnet_trx).simplify_path();
+		}
+	}
+#endif
+
+	if (no_write_project) {
+#ifdef TOOLS_ENABLED
+		if (editor && !cmdline_tool) {
+			OS::get_singleton()->print("Error: --no-write-project cannot be used with interactive --editor mode (saves would be discarded on exit). Aborting.\n");
+			goto error;
+		}
+#endif
+		const String cur_cwd = OS::get_singleton()->get_cwd();
+		String src_proj = (project_path.is_empty() || project_path == ".") ? cur_cwd : project_path;
+		if (src_proj.is_relative_path()) {
+			src_proj = cur_cwd.path_join(src_proj).simplify_path();
+		}
+		if (!FileAccess::exists(src_proj.path_join("project.godot"))) {
+			OS::get_singleton()->print("Error: --no-write-project requires a project directory containing project.godot ('%s'). Aborting.\n", src_proj.utf8().get_data());
+			goto error;
+		}
+		// Rebase relative output paths before switching CWD to staging so artifacts never get deleted.
+		if (!log_file.is_empty() && log_file.is_relative_path()) {
+			log_file = src_proj.path_join(log_file).simplify_path();
+		}
+		{
+			String movie_path = Engine::get_singleton()->get_write_movie_path();
+			if (!movie_path.is_empty() && movie_path.is_relative_path()) {
+				Engine::get_singleton()->set_write_movie_path(initial_cwd.path_join(movie_path).simplify_path());
+			}
+		}
+
+		String tmp_root = OS::get_singleton()->get_environment("TMPDIR");
+		if (!tmp_root.is_empty() && tmp_root.is_relative_path()) {
+			tmp_root = initial_cwd.path_join(tmp_root).simplify_path();
+		}
+#ifdef UNIX_ENABLED
+		if (tmp_root.is_empty() && DirAccess::dir_exists_absolute("/var/tmp")) {
+			tmp_root = "/var/tmp";
+		}
+#endif
+		if (tmp_root.is_empty()) {
+			tmp_root = OS::get_singleton()->get_temp_path();
+		}
+#ifdef WINDOWS_ENABLED
+		if (!tmp_root.is_empty() && tmp_root.is_relative_path()) {
+			tmp_root = initial_cwd.path_join(tmp_root).simplify_path();
+		}
+#else
+		if (tmp_root.is_empty()) {
+			tmp_root = "/tmp";
+		}
+#endif
+
+#ifdef UNIX_ENABLED
+		String src_proj_canon;
+		String tmp_root_canon;
+		if (!resolve_canonical_posix(src_proj, src_proj_canon) || !resolve_canonical_posix(tmp_root, tmp_root_canon)) {
+			OS::get_singleton()->print("Error: --no-write-project could not canonicalize project or temporary root paths. Aborting.\n");
+			goto error;
+		}
+		if (is_path_inside_or_equal(tmp_root_canon, src_proj_canon)) {
+			OS::get_singleton()->print("Error: --no-write-project staging root '%s' cannot be inside source project '%s'. Aborting.\n",
+					tmp_root_canon.utf8().get_data(), src_proj_canon.utf8().get_data());
+			goto error;
+		}
+		String tmpl_str = tmp_root_canon.path_join("flintwake-nowrite-XXXXXX");
+		CharString tmpl_u8 = tmpl_str.utf8();
+		Vector<char> tmpl_buf;
+		tmpl_buf.resize(tmpl_u8.length() + 1);
+		memcpy(tmpl_buf.ptrw(), tmpl_u8.get_data(), size_t(tmpl_u8.length()) + 1);
+		char *created = ::mkdtemp(tmpl_buf.ptrw());
+		if (!created) {
+			OS::get_singleton()->print("Error: --no-write-project failed to exclusively allocate staging dir under '%s'. Aborting.\n",
+					tmp_root_canon.utf8().get_data());
+			goto error;
+		}
+		String stage_dir = String::utf8(created);
+		// Register ownership immediately after exclusive mkdtemp creation so goto error always cleans up.
+		original_project_path = src_proj_canon;
+		saved_initial_cwd = initial_cwd;
+		no_write_staging_dir = stage_dir;
+
+		int src_fd = ::open(src_proj_canon.utf8().get_data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (src_fd < 0) {
+			OS::get_singleton()->print("Error: --no-write-project failed to open source project dir '%s'. Aborting.\n", src_proj_canon.utf8().get_data());
+			goto error;
+		}
+		int stage_fd = ::open(created, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (stage_fd < 0) {
+			::close(src_fd);
+			OS::get_singleton()->print("Error: --no-write-project failed to open staging dir '%s'. Aborting.\n", stage_dir.utf8().get_data());
+			goto error;
+		}
+		bool copy_ok = copy_tree_writable_posix(src_fd, stage_fd, src_proj_canon, src_proj_canon, true);
+		::close(stage_fd);
+		if (!copy_ok) {
+			OS::get_singleton()->print("Error: --no-write-project failed to stage project copy at '%s'. Aborting.\n", stage_dir.utf8().get_data());
+			goto error;
+		}
+#else
+#ifdef WINDOWS_ENABLED
+		String src_proj_canon;
+		String tmp_root_canon;
+		if (!resolve_canonical_win32(src_proj, src_proj_canon) || !resolve_canonical_win32(tmp_root, tmp_root_canon)) {
+			OS::get_singleton()->print("Error: --no-write-project could not canonicalize project or temporary root paths. Aborting.\n");
+			goto error;
+		}
+		if (is_path_inside_or_equal_win32(tmp_root_canon, src_proj_canon)) {
+			OS::get_singleton()->print("Error: --no-write-project staging root '%s' cannot be inside source project '%s'. Aborting.\n",
+					tmp_root_canon.utf8().get_data(), src_proj_canon.utf8().get_data());
+			goto error;
+		}
+		String stage_dir;
+		if (!allocate_exclusive_staging_dir_win32(tmp_root_canon, src_proj_canon, stage_dir)) {
+			OS::get_singleton()->print("Error: --no-write-project failed to exclusively allocate staging dir under '%s'. Aborting.\n",
+					tmp_root_canon.utf8().get_data());
+			goto error;
+		}
+		original_project_path = src_proj_canon;
+		saved_initial_cwd = initial_cwd;
+		no_write_staging_dir = stage_dir;
+		const String src_proj_copy = src_proj_canon;
+#else
+		String stage_dir = tmp_root.path_join(vformat("flintwake-nowrite-%d-%d", OS::get_singleton()->get_process_id(), OS::get_singleton()->get_ticks_usec()));
+		Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
+		if (da.is_null() || DirAccess::dir_exists_absolute(stage_dir) || da->make_dir_recursive(stage_dir) != OK) {
+			OS::get_singleton()->print("Error: --no-write-project failed to allocate staging dir '%s'. Aborting.\n", stage_dir.utf8().get_data());
+			goto error;
+		}
+		original_project_path = src_proj;
+		saved_initial_cwd = initial_cwd;
+		no_write_staging_dir = stage_dir;
+		const String src_proj_copy = src_proj;
+#endif
+		auto copy_tree_writable_non_posix = [&](auto &&self, const String &p_src, const String &p_dst, bool p_is_root) -> bool {
+			Ref<DirAccess> sda = DirAccess::open(p_src);
+			Ref<DirAccess> dda = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
+			if (sda.is_null() || dda.is_null()) {
+				return false;
+			}
+			sda->set_include_hidden(true);
+			if (sda->list_dir_begin() != OK) {
+				return false;
+			}
+			List<String> dirs;
+			List<String> files;
+			String n = sda->get_next();
+			bool ok = true;
+			while (!n.is_empty()) {
+				if (n != "." && n != ".." && n != ".git" && n != ".worktrees" && n != "local-data") {
+					String sp = p_src.path_join(n);
+					if (sda->is_link(sp)) {
+						if (!(p_is_root && n == ".godot")) {
+							OS::get_singleton()->print("Error: --no-write-project refuses link '%s' on non-POSIX staging.\n", sp.utf8().get_data());
+							ok = false;
+							break;
+						}
+					} else if (p_is_root && n == ".godot") {
+#ifdef MODULE_MONO_ENABLED
+						static const char *const k_mono_bin_parts[] = { ".godot", "mono", "temp", "bin" };
+						String cur_s = p_src;
+						String cur_d = p_dst;
+						bool chain_ok = true;
+						for (const char *part : k_mono_bin_parts) {
+							String part_s = String::utf8(part);
+							cur_s = cur_s.path_join(part_s);
+							cur_d = cur_d.path_join(part_s);
+							if (sda->is_link(cur_s) || !DirAccess::dir_exists_absolute(cur_s)) {
+								chain_ok = false;
+								break;
+							}
+						}
+						if (chain_ok) {
+							if (dda->make_dir_recursive(cur_d) != OK || !self(self, cur_s, cur_d, false)) {
+								ok = false;
+								break;
+							}
+						}
+#endif
+					} else if (sda->current_is_dir()) {
+						if (!FileAccess::exists(sp.path_join(".gdignore"))) {
+							dirs.push_back(n);
+						}
+					} else {
+						files.push_back(n);
+					}
+				}
+				n = sda->get_next();
+			}
+			sda->list_dir_end();
+			if (!ok) {
+				return false;
+			}
+			for (const String &f : files) {
+				if (dda->copy(p_src.path_join(f), p_dst.path_join(f)) != OK) {
+					return false;
+				}
+			}
+			for (const String &d : dirs) {
+				String dp = p_dst.path_join(d);
+				if (dda->make_dir_recursive(dp) != OK || !self(self, p_src.path_join(d), dp, false)) {
+					return false;
+				}
+			}
+			return true;
+		};
+		if (!copy_tree_writable_non_posix(copy_tree_writable_non_posix, src_proj_copy, stage_dir, true)) {
+			OS::get_singleton()->print("Error: --no-write-project failed to stage project copy at '%s'. Aborting.\n", stage_dir.utf8().get_data());
+			goto error;
+		}
+#endif
+		if (OS::get_singleton()->set_cwd(stage_dir) != OK) {
+			OS::get_singleton()->print("Error: --no-write-project failed to chdir to staging dir '%s'. Aborting.\n", stage_dir.utf8().get_data());
+			goto error;
+		}
+		project_path = stage_dir;
+#ifdef TOOLS_ENABLED
+		EditorPaths::set_no_write_project_roots(original_project_path, stage_dir);
+#endif
+	}
+
 	OS::get_singleton()->_in_editor = editor;
 	if (globals->setup(project_path, main_pack, false, editor) == OK) {
 #ifdef TOOLS_ENABLED
@@ -2096,26 +3286,37 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #ifdef TOOLS_ENABLED
 		editor = false;
 #else
-		String error_msg = "Error: Couldn't load project data at path \"" + (project_path == "." ? OS::get_singleton()->get_cwd() : project_path) + "\". Is the .pck file missing?\n\n";
-#if !defined(OVERRIDE_PATH_ENABLED) && !defined(TOOLS_ENABLED)
-		String exec_path = OS::get_singleton()->get_executable_path();
-		String exec_basename = exec_path.get_file().get_basename();
-
-		if (FileAccess::exists(old_cwd.path_join(exec_basename + ".pck"))) {
-			error_msg += "\"" + exec_basename + ".pck\" was found in the current working directory. To be able to load a project from the CWD, use the `disable_path_overrides=no` SCons option when compiling Godot.\n";
-		} else if (FileAccess::exists(old_cwd.path_join("project.godot"))) {
-			error_msg += "\"project.godot\" was found in the current working directory. To be able to load a project from the CWD, use the `disable_path_overrides=no` SCons option when compiling Godot.\n";
-		} else {
-			error_msg += "If you've renamed the executable, the associated .pck file should also be renamed to match the executable's name (without the extension).\n";
-		}
-#else
-		error_msg += "If you've renamed the executable, the associated .pck file should also be renamed to match the executable's name (without the extension).\n";
+		bool allow_no_project = false;
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+		allow_no_project = !dump_skills_dir.is_empty();
 #endif
-		ERR_PRINT(error_msg);
+		if (!allow_no_project) {
+			String error_msg = "Error: Couldn't load project data at path \"" + (project_path == "." ? OS::get_singleton()->get_cwd() : project_path) + "\". Is the .pck file missing?\n\n";
+#if !defined(OVERRIDE_PATH_ENABLED) && !defined(TOOLS_ENABLED)
+			String exec_path = OS::get_singleton()->get_executable_path();
+			String exec_basename = exec_path.get_file().get_basename();
 
-		OS::get_singleton()->alert(error_msg);
+			if (FileAccess::exists(old_cwd.path_join(exec_basename + ".pck"))) {
+				error_msg += "\"" + exec_basename + ".pck\" was found in the current working directory. To be able to load a project from the CWD, use the `disable_path_overrides=no` SCons option when compiling Godot.\n";
+			} else if (FileAccess::exists(old_cwd.path_join("project.godot"))) {
+				error_msg += "\"project.godot\" was found in the current working directory. To be able to load a project from the CWD, use the `disable_path_overrides=no` SCons option when compiling Godot.\n";
+			} else {
+				error_msg += "If you've renamed the executable, the associated .pck file should also be renamed to match the executable's name (without the extension).\n";
+			}
+#else
+			error_msg += "If you've renamed the executable, the associated .pck file should also be renamed to match the executable's name (without the extension).\n";
+#endif
+			ERR_PRINT(error_msg);
 
-		goto error;
+			OS::get_singleton()->alert(error_msg);
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+			if (validate_shaders) {
+				AgentBridgeHooks::emit_validate_shaders_error(validate_shaders_path, "Error: --validate-shaders requires a valid Godot project (missing project.godot or .pck).");
+			}
+#endif
+
+			goto error;
+		}
 #endif
 	}
 
@@ -2146,6 +3347,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		// If we didn't find a project, we fall back to the project manager.
 		project_manager = !found_project && !cmdline_tool;
 	}
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	if (validate_shaders && !found_project) {
+		AgentBridgeHooks::emit_validate_shaders_error(validate_shaders_path, "Error: --validate-shaders requires a valid Godot project (missing project.godot).");
+		goto error;
+	}
+#endif
 
 	{
 		// Synced with https://github.com/baldurk/renderdoc/blob/2b01465c7/renderdoc/driver/vulkan/vk_layer.cpp#L118-L165
@@ -2340,7 +3547,14 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		OS::get_singleton()->add_logger(memnew(RotatedFileLogger(base_path, max_files)));
 	}
 
-	if (main_args.is_empty() && String(GLOBAL_GET("application/run/main_scene")) == "") {
+	if (main_args.is_empty() && String(GLOBAL_GET("application/run/main_scene")) == ""
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+			&& !AgentBridgeHooks::wants_empty_scene() && dump_skills_dir.is_empty() && !validate_shaders
+#endif
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+			&& test_dotnet_dll.is_empty()
+#endif
+	) {
 #ifdef TOOLS_ENABLED
 		if (!editor && !project_manager) {
 #endif
@@ -2805,8 +4019,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	DEV_ASSERT(NULL_DISPLAY_DRIVER == DisplayServer::get_create_function_name(DisplayServer::get_create_function_count() - 1));
 
 	GLOBAL_DEF_NOVAL("display/display_server/driver", "default");
+#if defined(RD_ENABLED) && defined(VULKAN_ENABLED)
+	GLOBAL_DEF_NOVAL(PropertyInfo(Variant::STRING, "display/display_server/driver.windows", PROPERTY_HINT_ENUM, "default,windows,offscreen,headless"), "default");
+	GLOBAL_DEF_NOVAL(PropertyInfo(Variant::STRING, "display/display_server/driver.linuxbsd", PROPERTY_HINT_ENUM, "default,x11,wayland,offscreen,headless"), "default");
+#else
 	GLOBAL_DEF_NOVAL(PropertyInfo(Variant::STRING, "display/display_server/driver.windows", PROPERTY_HINT_ENUM, "default,windows,headless"), "default");
 	GLOBAL_DEF_NOVAL(PropertyInfo(Variant::STRING, "display/display_server/driver.linuxbsd", PROPERTY_HINT_ENUM, "default,x11,wayland,headless"), "default");
+#endif
 	GLOBAL_DEF_NOVAL(PropertyInfo(Variant::STRING, "display/display_server/driver.android", PROPERTY_HINT_ENUM, "default,android,headless"), "default");
 	GLOBAL_DEF_NOVAL(PropertyInfo(Variant::STRING, "display/display_server/driver.ios", PROPERTY_HINT_ENUM, "default,iOS,headless"), "default");
 	GLOBAL_DEF_NOVAL(PropertyInfo(Variant::STRING, "display/display_server/driver.visionos", PROPERTY_HINT_ENUM, "default,visionOS,headless"), "default");
@@ -2843,10 +4062,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		audio_driver_idx = 0;
 	}
 
-	if (Engine::get_singleton()->get_write_movie_path() != String()) {
-		// Always use dummy driver for audio driver (which is last), also in no threaded mode.
+	if (Engine::get_singleton()->get_write_movie_path() != String() || AudioCaptureTap::is_configured()) {
+		// Always use dummy driver for synchronous offline audio capture/movie writing (no background thread).
 		audio_driver_idx = AudioDriverManager::get_driver_count() - 1;
 		AudioDriverDummy::get_dummy_singleton()->set_use_threads(false);
+		if (AudioCaptureTap::is_configured() && audio_out_rate > 0) {
+			AudioDriverDummy::get_dummy_singleton()->set_mix_rate(audio_out_rate);
+		}
 	}
 
 	{
@@ -2980,7 +4202,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 	// Init AccessibilityServer.
 	// Note: early setup is required for Android.
-	if (accessibility_driver_name.is_empty()) {
+	if (display_driver == "offscreen") {
+		accessibility_driver_name = "dummy";
+	} else if (accessibility_driver_name.is_empty()) {
 		if (!editor && !project_manager) {
 			accessibility_driver_name = GLOBAL_GET("accessibility/general/accessibility_driver");
 		} else {
@@ -3047,6 +4271,17 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 error:
 
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	AgentBridgeHooks::on_shutdown();
+	dump_skills_dir = "";
+	validate_shaders = false;
+	validate_shaders_path = "";
+#endif
+	cleanup_no_write_staging();
+	const int setup_exit_code = (exit_err == ERR_HELP) ? EXIT_SUCCESS : EXIT_FAILURE;
+	ErrorPipe::emit_run_summary(setup_exit_code, exit_err == ERR_HELP);
+	ErrorPipe::shutdown();
+	configured_error_fd = -1;
 	text_driver = "";
 	display_driver = "";
 	audio_driver = "";
@@ -3349,6 +4584,12 @@ Error Main::setup2(bool p_show_boot_logo) {
 
 		if (display_driver.is_empty() || display_driver == "default") {
 			display_driver_idx = 0;
+			for (int i = 0; i < DisplayServer::get_create_function_count(); i++) {
+				if (String(DisplayServer::get_create_function_name(i)) != "offscreen") {
+					display_driver_idx = i;
+					break;
+				}
+			}
 		} else {
 			for (int i = 0; i < DisplayServer::get_create_function_count(); i++) {
 				String name = DisplayServer::get_create_function_name(i);
@@ -3412,27 +4653,45 @@ Error Main::setup2(bool p_show_boot_logo) {
 		}
 		accessibility_server->set_mode(accessibility_mode);
 
-		Error err;
+		Error err = OK;
 		String rendering_driver = OS::get_singleton()->get_current_rendering_driver_name();
-		display_server = DisplayServer::create(display_driver_idx, rendering_driver, window_mode, window_vsync_mode, window_flags, window_position, window_size, init_screen, context, init_embed_parent_window_id, err);
+		if (Engine::get_singleton()->is_validation_sync_enabled() && rendering_driver != "vulkan") {
+			ERR_PRINT(vformat("--gpu-validation=sync requires the Vulkan rendering driver (active driver: '%s').", rendering_driver));
+			err = ERR_UNAVAILABLE;
+		} else {
+			display_server = DisplayServer::create(display_driver_idx, rendering_driver, window_mode, window_vsync_mode, window_flags, window_position, window_size, init_screen, context, init_embed_parent_window_id, err);
+		}
 		if (err != OK || display_server == nullptr) {
 			String last_name = DisplayServer::get_create_function_name(display_driver_idx);
 
 			// We can't use this display server, try other ones as fallback.
-			// Skip headless (always last registered) because that's not what users
-			// would expect if they didn't request it explicitly.
-			for (int i = 0; i < DisplayServer::get_create_function_count() - 1; i++) {
-				if (i == display_driver_idx) {
-					continue; // Don't try the same twice.
-				}
-				String name = DisplayServer::get_create_function_name(i);
-				WARN_PRINT(vformat("Display driver %s failed, falling back to %s.", last_name, name));
+			// Never silently fall back from an explicit offscreen request to a visible desktop window,
+			// never silently fall back when --gpu-validation=sync failed, and skip headless/offscreen during normal desktop fallback.
+			if (last_name != "offscreen" && !Engine::get_singleton()->is_validation_sync_enabled()) {
+				for (int i = 0; i < DisplayServer::get_create_function_count() - 1; i++) {
+					if (i == display_driver_idx) {
+						continue; // Don't try the same twice.
+					}
+					String name = DisplayServer::get_create_function_name(i);
+					if (name == "offscreen") {
+						continue;
+					}
+					WARN_PRINT(vformat("Display driver %s failed, falling back to %s.", last_name, name));
 
-				memdelete(display_server);
-				display_server = DisplayServer::create(i, rendering_driver, window_mode, window_vsync_mode, window_flags, window_position, window_size, init_screen, context, init_embed_parent_window_id, err);
-				if (err == OK && display_server != nullptr) {
-					break;
+					memdelete(display_server);
+					display_server = DisplayServer::create(i, rendering_driver, window_mode, window_vsync_mode, window_flags, window_position, window_size, init_screen, context, init_embed_parent_window_id, err);
+					if (err == OK && display_server != nullptr) {
+						break;
+					}
 				}
+			}
+		}
+
+		if (err == OK && display_server != nullptr && Engine::get_singleton()->is_validation_sync_enabled()) {
+			const String active_driver = OS::get_singleton()->get_current_rendering_driver_name();
+			if (active_driver != "vulkan") {
+				ERR_PRINT(vformat("--gpu-validation=sync refused silent fallback to non-Vulkan driver '%s'.", active_driver));
+				err = ERR_UNAVAILABLE;
 			}
 		}
 
@@ -4049,6 +5308,9 @@ String Main::get_locale_override() {
 
 // everything the main loop needs to know about frame timings
 static MainTimerSync main_timer_sync;
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+static uint64_t sim_physics_accum_mirror = 0;
+#endif
 
 // Return value should be EXIT_SUCCESS if we start successfully
 // and should move on to `OS::run`, and EXIT_FAILURE otherwise for
@@ -4058,6 +5320,27 @@ int Main::start() {
 	OS::get_singleton()->benchmark_begin_measure("Startup", "Main::Start");
 
 	ERR_FAIL_COND_V(!_start_success, EXIT_FAILURE);
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	if (AgentBridgeHooks::has_startup_error()) {
+		OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+		return EXIT_FAILURE;
+	}
+	if (!dump_skills_dir.is_empty()) {
+		String skills_err;
+		if (AgentBridgeHooks::dump_skills_to_dir(dump_skills_dir, skills_err) != OK) {
+			OS::get_singleton()->printerr("Error: --dump-skills failed: %s\n", skills_err.utf8().get_data());
+			OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+			return EXIT_FAILURE;
+		}
+		return EXIT_SUCCESS;
+	}
+	if (validate_shaders) {
+		const Error v_err = AgentBridgeHooks::validate_shaders(validate_shaders_path);
+		const int rc = (v_err == OK) ? EXIT_SUCCESS : EXIT_FAILURE;
+		OS::get_singleton()->set_exit_code(rc);
+		return rc;
+	}
+#endif
 
 	bool has_icon = false;
 	String positional_arg;
@@ -4086,6 +5369,7 @@ int Main::start() {
 #endif // TOOLS_ENABLED
 
 	main_timer_sync.init(OS::get_singleton()->get_ticks_usec());
+	main_timer_sync.set_sim_clock_enabled(sim_clock);
 	List<String> args = OS::get_singleton()->get_cmdline_args();
 
 	for (List<String>::Element *E = args.front(); E; E = E->next()) {
@@ -4377,7 +5661,11 @@ int Main::start() {
 	main_loop_type = String();
 #endif // defined(OVERRIDE_PATH_ENABLED)
 
-	if (script.is_empty() && game_path.is_empty()) {
+	if (script.is_empty() && game_path.is_empty()
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+			&& test_dotnet_dll.is_empty()
+#endif
+	) {
 		const String main_scene = GLOBAL_GET("application/run/main_scene");
 		if (main_scene.begins_with("uid://")) {
 			ResourceUID::ID id = ResourceUID::get_singleton()->text_to_id(main_scene);
@@ -4392,7 +5680,11 @@ int Main::start() {
 	}
 
 #ifdef TOOLS_ENABLED
-	if (!editor && !project_manager && !cmdline_tool && script.is_empty() && game_path.is_empty()) {
+	if (!editor && !project_manager && !cmdline_tool && script.is_empty() && game_path.is_empty()
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+			&& !AgentBridgeHooks::wants_empty_scene()
+#endif
+	) {
 		// If we end up here, it means we didn't manage to detect what we want to run.
 		// Let's throw an error gently. The code leading to this is pretty brittle so
 		// this might end up triggered by valid usage, in which case we'll have to
@@ -4657,7 +5949,11 @@ int Main::start() {
 			sml->get_root()->add_child(editor_node);
 
 			if (!_export_preset.is_empty()) {
-				editor_node->export_preset(_export_preset, positional_arg, export_debug, export_pack_only, install_android_build_template, export_patch, patches);
+				String export_out = positional_arg;
+				if (!no_write_staging_dir.is_empty() && !export_out.is_empty() && export_out.is_relative_path()) {
+					export_out = original_project_path.path_join(export_out).simplify_path();
+				}
+				editor_node->export_preset(_export_preset, export_out, export_debug, export_pack_only, install_android_build_template, export_patch, patches);
 				game_path = ""; // Do not load anything.
 			}
 
@@ -4899,6 +6195,13 @@ int Main::start() {
 			}
 		}
 		movie_writer->begin(movie_size, fixed_fps, Engine::get_singleton()->get_write_movie_path());
+	} else if (AudioCaptureTap::is_configured()) {
+		Error cap_err = AudioCaptureTap::begin(fixed_fps > 0 ? uint32_t(fixed_fps) : 60u);
+		if (cap_err != OK) {
+			OS::get_singleton()->_audio_capture = false;
+			OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+			return EXIT_FAILURE;
+		}
 	}
 
 	GDExtensionManager::get_singleton()->startup();
@@ -4967,10 +6270,25 @@ static uint64_t navigation_process_max = 0;
 bool Main::iteration() {
 	GodotProfileZone("Main::iteration");
 	GodotProfileZoneGroupedFirst(_profile_zone, "prepare");
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+	if (!test_dotnet_dll.is_empty() && !test_dotnet_executed) {
+		int test_rc = CSharpLanguage::run_dotnet_tests(test_dotnet_dll, test_dotnet_filter, test_dotnet_trx, test_dotnet_allow_skip);
+		if (test_rc >= 0) {
+			test_dotnet_executed = true;
+			OS::get_singleton()->set_exit_code(test_rc);
+			return true;
+		}
+	}
+#endif
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	if (AgentBridgeHooks::on_pre_iteration()) {
+		return true;
+	}
+#endif
 	iterating++;
 
 	const uint64_t ticks = OS::get_singleton()->get_ticks_usec();
-	Engine::get_singleton()->_frame_ticks = ticks;
+	Engine::get_singleton()->_frame_ticks = sim_clock ? main_timer_sync.get_sim_ticks_usec() : ticks;
 	main_timer_sync.set_cpu_ticks_usec(ticks);
 	main_timer_sync.set_fixed_fps(fixed_fps);
 
@@ -4981,7 +6299,66 @@ bool Main::iteration() {
 
 	const double time_scale = Engine::get_singleton()->get_effective_time_scale();
 
-	MainFrameTime advance = main_timer_sync.advance(physics_step, physics_ticks_per_second);
+	MainFrameTime advance;
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	const bool is_bridge_swap = AgentBridgeHooks::is_scene_swap_iteration();
+#else
+	const bool is_bridge_swap = false;
+#endif
+	if (is_bridge_swap) {
+		// Zero-step scene-swap iteration: preserve SimClock phase and skip outgoing-scene physics step.
+		advance.process_step = 0.0;
+		advance.physics_steps = 0;
+		advance.interpolation_fraction = Engine::get_singleton()->_physics_interpolation_fraction;
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+		if (sim_clock && fixed_fps > 0) {
+			uint64_t target_phase = 0;
+			if (AgentBridgeHooks::consume_pending_physics_phase_sync(target_phase)) {
+				const uint64_t fps_u = static_cast<uint64_t>(fixed_fps);
+				const uint64_t ptps_u = static_cast<uint64_t>(MAX(1, physics_ticks_per_second));
+				const uint64_t want = target_phase % fps_u;
+				for (uint64_t guard = 0; guard < fps_u && (sim_physics_accum_mirror % fps_u) != want; guard++) {
+					main_timer_sync.advance(physics_step, physics_ticks_per_second);
+					sim_physics_accum_mirror = ((sim_physics_accum_mirror % fps_u) + ptps_u) % fps_u;
+				}
+				AgentBridgeHooks::set_sim_physics_phase(sim_physics_accum_mirror);
+				const uint64_t sim_ticks = main_timer_sync.get_sim_ticks_usec();
+				Engine::get_singleton()->set_sim_clock_ticks_usec(sim_ticks);
+				Engine::get_singleton()->_frame_ticks = sim_ticks;
+			}
+		}
+#endif
+	} else {
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+		if (sim_clock && fixed_fps > 0) {
+			uint64_t target_phase = 0;
+			if (AgentBridgeHooks::consume_pending_physics_phase_sync(target_phase)) {
+				const uint64_t fps_u = static_cast<uint64_t>(fixed_fps);
+				const uint64_t ptps_u = static_cast<uint64_t>(MAX(1, physics_ticks_per_second));
+				const uint64_t want = target_phase % fps_u;
+				for (uint64_t guard = 0; guard < fps_u && (sim_physics_accum_mirror % fps_u) != want; guard++) {
+					main_timer_sync.advance(physics_step, physics_ticks_per_second);
+					sim_physics_accum_mirror = ((sim_physics_accum_mirror % fps_u) + ptps_u) % fps_u;
+				}
+				AgentBridgeHooks::set_sim_physics_phase(sim_physics_accum_mirror);
+			}
+		}
+#endif
+		advance = main_timer_sync.advance(physics_step, physics_ticks_per_second);
+		if (sim_clock) {
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+			if (fixed_fps > 0) {
+				const uint64_t fps_u = static_cast<uint64_t>(fixed_fps);
+				const uint64_t ptps_u = static_cast<uint64_t>(MAX(1, physics_ticks_per_second));
+				sim_physics_accum_mirror = ((sim_physics_accum_mirror % fps_u) + ptps_u) % fps_u;
+				AgentBridgeHooks::set_sim_physics_phase(sim_physics_accum_mirror);
+			}
+#endif
+			const uint64_t sim_ticks = main_timer_sync.get_sim_ticks_usec();
+			Engine::get_singleton()->set_sim_clock_ticks_usec(sim_ticks);
+			Engine::get_singleton()->_frame_ticks = sim_ticks;
+		}
+	}
 	double process_step = advance.process_step;
 	double scaled_step = process_step * time_scale;
 
@@ -5031,6 +6408,10 @@ bool Main::iteration() {
 		GodotProfileZoneGrouped(_physics_zone, "main loop iteration prepare");
 		OS::get_singleton()->get_main_loop()->iteration_prepare();
 
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+		const bool agent_pre_flush_active = AgentBridgeHooks::is_physics_step_active();
+#endif
+
 #ifndef PHYSICS_3D_DISABLED
 		GodotProfileZoneGrouped(_physics_zone, "PhysicsServer3D::sync");
 		PhysicsServer3D::get_singleton()->sync();
@@ -5042,6 +6423,10 @@ bool Main::iteration() {
 		PhysicsServer2D::get_singleton()->sync();
 		PhysicsServer2D::get_singleton()->flush_queries();
 #endif // PHYSICS_2D_DISABLED
+
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+		AgentBridgeHooks::on_physics_flush_queries(agent_pre_flush_active);
+#endif
 
 		GodotProfileZoneGrouped(_physics_zone, "physics_process");
 		if (OS::get_singleton()->get_main_loop()->physics_process(physics_step * time_scale)) {
@@ -5086,6 +6471,10 @@ bool Main::iteration() {
 		PhysicsServer2D::get_singleton()->end_sync();
 		PhysicsServer2D::get_singleton()->step(physics_step * time_scale);
 #endif // PHYSICS_2D_DISABLED
+
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+		AgentBridgeHooks::on_physics_step();
+#endif
 
 		message_queue->flush();
 
@@ -5136,10 +6525,16 @@ bool Main::iteration() {
 		wants_present |= force_redraw_requested;
 		if ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {
 			if (RenderingServer::get_singleton()->has_changed()) {
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+				AgentBridgeHooks::on_pre_draw();
+#endif
 				RenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands
 				Engine::get_singleton()->increment_frames_drawn();
 			}
 		} else {
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+			AgentBridgeHooks::on_pre_draw();
+#endif
 			RenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands
 			Engine::get_singleton()->increment_frames_drawn();
 			force_redraw_requested = false;
@@ -5166,7 +6561,7 @@ bool Main::iteration() {
 	}
 
 	frames++;
-	Engine::get_singleton()->_process_frames++;
+	Engine::get_singleton()->_process_frames.increment();
 
 	if (frame > 1000000) {
 		// Wait a few seconds before printing FPS, as FPS reporting just after the engine has started is inaccurate.
@@ -5199,12 +6594,18 @@ bool Main::iteration() {
 	if (movie_writer) {
 		GodotProfileZoneGrouped(_profile_zone, "movie_writer->add_frame");
 		movie_writer->add_frame();
+	} else if (AudioCaptureTap::is_active()) {
+		AudioCaptureTap::step_frame();
 	}
+
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	AgentBridgeHooks::on_post_draw();
+#endif
 
 #ifdef TOOLS_ENABLED
 	bool quit_after_timeout = false;
 #endif
-	if ((quit_after > 0) && (Engine::get_singleton()->_process_frames >= quit_after)) {
+	if ((quit_after > 0) && (Engine::get_singleton()->_process_frames.get() >= quit_after)) {
 #ifdef TOOLS_ENABLED
 		quit_after_timeout = true;
 #endif
@@ -5217,15 +6618,13 @@ bool Main::iteration() {
 	}
 #endif
 
-	if (fixed_fps != -1) {
-		return exit;
+	if (fixed_fps == -1) {
+		SceneTree *scene_tree = SceneTree::get_singleton();
+		bool wake_for_events = scene_tree && scene_tree->is_accessibility_enabled();
+
+		GodotProfileZoneGrouped(_profile_zone, "OS::add_frame_delay");
+		OS::get_singleton()->add_frame_delay(DisplayServer::get_singleton()->window_can_draw(), wake_for_events);
 	}
-
-	SceneTree *scene_tree = SceneTree::get_singleton();
-	bool wake_for_events = scene_tree && scene_tree->is_accessibility_enabled();
-
-	GodotProfileZoneGrouped(_profile_zone, "OS::add_frame_delay");
-	OS::get_singleton()->add_frame_delay(DisplayServer::get_singleton()->window_can_draw(), wake_for_events);
 
 #ifdef TOOLS_ENABLED
 	if (auto_build_solutions) {
@@ -5247,6 +6646,12 @@ bool Main::iteration() {
 #ifdef TOOLS_ENABLED
 	if (exit && quit_after_timeout && EditorNode::get_singleton()) {
 		EditorNode::get_singleton()->unload_editor_addons();
+	}
+#endif
+
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+	if (exit) {
+		AgentBridgeHooks::on_shutdown();
 	}
 #endif
 
@@ -5285,6 +6690,10 @@ void Main::cleanup(bool p_force) {
 		movie_writer->end();
 		movie_writer = nullptr;
 	}
+	if (AudioCaptureTap::is_active()) {
+		AudioCaptureTap::end();
+	}
+	OS::get_singleton()->_audio_capture = false;
 
 	GDExtensionManager::get_singleton()->shutdown();
 
@@ -5310,6 +6719,12 @@ void Main::cleanup(bool p_force) {
 	message_queue->flush();
 
 	OS::get_singleton()->delete_main_loop();
+
+	// Retire stopped voices before WorkerThreadPool/ScriptServer/GDExtension shutdown so
+	// script- or extension-backed playbacks destroyed after SceneTree teardown unwind safely.
+	if (audio_server) {
+		audio_server->fw_flush_stopped_playbacks();
+	}
 
 	OS::get_singleton()->_cmdline.clear();
 	OS::get_singleton()->_user_args.clear();
@@ -5439,13 +6854,24 @@ void Main::cleanup(bool p_force) {
 	unregister_core_extensions();
 	uninitialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
 
+	const uint64_t final_process_frames = engine ? engine->get_process_frames() : 0;
+	ErrorPipe::begin_teardown_singletons();
 	memdelete(engine);
 	engine = nullptr;
 
 	unregister_core_types();
 
+	// Remove ephemeral --no-write-project staging directory only after all project-dependent
+	// consumers (EditorNode, SceneTree, ScriptServer, GDExtensions, globals) have shut down.
+	cleanup_no_write_staging();
+
 	OS::get_singleton()->benchmark_end_measure("Shutdown", "Main::Cleanup");
 	OS::get_singleton()->benchmark_dump();
+
+	// Flush and close structured error pipe after movie writer, GDExtension, and ObjectDB/RID leak diagnostics finish.
+	ErrorPipe::emit_run_summary(OS::get_singleton() ? OS::get_singleton()->get_exit_code() : 0, true, final_process_frames);
+	ErrorPipe::shutdown();
+	configured_error_fd = -1;
 
 	OS::get_singleton()->finalize_core();
 

@@ -62,12 +62,19 @@ void *Memory::realloc_aligned_static(void *p_memory, size_t p_bytes, size_t p_pr
 	if (p_memory == nullptr) {
 		return alloc_aligned_static(p_bytes, p_alignment);
 	}
+	if (p_bytes == 0) {
+		free_aligned_static(p_memory);
+		return nullptr;
+	}
 
 	void *ret = alloc_aligned_static(p_bytes, p_alignment);
 	if (ret) {
-		memcpy(ret, p_memory, p_prev_bytes);
+		const size_t copy_bytes = p_bytes < p_prev_bytes ? p_bytes : p_prev_bytes;
+		if (copy_bytes > 0) {
+			memcpy(ret, p_memory, copy_bytes);
+		}
+		free_aligned_static(p_memory);
 	}
-	free_aligned_static(p_memory);
 	return ret;
 }
 

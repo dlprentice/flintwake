@@ -1098,6 +1098,7 @@ void Object::set_meta(const StringName &p_name, const Variant &p_value) {
 	if (p_value.get_type() == Variant::NIL) {
 		if (metadata.has(p_name)) {
 			metadata.erase(p_name);
+			_flintwake_meta_changed(p_name, p_value);
 
 			const String &sname = p_name;
 			if (!sname.begins_with("_")) {
@@ -1111,9 +1112,11 @@ void Object::set_meta(const StringName &p_name, const Variant &p_value) {
 	HashMap<StringName, Variant>::Iterator E = metadata.find(p_name);
 	if (E) {
 		E->value = p_value;
+		_flintwake_meta_changed(p_name, p_value);
 	} else {
 		ERR_FAIL_COND_MSG(!p_name.string().is_valid_unicode_identifier(), vformat("Invalid metadata identifier: '%s'.", p_name));
 		metadata.insert(p_name, p_value);
+		_flintwake_meta_changed(p_name, p_value);
 
 		const String &sname = p_name;
 		if (!sname.begins_with("_")) {

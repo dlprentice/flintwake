@@ -1,76 +1,144 @@
-# Godot Engine
-
 <p align="center">
-  <a href="https://godotengine.org">
-    <img src="misc/logo/logo_outlined.svg" width="400" alt="Godot Engine logo">
-  </a>
+  <img src="docs/flintwake/assets/flintwake_hero.png" width="100%" alt="Flintwake Engine hero banner">
 </p>
 
-## 2D and 3D cross-platform game engine
+<h1 align="center">Flintwake Engine</h1>
 
-**[Godot Engine](https://godotengine.org) is a feature-packed, cross-platform
-game engine to create 2D and 3D games from a unified interface.** It provides a
-comprehensive set of [common tools](https://godotengine.org/features), so that
-users can focus on making games without having to reinvent the wheel. Games can
-be exported with one click to a number of platforms, including the major desktop
-platforms (Linux, macOS, Windows), mobile platforms (Android, iOS), as well as
-Web-based platforms and [consoles](https://godotengine.org/consoles).
+<p align="center">
+  <strong>Agentic-native, MIT-licensed, AAA-capable fork of Godot 4.8-stable</strong><br>
+  Zero AI Amnesia &middot; True Offscreen Vulkan &middot; Deterministic Replay &middot; Clean-Room Core
+</p>
 
-## Free, open source and community-driven
+<p align="center">
+  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/base-Godot%204.8--stable-478cbf.svg" alt="Godot 4.8-stable fork">
+  <img src="https://img.shields.io/badge/API-Zero%20AI%20Amnesia-2ea44f.svg" alt="Zero AI Amnesia">
+  <img src="https://img.shields.io/badge/Vulkan-1.4%20Linux%20%26%20Win11%20MSVC-f59e0b.svg" alt="Linux and Windows 11 Vulkan 1.4 verified">
+</p>
 
-Godot is completely free and open source under the very permissive [MIT license](https://godotengine.org/license).
-No strings attached, no royalties, nothing. The users' games are theirs, down
-to the last line of engine code. Godot's development is fully independent and
-community-driven, empowering users to help shape their engine to match their
-expectations. It is supported by the [Godot Foundation](https://godot.foundation/)
-not-for-profit.
+---
 
-Before being open sourced in [February 2014](https://github.com/godotengine/godot/commit/0b806ee0fc9097fa7bda7ac0109191c9c5e0a1ac),
-Godot had been developed by [Juan Linietsky](https://github.com/reduz) and
-[Ariel Manzur](https://github.com/punto-) for several years as an in-house
-engine, used to publish several work-for-hire titles.
+**Flintwake Engine** keeps stock Godot 4.8-stable scene formats (`.tscn`/`.tres`), node APIs, and C# signatures 100% intact while adding a production-hardened, deterministic, headless Vulkan engineering loop built for both human developers and coding agents.
 
-![Screenshot of a 3D scene in the Godot Engine editor](https://raw.githubusercontent.com/godotengine/godot-design/master/screenshots/editor_tps_demo_1920x1080.jpg)
+Every addition lives in internal engine fixes, strictly additive namespaces/modules (`modules/agent_bridge`), or opt-in rendering features—verified against exact upstream ClassDB hashes (`CORE=3328341454`, `EDITOR=4127424438`).
 
-## Getting the engine
+## What Flintwake Adds (Strictly Additive, Zero Breaking API Changes)
 
-### Binary downloads
+| Capability | Summary |
+|---|---|
+| **Native Offscreen Vulkan** | `--display-driver offscreen --audio-driver Dummy` runs real Forward+/Vulkan rendering and Movie Maker with zero X11/Wayland/display server windows. |
+| **23-Tool Agentic MCP + Baku Time Machine** | One C++ typed command registry drives CLI and Unix-socket JSON-RPC 2.0 MCP (`<= 23` tools, `~2,976 / 3,000` est. tokens): `orbit_sweep` (incl. `SubViewport`), `asset_reload`, `visual_diff` (BSD-3 `NVlabs/flip`), 3D UV & mesh-clipping `scene_lint`, `render_inspect`, `render_pixel_probe`, `diag_viewports`, `replay_tape` (`.gdtape`), and Baku durable snapshots/rollback (`p50 = 74.6 ms` incremental loop on RTX 4060). |
+| **Deterministic `SimClock` & `AudioCaptureTap`** | `--sim-clock --fixed-fps <N>` provides exact rational physics/audio sample accounting (`_ready()` at tick `0`); `--audio-driver Capture --audio-out=<wav>` records deterministic offline PCM WAVs without PipeWire or audio hardware (`OS.has_feature("flintwake_audio_capture")`). |
+| **Structured Error Pipe & Shader Pre-Check** | `--error-fd=<N>` streams monotonic JSONL diagnostics + terminal `run_summary` (with `render_valid`) without polluting `stdout`; headless `--validate-shaders [res://path]` validates `.gdshader` graphs and `#include` DAGs offline. |
+| **Hermetic Isolation & Non-Blocking Headless** | `--no-write-project`, `--isolated-xdg <dir>`, `--export-templates-dir`, and headless `OS::alert` / IDE-server suppression keep CI and agent runs symlink-safe with zero writes to source checkouts or shared user caches. |
+| **Dynamic `VK_EXT_memory_budget` Adaptive VRAM** | Per-heap dynamic residency targeting ~80–85% of live `heapBudget` (hysteresis, deferred-free accounting, OOM recovery, missing-extension fallback—no hardcoded 6 GiB lockouts), plus fail-closed `--gpu-validation=sync` and `--pso-telemetry`. |
+| **MIT AMD FSR 3.1.4 Native GLSL** | Pure MIT native GLSL integration from `FidelityFX-SDK v1.1.4` plus the dynamic `FWUpscalerV1` Tier-1 upscaler loader interface (zero proprietary binaries committed). |
+| **Opt-In `Apex` GPU-Driven Cluster-LOD** | Clean-room meshlet DAG renderer (`clusterlod.h`, MIT) built on hardened `RD::{buffer,texture}_get_data_async()`. Default-OFF (`FLIP = 0.0`); opt-in achieves `41.20x` draw-call and `3.77x` zero-estimation whole-route triangle reductions with `0` sync hazards on RTX 4060 & Intel ANV. *(Frozen / on-demand until adopted by a game milestone.)* |
+| **C# Runtime & Finalizer Hardening** | Native `bindings_generator.cpp` `GC.KeepAlive` fix, pre-shutdown finalizer drain, `--lifetime=strict`, alias-safe `Array<T>`/`Dictionary<K,V>` `Dispose()`, synchronous scene-swap audio playback drain, and `LatestMinor` runtime config (`4.8.0.1-flintwake.3` NuGet feed). |
+| **Modular Tier-2 Offline Forge** | Pure Python stdlib CLI (`tools/flintwake/forge/`) with zero engine build prerequisite: swappable audio/visual/PBR adapters (incl. `Comfy-Tatami` OpenGL `+Y` normal pipeline & EXR `"R"` height), SQLite provenance memory, secret-redacting semantic diff linter, persistent Blender daemon, and `forge new-game` / `hunt-defects`. |
 
-Official binaries for the Godot editor and the export templates can be found
-[on the Godot website](https://godotengine.org/download).
+## Quick Start
 
-### Compiling from source
+### Zero AI Amnesia (Stock Godot 4.8 Compatibility)
 
-[See the official docs](https://docs.godotengine.org/en/latest/engine_details/development/compiling)
-for compilation instructions for every supported platform.
+Existing Godot 4.8 `.tscn`/`.tres` projects, GDScript, and C# codebases run unchanged on Flintwake. Stock export templates stay isolated: pass `--isolated-xdg` and `--export-templates-dir` when testing alongside an existing Godot 4.8 installation, and verify that stripped `template_release` exports keep `0/8` forbidden `agent_bridge` markers.
 
-## Community and contributing
+### Headless Offscreen Verification, Skills & Shader Lint
 
-Godot is not only an engine but an ever-growing community of users and engine
-developers. The main community channels are listed [on the homepage](https://godotengine.org/community).
+```bash
+# Unset DISPLAY/WAYLAND_DISPLAY for true headless Vulkan rendering
+env -u DISPLAY -u WAYLAND_DISPLAY \
+  ./bin/godot.linuxbsd.editor.x86_64.llvm.mono \
+  --display-driver offscreen --audio-driver Dummy \
+  --isolated-xdg /var/tmp/flintwake-xdg --no-write-project \
+  --sim-clock --fixed-fps 60 --error-fd=9 \
+  --mcp-socket=/var/tmp/flintwake.sock --mcp-paused \
+  --path /path/to/godot/project 9>/var/tmp/flintwake-errors.jsonl
 
-The best way to get in touch with the core engine developers is to join the
-[Godot Contributors Chat](https://chat.godotengine.org).
+# Pre-validate all project shaders headlessly (exits 1 on error)
+./bin/godot.linuxbsd.editor.x86_64.llvm.mono --quiet --validate-shaders --path /path/to/godot/project
 
-To get started contributing to the project, see the [contributing guide](CONTRIBUTING.md).
-This document also includes guidelines for reporting bugs.
+# Regenerate live ClassDB + MCP tool skill files directly from the binary
+./bin/godot.linuxbsd.editor.x86_64.llvm.mono --quiet --dump-skills docs/flintwake/skills
 
-## Documentation and demos
+# Run repository hygiene, clean-room allowlist, MCP budget, skills freshness & rebase dry-run
+python3 tools/flintwake/check_hygiene.py --require-binary
+```
 
-The official documentation is hosted on [Read the Docs](https://docs.godotengine.org).
-It is maintained by the Godot community in its own [GitHub repository](https://github.com/godotengine/godot-docs).
+See [docs/flintwake/skills/SKILL.md](docs/flintwake/skills/SKILL.md) for the live auto-generated tool loop, CLI flags, and restore scope notes.
 
-The [class reference](https://docs.godotengine.org/en/latest/classes/)
-is also accessible from the Godot editor.
+## Build From Source
 
-We also maintain official demos in their own [GitHub repository](https://github.com/godotengine/godot-demo-projects)
-as well as the [Asset Store](https://store.godotengine.org/).
+> **Version & packaging stability:** Build with `BUILD_NAME=flintwake`. `version.py` intentionally keeps `short_name = "godot"` and `status = "stable"` so config directories, export templates, and `Godot.NET.Sdk` stay compatible.
 
-There are also a number of other
-[learning resources](https://docs.godotengine.org/en/latest/community/tutorials.html)
-provided by the community, such as text and video tutorials, demos, etc.
-Consult the [community channels](https://godotengine.org/community)
-for more information.
+### Linux (`x86_64`, LLVM/Clang + `mold`/`lld`, .NET 10)
 
-[![Code Triagers Badge](https://www.codetriage.com/godotengine/godot/badges/users.svg)](https://www.codetriage.com/godotengine/godot)
-[![Translate on Weblate](https://hosted.weblate.org/widgets/godot-engine/-/godot/svg-badge.svg)](https://hosted.weblate.org/engage/godot-engine/?utm_source=widget)
+```bash
+# Builds editor (with doctests), stripped template_release, and profiled template_release_profile
+./tools/flintwake/build.sh editor
+./tools/flintwake/build.sh template_release
+./tools/flintwake/build.sh template_release_profile
+
+# Regenerate C# glue & pack isolated NuGet feed (default: 4.8.0.1-flintwake.3)
+./tools/flintwake/build.sh glue
+./tools/flintwake/build.sh assemblies local-data/nupkgs 4.8.0.1-flintwake.3
+
+# Run C++ doctest suite (1,453 tests)
+./tools/flintwake/build.sh tests
+```
+
+Note: `build.sh` stores SCons temp files in `/var/tmp/flintwake-build` and defaults to `FLINTWAKE_JOBS=14`. Use `use_static_cpp=no` (already set for `editor` and `template_release_profile`) so `VK_LAYER_KHRONOS_validation` works cleanly with `--gpu-validation=sync`. Compiling C++ requires > 8 GiB RAM during linking.
+
+### Windows 11 (`x86_64`, MSVC + Win11 SDK + .NET 10)
+
+Verified with MSVC `19.44.35230`, Windows 11 SDK `10.0.26100.0`, and `.NET 10.0.405`:
+
+```powershell
+$env:BUILD_NAME = "flintwake"
+scons platform=windows arch=x86_64 module_mono_enabled=yes debug_symbols=no target=editor tests=yes
+.\bin\godot.windows.editor.x86_64.mono.exe --headless --generate-mono-glue .\modules\mono\glue
+scons platform=windows arch=x86_64 module_mono_enabled=yes debug_symbols=no target=template_release production=yes
+scons platform=windows arch=x86_64 module_mono_enabled=yes target=template_release production=yes release_profile=yes debug_symbols=yes disable_path_overrides=no extra_suffix=profile object_prefix=profile_
+
+# Build isolated Flintwake C# NuGet feed
+python modules\mono\build_scripts\build_assemblies.py `
+  --godot-output-dir=bin --godot-platform=windows `
+  --push-nupkgs-local=local-data\nupkgs --precision=single `
+  --package-version=4.8.0.1-flintwake.3
+```
+
+### Offline Forge (Zero Engine Build Prerequisite)
+
+```bash
+# Run offline zero-API-key, zero-GPU Forge verification suite
+./tools/flintwake/verify_phase3.sh offline
+
+# CLI entrypoint (pure Python stdlib)
+python3 -m tools.flintwake.forge --help
+```
+
+Set `FLINTWAKE_ELEVENLABS_KEY_FILE` (or provide the key under `${XDG_CONFIG_HOME:-~/.config}/flintwake/elevenlabs-api-key`) when enabling the optional live ElevenLabs audio adapter.
+
+## Verification Scope & Honest Limitations
+
+- **Verified GPUs & Platforms:** Linux `x86_64` (**NVIDIA RTX 4060 Laptop**, **Intel ANV / Raptor Lake-U**, **`llvmpipe`**) and Windows 11 `x86_64` MSVC (**Intel Raptor Lake-U Vulkan `1.4.323`**). **AMD RADV** is not locally present or tested.
+- **Frozen / On-Demand Features:** `Apex` cluster-LOD renderer, `director.py` live Director sidecar, `kimodo.cpp`, and `Steam Audio` (optional Tier-1 GDExtension) are frozen on-demand until adopted by a game milestone.
+- **Restore Scope:** `snapshot_restore` and `replay_tape rewind` reload via stock `PackedScene`; non-unit mass/inertia recalculation, `_integrate_forces`, contact-monitor callbacks, newly-asleep residual velocity, and unstepped bodies may diverge starting on tick 1.
+
+## Documentation Map
+
+| Document | Contents |
+|---|---|
+| [docs/flintwake/PLAN.md](docs/flintwake/PLAN.md) | Canonical architecture, 4-tier clean-room license quarantine, Phases 0–4 roadmap & exit gates |
+| [docs/flintwake/STATUS.md](docs/flintwake/STATUS.md) | Live status, completed checklists, active watchlist & platform verification summary |
+| [docs/flintwake/PROOFS.md](docs/flintwake/PROOFS.md) | Reproducible before/after proofs, binary SHA-256s, syncval/FLIP/WAV/MSVC verification ledger |
+| [docs/flintwake/TECH_RADAR.md](docs/flintwake/TECH_RADAR.md) | Verified OSS/research radar and Tier 0–3 license quarantine matrix |
+| [docs/flintwake/skills/SKILL.md](docs/flintwake/skills/SKILL.md) | Auto-generated agent skill generated from `--dump-skills` |
+| [docs/flintwake/assets/PROVENANCE.md](docs/flintwake/assets/PROVENANCE.md) | Hero banner provenance, dimensions, SHA-256 & MIT rights |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Flintwake contribution rules, MIT clean-room policy & Zero AI Amnesia |
+
+## License & Attribution
+
+Flintwake Engine is distributed under the **[MIT License](LICENSE.txt)** as a derivative of **Godot Engine `4.8-stable`** (`upstream-4.8-stable` = `6b1d9928daae3867beddb1110a99468b4b09cf34`). All upstream Godot copyright notices and third-party open-source attributions are preserved in **[LICENSE.txt](LICENSE.txt)**, **[COPYRIGHT.txt](COPYRIGHT.txt)**, and **[AUTHORS.md](AUTHORS.md)**.
+
+No proprietary SDK binaries, GPL code, or model weights are statically linked or committed into Tier-0 core. See [docs/flintwake/TECH_RADAR.md](docs/flintwake/TECH_RADAR.md) for the full clean-room quarantine rules.

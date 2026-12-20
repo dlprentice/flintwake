@@ -46,7 +46,6 @@ class MovieWriterOGV : public MovieWriter {
 	uint32_t frame_count = 0;
 	uint32_t fps = 0;
 	uint32_t audio_ch = 0;
-	uint32_t audio_frames = 0;
 
 	Ref<FileAccess> f;
 
@@ -126,6 +125,7 @@ class MovieWriterOGV : public MovieWriter {
 protected:
 	virtual uint32_t get_audio_mix_rate() const override;
 	virtual AuSE::SpeakerMode get_audio_speaker_mode() const override;
+	virtual bool supports_variable_audio_frame_block() const override { return true; }
 	virtual void get_supported_extensions(List<String> *r_extensions) const override;
 
 	virtual Error write_begin(const Size2i &p_movie_size, uint32_t p_fps, const String &p_base_path) override;

@@ -45,8 +45,11 @@ class MovieWriterMJPEG : public MovieWriter {
 	float quality = 0.75;
 
 	uint32_t audio_block_size = 0;
+	uint32_t audio_block_align = 0;
+	uint64_t total_audio_samples = 0;
 
 	Vector<uint32_t> jpg_frame_sizes;
+	Vector<uint32_t> audio_frame_sizes;
 
 	uint64_t total_frames_ofs = 0;
 	uint64_t total_frames_ofs2 = 0;
@@ -59,6 +62,7 @@ class MovieWriterMJPEG : public MovieWriter {
 protected:
 	virtual uint32_t get_audio_mix_rate() const override;
 	virtual AuSE::SpeakerMode get_audio_speaker_mode() const override;
+	virtual bool supports_variable_audio_frame_block() const override { return true; }
 	virtual void get_supported_extensions(List<String> *r_extensions) const override;
 
 	virtual Error write_begin(const Size2i &p_movie_size, uint32_t p_fps, const String &p_base_path) override;

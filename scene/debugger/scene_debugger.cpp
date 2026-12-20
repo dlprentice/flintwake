@@ -656,7 +656,7 @@ Error SceneDebugger::_msg_rq_screenshot(const Array &p_args) {
 	}
 #ifdef RD_ENABLED
 	RenderingDevice *rendering_device = RD::get_singleton();
-	if (rendering_device && RenderingServer::get_singleton()->viewport_is_using_hdr_2d(viewport->get_viewport_rid())) {
+	if (rendering_device && RenderingServer::get_singleton()->viewport_is_using_hdr_2d(viewport->get_viewport_rid()) && !RenderingServer::get_singleton()->viewport_is_raw_display_bypass(viewport->get_viewport_rid())) {
 		img->linear_to_srgb();
 	}
 #endif

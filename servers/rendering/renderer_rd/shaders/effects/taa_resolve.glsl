@@ -46,7 +46,7 @@ layout(local_size_x = GROUP_SIZE, local_size_y = GROUP_SIZE, local_size_z = 1) i
 layout(rgba16f, set = 0, binding = 0) uniform restrict readonly image2D color_buffer;
 layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
 layout(rg16f, set = 0, binding = 2) uniform restrict readonly image2D velocity_buffer;
-layout(rg16f, set = 0, binding = 3) uniform restrict readonly image2D last_velocity_buffer;
+layout(rgba16f, set = 0, binding = 3) uniform restrict readonly image2D last_velocity_buffer;
 layout(set = 0, binding = 4) uniform sampler2D history_buffer;
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D output_buffer;
 
@@ -92,7 +92,7 @@ float get_depth(ivec2 thread_id) {
 shared vec3 tile_color[kTileDimension][kTileDimension];
 shared float tile_depth[kTileDimension][kTileDimension];
 
-vec3 load_color(uvec2 group_thread_id) {
+vec3 load_color(ivec2 group_thread_id) {
 	group_thread_id += kBorderSize;
 	return tile_color[group_thread_id.x][group_thread_id.y];
 }
@@ -101,7 +101,7 @@ void store_color(uvec2 group_thread_id, vec3 color) {
 	tile_color[group_thread_id.x][group_thread_id.y] = color;
 }
 
-float load_depth(uvec2 group_thread_id) {
+float load_depth(ivec2 group_thread_id) {
 	group_thread_id += kBorderSize;
 	return tile_depth[group_thread_id.x][group_thread_id.y];
 }
@@ -142,32 +142,23 @@ void populate_group_shared_memory(uvec2 group_id, uint group_index) {
 								VELOCITY
 ------------------------------------------------------------------------------*/
 
-void depth_test_min(uvec2 pos, inout float min_depth, inout uvec2 min_pos) {
-	float depth = load_depth(pos);
+// Returns velocity with closest depth in Reverse-Z (1.0 = near, 0.0 = far) across a 3x3 neighborhood.
+// Starts on the center pixel so an equal-depth surface keeps its own motion vector.
+void get_closest_pixel_velocity_3x3(in uvec2 group_pos, in uvec2 group_origin, out vec2 velocity) {
+	float nearest_depth = load_depth(ivec2(group_pos));
+	ivec2 offset = ivec2(0);
 
-	if (depth < min_depth) {
-		min_depth = depth;
-		min_pos = pos;
+	for (int i = 0; i < 9; i++) {
+		float depth = load_depth(ivec2(group_pos) + kOffsets3x3[i]);
+		if (depth > nearest_depth) {
+			nearest_depth = depth;
+			offset = kOffsets3x3[i];
+		}
 	}
-}
 
-// Returns velocity with closest depth (3x3 neighborhood)
-void get_closest_pixel_velocity_3x3(in uvec2 group_pos, uvec2 group_top_left, out vec2 velocity) {
-	float min_depth = 1.0;
-	uvec2 min_pos = group_pos;
-
-	depth_test_min(group_pos + kOffsets3x3[0], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[1], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[2], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[3], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[4], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[5], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[6], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[7], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[8], min_depth, min_pos);
-
-	// Velocity out
-	velocity = imageLoad(velocity_buffer, ivec2(group_top_left + min_pos)).xy;
+	// load_depth accounts for the 1-texel LDS border; velocity_buffer has no border.
+	ivec2 pixel = ivec2(group_origin + group_pos) + offset;
+	velocity = imageLoad(velocity_buffer, clamp(pixel, ivec2(0), ivec2(params.resolution) - ivec2(1))).xy;
 }
 
 /*------------------------------------------------------------------------------
@@ -263,15 +254,16 @@ vec3 clip_aabb(vec3 aabb_min, vec3 aabb_max, vec3 p, vec3 q) {
 // Clip history to the neighbourhood of the current sample
 vec3 clip_history_3x3(uvec2 group_pos, vec3 color_history, vec2 velocity_closest) {
 	// Sample a 3x3 neighbourhood
-	vec3 s1 = load_color(group_pos + kOffsets3x3[0]);
-	vec3 s2 = load_color(group_pos + kOffsets3x3[1]);
-	vec3 s3 = load_color(group_pos + kOffsets3x3[2]);
-	vec3 s4 = load_color(group_pos + kOffsets3x3[3]);
-	vec3 s5 = load_color(group_pos + kOffsets3x3[4]);
-	vec3 s6 = load_color(group_pos + kOffsets3x3[5]);
-	vec3 s7 = load_color(group_pos + kOffsets3x3[6]);
-	vec3 s8 = load_color(group_pos + kOffsets3x3[7]);
-	vec3 s9 = load_color(group_pos + kOffsets3x3[8]);
+	ivec2 gp = ivec2(group_pos);
+	vec3 s1 = load_color(gp + kOffsets3x3[0]);
+	vec3 s2 = load_color(gp + kOffsets3x3[1]);
+	vec3 s3 = load_color(gp + kOffsets3x3[2]);
+	vec3 s4 = load_color(gp + kOffsets3x3[3]);
+	vec3 s5 = load_color(gp + kOffsets3x3[4]);
+	vec3 s6 = load_color(gp + kOffsets3x3[5]);
+	vec3 s7 = load_color(gp + kOffsets3x3[6]);
+	vec3 s8 = load_color(gp + kOffsets3x3[7]);
+	vec3 s9 = load_color(gp + kOffsets3x3[8]);
 
 	// Compute min and max (with an adaptive box size, which greatly reduces ghosting)
 	vec3 color_avg = (s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9) * RPC_9;
@@ -319,7 +311,13 @@ vec3 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_
 	vec2 uv_reprojected = uv + velocity;
 
 	// Get input color
-	vec3 color_input = load_color(pos_group);
+	vec3 color_input = load_color(ivec2(pos_group));
+
+	// If re-projected pixel is out of bounds, return current color immediately without OOB imageLoad on last_velocity_buffer.
+	vec2 last_pixel = uv_reprojected * params.resolution;
+	if (!all(greaterThanEqual(last_pixel, vec2(0.0))) || !all(lessThan(last_pixel, params.resolution))) {
+		return color_input;
+	}
 
 	// Get history color (catmull-rom reduces a lot of the blurring that you get under motion)
 	vec3 color_history = sample_catmull_rom_9(tex_history, uv_reprojected, params.resolution).rgb;
@@ -332,14 +330,11 @@ vec3 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_
 	// Compute blend factor
 	float blend_factor = RPC_16; // We want to be able to accumulate as many jitter samples as we generated, that is, 16.
 	{
-		// If re-projected UV is out of screen, converge to current color immediately.
-		float factor_screen = any(lessThan(uv_reprojected, vec2(0.0))) || any(greaterThan(uv_reprojected, vec2(1.0))) ? 1.0 : 0.0;
-
 		// Increase blend factor when there is disocclusion (fixes a lot of the remaining ghosting).
 		float factor_disocclusion = get_factor_disocclusion(uv_reprojected, velocity);
 
 		// Add to the blend factor
-		blend_factor = clamp(blend_factor + factor_screen + factor_disocclusion, 0.0, 1.0);
+		blend_factor = clamp(blend_factor + factor_disocclusion, 0.0, 1.0);
 	}
 
 	// Resolve
@@ -376,7 +371,7 @@ void main() {
 	}
 
 	const uvec2 pos_group = gl_LocalInvocationID.xy;
-	const uvec2 pos_group_top_left = gl_WorkGroupID.xy * kGroupSize - kBorderSize;
+	const uvec2 pos_group_top_left = gl_WorkGroupID.xy * kGroupSize;
 	const uvec2 pos_screen = gl_GlobalInvocationID.xy;
 	const vec2 uv = (gl_GlobalInvocationID.xy + 0.5f) / params.resolution;
 

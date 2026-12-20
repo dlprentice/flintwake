@@ -53,6 +53,7 @@ int AudioStreamPlaybackOggVorbis::_mix_internal(AudioFrame *p_buffer, int p_fram
 		beat_length_frames = vorbis_stream->get_beat_count() * vorbis_data->get_sampling_rate() * 60 / vorbis_stream->get_bpm();
 	}
 
+	int zero_progress_loops = 0;
 	while (todo > 0 && active) {
 		AudioFrame *buffer = p_buffer;
 		buffer += p_frames - todo;
@@ -62,8 +63,24 @@ int AudioStreamPlaybackOggVorbis::_mix_internal(AudioFrame *p_buffer, int p_fram
 			to_mix = MAX(0, beat_length_frames - (int)frames_mixed);
 		}
 
-		int mixed = _mix_frames_vorbis(buffer, to_mix);
-		ERR_FAIL_COND_V(mixed < 0, 0);
+		int mixed = (to_mix > 0) ? _mix_frames_vorbis(buffer, to_mix) : 0;
+		if (mixed < 0) {
+			if (use_loop && !have_packets_left && vorbis_stream->get_length() > 0 && zero_progress_loops < 2) {
+				zero_progress_loops++;
+				_seek_decoder(vorbis_stream->loop_offset);
+				loops++;
+				continue;
+			}
+			// Preserve frames already decoded in this chunk, zero-fill tail, and end cleanly.
+			for (int i = p_frames - todo; i < p_frames; i++) {
+				p_buffer[i] = AudioFrame(0, 0);
+			}
+			active = false;
+			break;
+		}
+		if (mixed > 0) {
+			zero_progress_loops = 0;
+		}
 		todo -= mixed;
 		frames_mixed += mixed;
 
@@ -109,6 +126,9 @@ int AudioStreamPlaybackOggVorbis::_mix_internal(AudioFrame *p_buffer, int p_fram
 				} else {
 					// Add some loop fade;
 					int faded_mix = _mix_frames_vorbis(loop_fade, FADE_SIZE);
+					if (faded_mix < 0) {
+						faded_mix = 0;
+					}
 
 					for (int i = faded_mix; i < FADE_SIZE; i++) {
 						// In case lesss was mixed, pad with zeros
@@ -117,7 +137,17 @@ int AudioStreamPlaybackOggVorbis::_mix_internal(AudioFrame *p_buffer, int p_fram
 					loop_fade_remaining = 0;
 				}
 
-				seek(vorbis_stream->loop_offset);
+				if (zero_progress_loops >= 2) {
+					for (int i = p_frames - todo; i < p_frames; i++) {
+						p_buffer[i] = AudioFrame(0, 0);
+					}
+					active = false;
+					break;
+				}
+				if (mixed == 0) {
+					zero_progress_loops++;
+				}
+				_seek_decoder(vorbis_stream->loop_offset);
 				loops++;
 				// We still have buffer to fill, start from this element in the next iteration.
 				continue;
@@ -127,10 +157,12 @@ int AudioStreamPlaybackOggVorbis::_mix_internal(AudioFrame *p_buffer, int p_fram
 		if (!have_packets_left && !have_samples_left) {
 			// Actual end of file!
 			bool is_not_empty = mixed > 0 || vorbis_stream->get_length() > 0;
-			if (use_loop && is_not_empty) {
+			if (use_loop && is_not_empty && zero_progress_loops < 2) {
 				//loop
-
-				seek(vorbis_stream->loop_offset);
+				if (mixed == 0) {
+					zero_progress_loops++;
+				}
+				_seek_decoder(vorbis_stream->loop_offset);
 				loops++;
 				// We still have buffer to fill, start from this element in the next iteration.
 
@@ -146,22 +178,24 @@ int AudioStreamPlaybackOggVorbis::_mix_internal(AudioFrame *p_buffer, int p_fram
 }
 
 int AudioStreamPlaybackOggVorbis::_mix_frames_vorbis(AudioFrame *p_buffer, int p_frames) {
-	ERR_FAIL_COND_V(!ready, p_frames);
+	ERR_FAIL_COND_V(!ready, -1);
 	if (!have_samples_left) {
 		ogg_packet *packet = nullptr;
 		int err;
 
 		if (!vorbis_data_playback->next_ogg_packet(&packet)) {
+			if (have_packets_left) {
+				WARN_PRINT("ran out of packets in stream");
+			}
 			have_packets_left = false;
-			WARN_PRINT("ran out of packets in stream");
 			return -1;
 		}
 
 		err = vorbis_synthesis(&block, packet);
-		ERR_FAIL_COND_V_MSG(err != 0, p_frames, "Error during vorbis synthesis " + itos(err));
+		ERR_FAIL_COND_V_MSG(err != 0, -1, "Error during vorbis synthesis " + itos(err));
 
 		err = vorbis_synthesis_blockin(&dsp_state, &block);
-		ERR_FAIL_COND_V_MSG(err != 0, p_frames, "Error during vorbis block processing " + itos(err));
+		ERR_FAIL_COND_V_MSG(err != 0, -1, "Error during vorbis block processing " + itos(err));
 
 		have_packets_left = !packet->e_o_s;
 	}
@@ -233,18 +267,24 @@ bool AudioStreamPlaybackOggVorbis::_alloc_vorbis() {
 void AudioStreamPlaybackOggVorbis::start(double p_from_pos) {
 	ERR_FAIL_COND(!ready);
 	loop_fade_remaining = FADE_SIZE;
+	stopped_explicitly = false;
 	active = true;
-	seek(p_from_pos);
+	_seek_decoder(p_from_pos);
 	loops = 0;
 	begin_resample();
 }
 
 void AudioStreamPlaybackOggVorbis::stop() {
 	active = false;
+	stopped_explicitly = true;
+	clear_resample_buffer();
 }
 
 bool AudioStreamPlaybackOggVorbis::is_playing() const {
-	return active;
+	if (stopped_explicitly) {
+		return false;
+	}
+	return active || has_buffered_samples();
 }
 
 int AudioStreamPlaybackOggVorbis::get_loop_count() const {
@@ -279,6 +319,18 @@ Variant AudioStreamPlaybackOggVorbis::get_parameter(const StringName &p_name) co
 }
 
 void AudioStreamPlaybackOggVorbis::seek(double p_time) {
+	ERR_FAIL_COND(!ready);
+	ERR_FAIL_COND(vorbis_stream.is_null());
+	if (stopped_explicitly) {
+		return;
+	}
+	loop_fade_remaining = FADE_SIZE;
+	active = true;
+	_seek_decoder(p_time);
+	begin_resample();
+}
+
+void AudioStreamPlaybackOggVorbis::_seek_decoder(double p_time) {
 	ERR_FAIL_COND(!ready);
 	ERR_FAIL_COND(vorbis_stream.is_null());
 	if (!active) {

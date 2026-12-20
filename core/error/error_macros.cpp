@@ -31,6 +31,7 @@
 #include "error_macros.h"
 
 #include "core/core_globals.h"
+#include "core/error/error_pipe.h"
 #include "core/io/logger.h"
 #include "core/object/object_id.h"
 #include "core/object/script_language.h"
@@ -110,6 +111,7 @@ void _err_print_error(const char *p_function, const char *p_file, int p_line, co
 	if (!CoreGlobals::print_ready) {
 		const char *err_details = (p_message && *p_message) ? p_message : p_error;
 		_err_print_fallback(p_function, p_file, p_line, err_details, p_type, false);
+		ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, Vector<Ref<ScriptBacktrace>>());
 		return;
 	}
 
@@ -117,18 +119,23 @@ void _err_print_error(const char *p_function, const char *p_file, int p_line, co
 		// Fallback if we're already printing an error, to prevent infinite recursion.
 		const char *err_details = (p_message && *p_message) ? p_message : p_error;
 		_err_print_fallback(p_function, p_file, p_line, err_details, p_type, true);
+		ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, Vector<Ref<ScriptBacktrace>>());
 		return;
 	}
 
 	is_printing_error = true;
 
+	Vector<Ref<ScriptBacktrace>> backtraces;
 	if (OS::get_singleton()) {
-		OS::get_singleton()->print_error(p_function, p_file, p_line, p_error, p_message, p_editor_notify, (Logger::ErrorType)p_type, ScriptServer::capture_script_backtraces(false));
+		backtraces = ScriptServer::capture_script_backtraces(false);
+		OS::get_singleton()->print_error(p_function, p_file, p_line, p_error, p_message, p_editor_notify, (Logger::ErrorType)p_type, backtraces);
 	} else {
 		// Fallback if errors happen before OS init or after it's destroyed.
 		const char *err_details = (p_message && *p_message) ? p_message : p_error;
 		_err_print_fallback(p_function, p_file, p_line, err_details, p_type, false);
 	}
+
+	ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, backtraces);
 
 	_global_lock();
 
@@ -169,6 +176,8 @@ void _err_print_error_asap(const String &p_error, ErrorHandlerType p_type) {
 		// Fallback if errors happen before OS init or after it's destroyed.
 		_err_print_fallback(nullptr, nullptr, 0, err_details, p_type, false);
 	}
+
+	ErrorPipe::emit_error("", "", 0, err_details, "", p_type, Vector<Ref<ScriptBacktrace>>());
 
 	_global_lock();
 

@@ -31,6 +31,7 @@
 #include "shader_preprocessor.h"
 
 #include "core/io/resource_loader.h"
+#include "core/io/resource_uid.h"
 #include "core/os/os.h"
 #include "servers/rendering/shader_expression.h"
 
@@ -708,35 +709,72 @@ void ShaderPreprocessor::process_include(Tokenizer *p_tokenizer) {
 		path = state->current_filename.get_base_dir().path_join(path);
 	}
 
-	if (!ResourceLoader::exists(path)) {
-		set_error(RTR("Shader include file does not exist:") + " " + path, line);
-		return;
-	}
-
-	Ref<Resource> res = ResourceLoader::load(path);
-	if (res.is_null()) {
-		set_error(RTR("Shader include load failed. Does the shader include exist? Is there a cyclic dependency?"), line);
-		return;
-	}
-
-	Ref<ShaderInclude> shader_inc = res;
-	if (shader_inc.is_null()) {
-		set_error(RTR("Shader include resource type is wrong."), line);
-		return;
-	}
-
-	String included = shader_inc->get_code();
-	if (!included.is_empty()) {
-		uint64_t code_hash = included.hash64();
-		if (state->cyclic_include_hashes.find(code_hash)) {
-			set_error(RTR("Cyclic include found") + ": " + path, line);
-			return;
+	String included;
+	String real_path;
+	bool used_override = false;
+	if (state->include_overrides) {
+		String override_key = path;
+		if (override_key.begins_with("uid://") && ResourceUID::get_singleton()) {
+			const ResourceUID::ID uid = ResourceUID::get_singleton()->text_to_id(override_key);
+			if (uid != ResourceUID::INVALID_ID && ResourceUID::get_singleton()->has_id(uid)) {
+				override_key = ResourceUID::get_singleton()->get_id_path(uid);
+			}
+		}
+		if (override_key.is_relative_path()) {
+			String base = state->current_filename.get_base_dir();
+			if (base == "res:") {
+				base = "res://";
+			}
+			override_key = base.path_join(override_key);
+		}
+		// Always simplify AFTER joining relative segments so "../inc.gdshaderinc" matches canonical keys.
+		override_key = override_key.simplify_path();
+		if (state->include_overrides->has(override_key)) {
+			// Preflight-only in-memory overrides do not populate state->shader_includes
+			// (callers pass r_includes = nullptr and never persist cached ShaderInclude refs).
+			used_override = true;
+			included = (*state->include_overrides)[override_key];
+			real_path = override_key;
+			if (!included.is_empty()) {
+				uint64_t code_hash = included.hash64();
+				if (state->cyclic_include_hashes.find(code_hash)) {
+					set_error(RTR("Cyclic include found") + ": " + path, line);
+					return;
+				}
+			}
 		}
 	}
+	if (!used_override) {
+		if (!ResourceLoader::exists(path)) {
+			set_error(RTR("Shader include file does not exist:") + " " + path, line);
+			return;
+		}
 
-	state->shader_includes.insert(shader_inc);
+		Ref<Resource> res = ResourceLoader::load(path);
+		if (res.is_null()) {
+			set_error(RTR("Shader include load failed. Does the shader include exist? Is there a cyclic dependency?"), line);
+			return;
+		}
 
-	const String real_path = shader_inc->get_path();
+		Ref<ShaderInclude> shader_inc = res;
+		if (shader_inc.is_null()) {
+			set_error(RTR("Shader include resource type is wrong."), line);
+			return;
+		}
+
+		included = shader_inc->get_code();
+		if (!included.is_empty()) {
+			uint64_t code_hash = included.hash64();
+			if (state->cyclic_include_hashes.find(code_hash)) {
+				set_error(RTR("Cyclic include found") + ": " + path, line);
+				return;
+			}
+		}
+
+		state->shader_includes.insert(shader_inc);
+
+		real_path = shader_inc->get_path();
+	}
 	if (state->includes.has(real_path)) {
 		// Already included, skip.
 		// This is a valid check because 2 separate include paths could use some
@@ -1338,6 +1376,7 @@ Error ShaderPreprocessor::preprocess(State *p_state, const String &p_code, Strin
 }
 
 void ShaderPreprocessor::_prepare_state(ShaderPreprocessor::State &rp_state, const String &p_filename, bool p_save_regions) {
+	rp_state.include_overrides = include_overrides;
 	if (!p_filename.is_empty()) {
 		rp_state.current_filename = p_filename;
 		rp_state.save_regions = p_save_regions;
@@ -1369,6 +1408,7 @@ Error ShaderPreprocessor::preprocess(const String &p_code, const String &p_filen
 		*r_includes = pp_state.shader_includes;
 	}
 	clear_state();
+	include_overrides = nullptr;
 	return err;
 }
 
@@ -1443,6 +1483,7 @@ Error ShaderPreprocessor::preprocess_for_editor(const String &p_code, const Stri
 	}
 
 	clear_state();
+	include_overrides = nullptr;
 
 	return err;
 }

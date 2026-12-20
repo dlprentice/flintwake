@@ -35,6 +35,7 @@
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "core/os/thread.h"
 #include "scene/resources/audio/audio_stream.h"
 #include "scene/scene_string_names.h"
 #include "servers/audio/audio_bus_layout.h"
@@ -190,37 +191,55 @@ void AudioServer::_mix_step() {
 
 		AudioFrame *buf = mix_buffer.ptrw();
 
-		// Copy the old contents of the lookahead buffer into the beginning of the mix buffer.
-		for (int i = 0; i < AuSC::LOOKAHEAD_BUFFER_SIZE; i++) {
-			buf[i] = playback->lookahead[i];
-		}
-
-		// Mix the audio stream.
-		unsigned int mixed_frames = playback->stream_playback->mix(&buf[AuSC::LOOKAHEAD_BUFFER_SIZE], playback->pitch_scale.get(), buffer_size);
-
-		if (tag_used_audio_streams && playback->stream_playback->is_playing()) {
-			playback->stream_playback->tag_used_streams();
-		}
-
-		// Check to see if the stream has run out of samples.
-		if (mixed_frames != buffer_size) {
-			// We know we have at least the size of our lookahead buffer for fade-out purposes.
-
-			float fadeout_base = 0.94;
-			float fadeout_coefficient = 1;
-			static_assert(AuSC::LOOKAHEAD_BUFFER_SIZE == 64, "Update fadeout_base and comment here if you change AuSC::LOOKAHEAD_BUFFER_SIZE.");
-			// 0.94 ^ 64 = 0.01906. There might still be a pop but it'll be way better than if we didn't do this.
-			for (unsigned int idx = mixed_frames; idx < buffer_size; idx++) {
-				fadeout_coefficient *= fadeout_base;
-				buf[idx] *= fadeout_coefficient;
+		if (playback->eof_reached) {
+			const uint32_t rem = MIN(playback->eof_drain_frames, uint32_t(AuSC::LOOKAHEAD_BUFFER_SIZE));
+			for (uint32_t i = 0; i < rem; i++) {
+				buf[i] = playback->lookahead[i];
 			}
-			AudioStreamPlaybackListNode::PlaybackState new_state;
-			new_state = AudioStreamPlaybackListNode::AWAITING_DELETION;
-			playback->state.store(new_state);
+			for (unsigned int i = rem; i < buffer_size; i++) {
+				buf[i] = AudioFrame(0.0f, 0.0f);
+			}
+			playback->eof_reached = false;
+			playback->eof_drain_frames = 0;
+			playback->state.store(AudioStreamPlaybackListNode::AWAITING_DELETION);
 		} else {
-			// Move the last little bit of what we just mixed into our lookahead buffer for the next call to _mix_step.
+			// Copy the old contents of the lookahead buffer into the beginning of the mix buffer.
 			for (int i = 0; i < AuSC::LOOKAHEAD_BUFFER_SIZE; i++) {
-				playback->lookahead[i] = buf[buffer_size + i];
+				buf[i] = playback->lookahead[i];
+			}
+
+			// Mix the audio stream.
+			unsigned int mixed_frames = playback->stream_playback->mix(&buf[AuSC::LOOKAHEAD_BUFFER_SIZE], playback->pitch_scale.get(), buffer_size);
+
+			if (tag_used_audio_streams && playback->stream_playback->is_playing()) {
+				playback->stream_playback->tag_used_streams();
+			}
+
+			// Check to see if the stream has run out of samples.
+			if (mixed_frames != buffer_size) {
+				const unsigned int total_valid = uint32_t(AuSC::LOOKAHEAD_BUFFER_SIZE) + mixed_frames;
+				if (total_valid > buffer_size) {
+					// Preserve valid trailing samples in lookahead for one final drain step.
+					const uint32_t rem = MIN(uint32_t(total_valid - buffer_size), uint32_t(AuSC::LOOKAHEAD_BUFFER_SIZE));
+					for (uint32_t i = 0; i < rem; i++) {
+						playback->lookahead[i] = buf[buffer_size + i];
+					}
+					for (uint32_t i = rem; i < uint32_t(AuSC::LOOKAHEAD_BUFFER_SIZE); i++) {
+						playback->lookahead[i] = AudioFrame(0.0f, 0.0f);
+					}
+					playback->eof_drain_frames = rem;
+					playback->eof_reached = true;
+				} else {
+					for (unsigned int idx = total_valid; idx < buffer_size; idx++) {
+						buf[idx] = AudioFrame(0.0f, 0.0f);
+					}
+					playback->state.store(AudioStreamPlaybackListNode::AWAITING_DELETION);
+				}
+			} else {
+				// Move the last little bit of what we just mixed into our lookahead buffer for the next call to _mix_step.
+				for (int i = 0; i < AuSC::LOOKAHEAD_BUFFER_SIZE; i++) {
+					playback->lookahead[i] = buf[buffer_size + i];
+				}
 			}
 		}
 
@@ -1479,10 +1498,52 @@ void AudioServer::load_default_bus_layout() {
 	}
 }
 
+void AudioServer::fw_flush_stopped_playbacks(bool p_discard_mix_buffer) {
+	AudioDriver *driver = AudioDriver::get_singleton();
+	if (!driver) {
+		return;
+	}
+	const bool on_main = Thread::is_main_thread();
+	SafeList<AudioStreamPlaybackListNode *>::Graveyard graveyard;
+	driver->lock();
+	for (AudioStreamPlaybackListNode *playback : playback_list) {
+		const AudioStreamPlaybackListNode::PlaybackState st = playback->state.load();
+		if (st == AudioStreamPlaybackListNode::AWAITING_DELETION || st == AudioStreamPlaybackListNode::FADE_OUT_TO_DELETION) {
+			_delete_stream_playback_list_node(playback);
+		}
+	}
+	if (p_discard_mix_buffer) {
+		to_mix = 0;
+	}
+	// Detach queued deletions while driver->lock() excludes the audio thread and after the
+	// iterator above exits (active_iterator_count == 0), so cleanup is synchronous even under
+	// --mcp-paused threaded Dummy drivers. Destroy detached refs outside driver->lock().
+	if (on_main) {
+		graveyard = playback_list.take_graveyard();
+	}
+	driver->unlock();
+	if (on_main && graveyard) {
+		SafeList<AudioStreamPlaybackListNode *>::destroy_graveyard(graveyard);
+	}
+}
+
 void AudioServer::finish() {
 	for (int i = 0; i < AudioDriverManager::get_driver_count(); i++) {
 		AudioDriverManager::get_driver(i)->finish();
 	}
+
+	// All audio driver threads have exited; retire any remaining queued playbacks and break
+	// sample playback back-references so stopped/fading voices cannot leak refs at exit.
+	for (AudioStreamPlaybackListNode *playback : playback_list) {
+		_delete_stream_playback_list_node(playback);
+	}
+	for (const Ref<AudioSamplePlayback> &sp : sample_playback_list) {
+		if (sp.is_valid() && sp->stream_playback.is_valid()) {
+			sp->stream_playback->set_sample_playback(nullptr);
+		}
+	}
+	sample_playback_list.clear();
+	_cleanup_lists();
 
 	for (int i = 0; i < buses.size(); i++) {
 		memdelete(buses[i]);

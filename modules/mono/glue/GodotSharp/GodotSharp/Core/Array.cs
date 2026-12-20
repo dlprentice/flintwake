@@ -4,6 +4,7 @@ using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Godot.NativeInterop;
 using System.Diagnostics;
 using System.ComponentModel;
@@ -28,8 +29,20 @@ namespace Godot.Collections
         ICollection,
         IDisposable
     {
-        internal godot_array.movable NativeValue;
+        private godot_array.movable _nativeValue;
 
+        internal ref godot_array.movable NativeValue
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                    throw new ObjectDisposedException(nameof(Array));
+                return ref _nativeValue;
+            }
+        }
+
+        private int _disposed;
         private WeakReference<IDisposable>? _weakReferenceToSelf;
 
         /// <summary>
@@ -37,7 +50,7 @@ namespace Godot.Collections
         /// </summary>
         public Array()
         {
-            NativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
+            _nativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
         }
 
@@ -69,7 +82,7 @@ namespace Godot.Collections
         {
             ArgumentNullException.ThrowIfNull(array);
 
-            NativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
+            _nativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
 
             int length = array.Length;
@@ -89,7 +102,7 @@ namespace Godot.Collections
         /// <returns>A new Godot Array.</returns>
         public Array(scoped ReadOnlySpan<StringName> span)
         {
-            NativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
+            _nativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
 
             int length = span.Length;
@@ -113,7 +126,7 @@ namespace Godot.Collections
         /// <returns>A new Godot Array.</returns>
         public Array(scoped ReadOnlySpan<NodePath> span)
         {
-            NativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
+            _nativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
 
             int length = span.Length;
@@ -137,7 +150,7 @@ namespace Godot.Collections
         /// <returns>A new Godot Array.</returns>
         public Array(scoped ReadOnlySpan<Rid> span)
         {
-            NativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
+            _nativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
 
             int length = span.Length;
@@ -161,7 +174,7 @@ namespace Godot.Collections
         /// <returns>A new Godot Array.</returns>
         public Array(scoped ReadOnlySpan<GodotObject> span)
         {
-            NativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
+            _nativeValue = (godot_array.movable)NativeFuncs.godotsharp_array_new();
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
 
             int length = span.Length;
@@ -174,7 +187,7 @@ namespace Godot.Collections
 
         private Array(godot_array nativeValueToOwn)
         {
-            NativeValue = (godot_array.movable)(nativeValueToOwn.IsAllocated ?
+            _nativeValue = (godot_array.movable)(nativeValueToOwn.IsAllocated ?
                 nativeValueToOwn :
                 NativeFuncs.godotsharp_array_new());
             _weakReferenceToSelf = DisposablesTracker.RegisterDisposable(this);
@@ -200,12 +213,26 @@ namespace Godot.Collections
 
         public void Dispose(bool disposing)
         {
-            // Always dispose `NativeValue` even if disposing is true
-            NativeValue.DangerousSelfRef.Dispose();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
 
-            if (_weakReferenceToSelf != null)
+            // Always dispose `_nativeValue` even if disposing is false, unless native runtime already shut down.
+            if (DisposablesTracker.TryEnterDisposal())
             {
-                DisposablesTracker.UnregisterDisposable(_weakReferenceToSelf);
+                try
+                {
+                    _nativeValue.DangerousSelfRef.Dispose();
+                }
+                finally
+                {
+                    DisposablesTracker.ExitDisposal();
+                }
+            }
+
+            var weakRef = Interlocked.Exchange(ref _weakReferenceToSelf, null);
+            if (weakRef != null)
+            {
+                DisposablesTracker.TryUnregisterDisposable(weakRef);
             }
         }
 
@@ -530,6 +557,7 @@ namespace Godot.Collections
                 godot_variant* itemPtr = &ptrw[index];
                 (*itemPtr).Dispose();
                 *itemPtr = value.CopyNativeVariant();
+                GC.KeepAlive(this);
             }
         }
 
@@ -548,6 +576,8 @@ namespace Godot.Collections
             godot_variant variantValue = (godot_variant)item.NativeVar;
             var self = (godot_array)NativeValue;
             _ = NativeFuncs.godotsharp_array_add(ref self, variantValue);
+            item.KeepAlive();
+            GC.KeepAlive(this);
         }
 
         /// <summary>
@@ -1081,15 +1111,14 @@ namespace Godot.Collections
     [DebuggerTypeProxy(typeof(ArrayDebugView<>))]
     [DebuggerDisplay("Count = {Count}")]
     [SuppressMessage("ReSharper", "RedundantExtendsListEntry")]
-    [SuppressMessage("Design", "CA1001", MessageId = "Types that own disposable fields should be disposable",
-            Justification = "Known issue. Requires explicit refcount management to not dispose untyped collections.")]
     [SuppressMessage("Naming", "CA1710", MessageId = "Identifiers should have correct suffix")]
     public sealed class Array<[MustBeVariant] T> :
         IList<T>,
         IReadOnlyList<T>,
         ICollection<T>,
         IEnumerable<T>,
-        IGenericGodotArray
+        IGenericGodotArray,
+        IDisposable
     {
         private static godot_variant ToVariantFunc(scoped in Array<T> godotArray) =>
             VariantUtils.CreateFromArray(godotArray);
@@ -1120,6 +1149,8 @@ namespace Godot.Collections
         }
 
         private readonly Array _underlyingArray;
+        private readonly bool _ownsUnderlying;
+        private int _disposed;
 
         Array IGenericGodotArray.UnderlyingArray => _underlyingArray;
 
@@ -1136,6 +1167,7 @@ namespace Godot.Collections
         public Array()
         {
             _underlyingArray = new Array();
+            _ownsUnderlying = true;
             SetTypedForUnderlyingArray();
         }
 
@@ -1152,6 +1184,7 @@ namespace Godot.Collections
             ArgumentNullException.ThrowIfNull(collection);
 
             _underlyingArray = new Array();
+            _ownsUnderlying = true;
             SetTypedForUnderlyingArray();
 
             foreach (T element in collection)
@@ -1171,10 +1204,19 @@ namespace Godot.Collections
             ArgumentNullException.ThrowIfNull(array);
 
             _underlyingArray = new Array();
+            _ownsUnderlying = true;
             SetTypedForUnderlyingArray();
 
             foreach (T element in array)
                 Add(element);
+        }
+
+        private Array(Array array, bool ownsUnderlying)
+        {
+            ArgumentNullException.ThrowIfNull(array);
+
+            _underlyingArray = array;
+            _ownsUnderlying = ownsUnderlying;
         }
 
         /// <summary>
@@ -1185,26 +1227,45 @@ namespace Godot.Collections
         /// </exception>
         /// <param name="array">The untyped array to construct from.</param>
         /// <returns>A new Godot Array.</returns>
-        public Array(Array array)
+        public Array(Array array) : this(array, ownsUnderlying: false)
         {
-            ArgumentNullException.ThrowIfNull(array);
-
-            _underlyingArray = array;
         }
 
         // Explicit name to make it very clear
         internal static Array<T> CreateTakingOwnershipOfDisposableValue(godot_array nativeValueToOwn)
-            => new Array<T>(Array.CreateTakingOwnershipOfDisposableValue(nativeValueToOwn));
+            => new Array<T>(Array.CreateTakingOwnershipOfDisposableValue(nativeValueToOwn), ownsUnderlying: true);
+
+        internal static Array<T> CreateTakingOwnershipOfArray(Array array)
+            => new Array<T>(array, ownsUnderlying: true);
 
         /// <summary>
-        /// Converts this typed <see cref="Array{T}"/> to an untyped <see cref="Array"/>.
+        /// Disposes of this <see cref="Array{T}"/> if it owns its underlying native <see cref="Array"/>.
+        /// Borrowed wrappers created via <see cref="Array{T}(Array)"/> leave the caller's untyped array intact.
+        /// </summary>
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            if (_ownsUnderlying)
+            {
+                _underlyingArray.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Converts this typed <see cref="Array{T}"/> to an untyped <see cref="Array"/>
+        /// sharing the same underlying Godot array storage with an independent native handle lifetime.
         /// </summary>
         /// <param name="from">The typed array to convert.</param>
-        /// <returns>A new Godot Array, or <see langword="null"/> if <see paramref="from"/> was null.</returns>
+        /// <returns>A new Godot Array handle, or <see langword="null"/> if <see paramref="from"/> was null.</returns>
         [return: NotNullIfNotNull("from")]
         public static explicit operator Array?(Array<T>? from)
         {
-            return from?._underlyingArray;
+            if (from is null)
+                return null;
+            return Array.CreateTakingOwnershipOfDisposableValue(
+                NativeFuncs.godotsharp_array_new_copy(in from._underlyingArray.NativeValue.DangerousSelfRef));
         }
 
         /// <summary>
@@ -1214,7 +1275,7 @@ namespace Godot.Collections
         /// <returns>A new Godot Array.</returns>
         public Array<T> Duplicate(bool deep = false)
         {
-            return new Array<T>(_underlyingArray.Duplicate(deep));
+            return new Array<T>(_underlyingArray.Duplicate(deep), ownsUnderlying: true);
         }
 
         /// <summary>
@@ -1399,7 +1460,7 @@ namespace Godot.Collections
         /// <returns>A new array that contains the elements inside the slice range.</returns>
         public Array<T> GetSliceRange(int start, int end, int step = 1, bool deep = false)
         {
-            return new Array<T>(_underlyingArray.GetSliceRange(start, end, step, deep));
+            return new Array<T>(_underlyingArray.GetSliceRange(start, end, step, deep), ownsUnderlying: true);
         }
 
         /// <summary>
@@ -1448,7 +1509,7 @@ namespace Godot.Collections
             if (right == null)
                 return left.Duplicate(deep: false);
 
-            return new Array<T>(left._underlyingArray + right._underlyingArray);
+            return new Array<T>(left._underlyingArray + right._underlyingArray, ownsUnderlying: true);
         }
 
         // IList<T>

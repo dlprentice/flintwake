@@ -39,6 +39,9 @@
 #include "core/os/thread.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/tuple.h"
+#include "servers/rendering/rendering_device_memory_budget.h"
+
+#include <atomic>
 
 // TextureStreaming singleton.
 // Thread safety notes:
@@ -328,6 +331,7 @@ private:
 		std::atomic<uint8_t> current_mip = INVALID_MIP; // The current mip level that has been set
 		std::atomic<uint8_t> pending_reload_mip = INVALID_MIP; // Mip level queued for reload (INVALID_MIP = none pending)
 		std::atomic<bool> removing{ false }; // True once removal starts; blocks new reload work and final free waits on the I/O queue.
+		std::atomic<uint64_t> retry_after_usec{ 0 }; // Backoff timestamp after failed GPU reload to avoid per-frame OOM spam.
 
 		// NOTE: All atomic operations on these fields use memory_order_relaxed.
 		// Ordering is provided by the command-queue mutexes, not by the atomics themselves.
@@ -362,6 +366,7 @@ private:
 			current_mip = p_other.current_mip.load(std::memory_order_relaxed);
 			pending_reload_mip = p_other.pending_reload_mip.load(std::memory_order_relaxed);
 			removing = p_other.removing.load(std::memory_order_relaxed);
+			retry_after_usec = p_other.retry_after_usec.load(std::memory_order_relaxed);
 			requested_tick_msec = p_other.requested_tick_msec;
 		}
 
@@ -421,19 +426,29 @@ private:
 	uint8_t setting_max_lod = 3; // Worst quality mip level - 3 ≈ 128px for 8K texture
 	uint32_t setting_max_ops_per_second = 500; // 60 fps would be ~8 ops/frame
 	uint64_t setting_inactivity_decay_rate_ms = 5000; // Time per mip level of decay (ms)
-	uint32_t setting_budget_mb_override = UINT32_MAX;
-	uint8_t setting_min_lod_override = UINT8_MAX;
-	uint8_t setting_max_lod_override = UINT8_MAX;
+	std::atomic<uint32_t> setting_budget_mb_override{ UINT32_MAX };
+	std::atomic<uint32_t> adaptive_budget_mb{ UINT32_MAX };
+	std::atomic<uint8_t> setting_min_lod_override{ UINT8_MAX };
+	std::atomic<uint8_t> setting_max_lod_override{ UINT8_MAX };
 
 	void clear_overrides() {
-		setting_budget_mb_override = UINT32_MAX;
-		setting_min_lod_override = UINT8_MAX;
-		setting_max_lod_override = UINT8_MAX;
+		setting_budget_mb_override.store(UINT32_MAX, std::memory_order_relaxed);
+		setting_min_lod_override.store(UINT8_MAX, std::memory_order_relaxed);
+		setting_max_lod_override.store(UINT8_MAX, std::memory_order_relaxed);
 	}
 
-	_FORCE_INLINE_ uint32_t _get_memory_budget_mb() const { return setting_budget_mb_override != UINT32_MAX ? setting_budget_mb_override : setting_budget_mb; }
-	_FORCE_INLINE_ uint8_t _get_system_min_lod() const { return setting_min_lod_override != UINT8_MAX ? setting_min_lod_override : setting_min_lod; }
-	_FORCE_INLINE_ uint8_t _get_system_max_lod() const { return setting_max_lod_override != UINT8_MAX ? setting_max_lod_override : setting_max_lod; }
+	_FORCE_INLINE_ uint32_t _get_memory_budget_mb() const {
+		const uint32_t ov = setting_budget_mb_override.load(std::memory_order_relaxed);
+		return ov != UINT32_MAX ? ov : setting_budget_mb;
+	}
+	_FORCE_INLINE_ uint8_t _get_system_min_lod() const {
+		const uint8_t ov = setting_min_lod_override.load(std::memory_order_relaxed);
+		return ov != UINT8_MAX ? ov : setting_min_lod;
+	}
+	_FORCE_INLINE_ uint8_t _get_system_max_lod() const {
+		const uint8_t ov = setting_max_lod_override.load(std::memory_order_relaxed);
+		return ov != UINT8_MAX ? ov : setting_max_lod;
+	}
 
 	// Feedback buffer processing
 	Thread feedback_buffer_thread;
@@ -619,6 +634,8 @@ private:
 	void _flush_fence();
 	void _emit_flush_completed();
 
+	static void _on_vram_pressure(uint64_t p_allowed_stream_bytes, FlintwakeMemoryPressureState p_state, void *p_userdata);
+
 public:
 	static TextureStreaming *get_singleton();
 
@@ -641,27 +658,39 @@ public:
 
 	// Properties
 	void set_min_lod_override(int32_t p_mip) {
-		setting_min_lod_override = (p_mip >= int32_t(MIN_LOD_LEVEL) && p_mip <= int32_t(MAX_LOD_LEVEL)) ? uint8_t(p_mip) : UINT8_MAX;
+		const uint8_t val = (p_mip >= int32_t(MIN_LOD_LEVEL) && p_mip <= int32_t(MAX_LOD_LEVEL)) ? uint8_t(p_mip) : UINT8_MAX;
+		setting_min_lod_override.store(val, std::memory_order_relaxed);
 	}
 
 	int32_t get_min_lod_override() const {
-		return setting_min_lod_override != UINT8_MAX ? int32_t(setting_min_lod_override) : -1;
+		const uint8_t val = setting_min_lod_override.load(std::memory_order_relaxed);
+		return val != UINT8_MAX ? int32_t(val) : -1;
 	}
 
 	void set_max_lod_override(int32_t p_mip) {
-		setting_max_lod_override = (p_mip >= int32_t(MIN_LOD_LEVEL) && p_mip <= int32_t(MAX_LOD_LEVEL)) ? uint8_t(p_mip) : UINT8_MAX;
+		const uint8_t val = (p_mip >= int32_t(MIN_LOD_LEVEL) && p_mip <= int32_t(MAX_LOD_LEVEL)) ? uint8_t(p_mip) : UINT8_MAX;
+		setting_max_lod_override.store(val, std::memory_order_relaxed);
 	}
 
 	int32_t get_max_lod_override() const {
-		return setting_max_lod_override != UINT8_MAX ? int32_t(setting_max_lod_override) : -1;
+		const uint8_t val = setting_max_lod_override.load(std::memory_order_relaxed);
+		return val != UINT8_MAX ? int32_t(val) : -1;
 	}
 
 	void set_memory_budget_mb_override(uint32_t p_mb) {
-		setting_budget_mb_override = p_mb;
+		setting_budget_mb_override.store(p_mb, std::memory_order_relaxed);
 	}
 
 	uint32_t get_memory_budget_mb_override() const {
-		return setting_budget_mb_override;
+		return setting_budget_mb_override.load(std::memory_order_relaxed);
+	}
+
+	void set_adaptive_memory_budget_mb(uint32_t p_mb) {
+		adaptive_budget_mb.store(p_mb, std::memory_order_relaxed);
+	}
+
+	uint32_t get_adaptive_memory_budget_mb() const {
+		return adaptive_budget_mb.load(std::memory_order_relaxed);
 	}
 
 	void flush_texture_streaming();

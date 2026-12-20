@@ -120,6 +120,13 @@ void RendererSceneCull::camera_set_frustum(RID p_camera, float p_size, Vector2 p
 	camera->projections.clear();
 }
 
+void RendererSceneCull::camera_set_custom_projection(RID p_camera, Projection p_projection, bool p_enabled) {
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
+	camera->custom_projection = p_projection;
+	camera->use_custom_projection = p_enabled;
+}
+
 void RendererSceneCull::camera_set_xr_projections(RID p_camera, TypedArray<Projection> p_projections, TypedArray<Transform3D> p_offsets) {
 	ERR_FAIL_COND(p_projections.is_empty());
 	bool has_offsets = !p_offsets.is_empty();
@@ -2175,7 +2182,7 @@ void RendererSceneCull::_update_instance_lightmap_captures(Instance *p_instance)
 	geom->geometry_instance->set_lightmap_capture(p_instance->lightmap_sh.ptr());
 }
 
-void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect) {
+void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, bool p_custom) {
 	// For later tight culling, the light culler needs to know the details of the directional light.
 	light_culler->prepare_directional_light_begin(p_instance, p_shadow_index);
 
@@ -2235,7 +2242,23 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		real_t aspect = p_cam_projection.get_aspect();
 
-		if (p_cam_orthogonal) {
+		if (p_custom) {
+			camera_matrix = p_cam_projection;
+
+			const real_t n = distances[(i == 0 || !overlap) ? i : i - 1];
+			const real_t f = distances[i + 1];
+
+			if (f > n &&
+					camera_matrix[0][2] == 0 &&
+					camera_matrix[1][2] == 0 &&
+					camera_matrix[0][3] == 0 &&
+					camera_matrix[1][3] == 0) {
+				const real_t c = camera_matrix[2][3];
+				const real_t d = camera_matrix[3][3];
+				camera_matrix[2][2] = (c * (f + n) - 2 * d) / (f - n);
+				camera_matrix[3][2] = (2 * c * f * n - d * (f + n)) / (f - n);
+			}
+		} else if (p_cam_orthogonal) {
 			Vector2 vp_he = p_cam_projection.get_viewport_half_extents();
 
 			camera_matrix.set_orthogonal(vp_he.y * 2.0, aspect, distances[(i == 0 || !overlap) ? i : i - 1], distances[i + 1], false);
@@ -2731,6 +2754,10 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	}
 
 	RendererSceneRender::CameraData camera_data;
+	camera_data.camera = p_camera;
+	camera_data.scenario = p_scenario;
+	camera_data.raw_display_bypass = p_viewport.is_valid() && RSG::viewport->viewport_is_raw_display_bypass(p_viewport);
+	camera_data.directional_shadows_enabled = !p_viewport.is_valid() || RSG::viewport->viewport_is_directional_shadows_enabled(p_viewport);
 
 	// Setup Camera(s)
 	// Normal camera
@@ -2738,7 +2765,15 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	bool vaspect = camera->vaspect;
 	bool is_orthogonal = false;
 
-	switch (camera->type) {
+	camera_data.custom_projection = camera->use_custom_projection && camera->type != Camera::XR;
+
+	switch (camera_data.custom_projection ? Camera::CUSTOM : camera->type) {
+		case Camera::CUSTOM: {
+			camera->offsets.resize(1);
+			camera->offsets[0] = Transform3D();
+			camera->projections.resize(1);
+			camera->projections[0] = camera->custom_projection;
+		} break;
 		case Camera::ORTHOGONAL: {
 			Projection projection;
 			projection.set_orthogonal(
@@ -2805,7 +2840,9 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	RENDER_TIMESTAMP("Update Occlusion Buffer")
 
 	// For now just cull on the first camera
-	RendererSceneOcclusionCull::get_singleton()->buffer_update(p_viewport, camera_data.main_transform, camera_data.main_projection, camera_data.is_orthogonal);
+	if (!camera_data.custom_projection) {
+		RendererSceneOcclusionCull::get_singleton()->buffer_update(p_viewport, camera_data.main_transform, camera_data.main_projection, camera_data.is_orthogonal);
+	}
 
 	_render_scene(&camera_data, p_render_buffers, environment, camera->attributes, compositor, camera->visible_layers, p_scenario, p_viewport, p_shadow_atlas, RID(), -1, p_screen_mesh_lod_threshold, p_window_output_max_value, true, r_render_info);
 #endif
@@ -3384,6 +3421,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	// directional lights
 	{
 		cull.shadow_count = 0;
+		const bool use_directional_shadows = p_using_shadows && p_camera_data->directional_shadows_enabled;
 
 		Vector<Instance *> lights_with_shadow;
 
@@ -3401,7 +3439,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			//check shadow..
 
 			if (light) {
-				if (p_using_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY)) {
+				if (use_directional_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY)) {
 					lights_with_shadow.push_back(E);
 				}
 				//add to list
@@ -3409,10 +3447,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			}
 		}
 
-		RSG::light_storage->set_directional_shadow_count(lights_with_shadow.size());
+		if (p_camera_data->directional_shadows_enabled) {
+			RSG::light_storage->set_directional_shadow_count(lights_with_shadow.size());
 
-		for (int i = 0; i < lights_with_shadow.size(); i++) {
-			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect);
+			for (int i = 0; i < lights_with_shadow.size(); i++) {
+				_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, p_camera_data->custom_projection);
+			}
 		}
 	}
 
@@ -3456,7 +3496,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		cull_data.cam_transform = p_camera_data->main_transform;
 		cull_data.visible_layers = p_visible_layers;
 		cull_data.render_reflection_probe = render_reflection_probe;
-		cull_data.occlusion_buffer = RendererSceneOcclusionCull::get_singleton()->buffer_get_ptr(p_viewport);
+		cull_data.occlusion_buffer = p_camera_data->custom_projection ? nullptr : RendererSceneOcclusionCull::get_singleton()->buffer_get_ptr(p_viewport);
 		cull_data.camera_matrix = &p_camera_data->main_projection;
 		cull_data.visibility_viewport_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
 #ifdef DEBUG_CULL_TIME
@@ -3726,7 +3766,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	RID occluders_tex;
 	const RendererSceneRender::CameraData *prev_camera_data = p_camera_data;
 	if (p_viewport.is_valid()) {
-		occluders_tex = RSG::viewport->viewport_get_occluder_debug_texture(p_viewport);
+		occluders_tex = p_camera_data->custom_projection ? RID() : RSG::viewport->viewport_get_occluder_debug_texture(p_viewport);
 		prev_camera_data = RSG::viewport->viewport_get_prev_camera_data(p_viewport);
 	}
 

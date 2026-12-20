@@ -36,7 +36,7 @@
 #include "core/templates/local_vector.h"
 #include "servers/rendering/rendering_context_driver.h"
 
-#if defined(DEBUG_ENABLED)
+#if defined(DEBUG_ENABLED) || defined(RELEASE_PROFILE_ENABLED)
 #define VK_TRACK_DRIVER_MEMORY
 #define VK_TRACK_DEVICE_MEMORY
 #endif
@@ -155,6 +155,7 @@ public:
 	virtual void surface_destroy(SurfaceID p_surface) override;
 	virtual bool is_debug_utils_enabled() const override;
 	virtual bool is_colorspace_externally_managed() const { return false; }
+	virtual bool is_offscreen() const { return false; }
 	bool is_colorspace_supported() const;
 
 	// Vulkan-only methods.
@@ -164,6 +165,7 @@ public:
 		uint32_t height = 0;
 		DisplayServerEnums::VSyncMode vsync_mode = DisplayServerEnums::VSYNC_ENABLED;
 		bool needs_resize = false;
+		bool is_offscreen = false;
 
 		bool hdr_output = false;
 		// BT.2408 recommendation of 203 nits for HDR Reference White, rounded to 200
@@ -174,6 +176,8 @@ public:
 	};
 
 	VkInstance instance_get() const;
+	uint32_t api_version_get() const { return instance_api_version; }
+	bool has_instance_extension(const CharString &p_name) const { return enabled_instance_extension_names.has(p_name); }
 	VkPhysicalDevice physical_device_get(uint32_t p_device_index) const;
 	uint32_t queue_family_get_count(uint32_t p_device_index) const;
 	VkQueueFamilyProperties queue_family_get(uint32_t p_device_index, uint32_t p_queue_family_index) const;

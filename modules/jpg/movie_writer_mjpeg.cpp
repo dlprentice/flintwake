@@ -80,7 +80,7 @@ Error MovieWriterMJPEG::write_begin(const Size2i &p_movie_size, uint32_t p_fps, 
 	total_frames_ofs = f->get_position();
 	f->store_32(0); // Total frames (update later)
 	f->store_32(0); // Initial frames
-	f->store_32(1); // Streams
+	f->store_32(2); // Streams (video + audio)
 	f->store_32(0); // Suggested buffer size
 	f->store_32(p_movie_size.width); // Movie Width
 	f->store_32(p_movie_size.height); // Movie Height
@@ -173,7 +173,11 @@ Error MovieWriterMJPEG::write_begin(const Size2i &p_movie_size, uint32_t p_fps, 
 	f->store_32(0xFFFFFFFF); // Quality
 	f->store_32(blockalign); // Block Align to 32 bits
 
+	audio_block_align = blockalign;
 	audio_block_size = (mix_rate / fps) * blockalign;
+	total_audio_samples = 0;
+	jpg_frame_sizes.clear();
+	audio_frame_sizes.clear();
 
 	f->store_buffer((const uint8_t *)"strf", 4);
 	f->store_32(16); // Standard format, no extra fields
@@ -196,30 +200,42 @@ Error MovieWriterMJPEG::write_frame(const Ref<Image> &p_image, const int32_t *p_
 	ERR_FAIL_COND_V(f.is_null(), ERR_UNCONFIGURED);
 
 	Vector<uint8_t> jpg_buffer = p_image->save_jpg_to_buffer(quality);
-	uint32_t s = jpg_buffer.size();
+	const uint32_t jpg_unpadded = jpg_buffer.size();
+	const uint32_t frame_audio_samples = get_current_frame_audio_frames();
+	const uint32_t frame_audio_bytes = frame_audio_samples * audio_block_align;
+
+	const uint64_t jpg_padded = (uint64_t(jpg_unpadded) + 1ULL) & ~1ULL;
+	const uint64_t aud_padded = (uint64_t(frame_audio_bytes) + 1ULL) & ~1ULL;
+	const uint64_t projected_end = f->get_position() + 8ULL + jpg_padded + 8ULL + aud_padded + 8ULL + 32ULL * (uint64_t(frame_count) + 1ULL);
+	ERR_FAIL_COND_V_MSG(projected_end > uint64_t(UINT32_MAX), ERR_FILE_EOF, "MovieWriterMJPEG reached the 4 GiB RIFF/AVI container limit.");
 
 	f->store_buffer((const uint8_t *)"00db", 4); // Stream 0, Video
-	f->store_32(jpg_buffer.size()); // sizes
-	f->store_buffer(jpg_buffer.ptr(), jpg_buffer.size());
-	if (jpg_buffer.size() & 1) {
+	f->store_32(jpg_unpadded); // unpadded payload size
+	f->store_buffer(jpg_buffer.ptr(), jpg_unpadded);
+	if (jpg_unpadded & 1) {
 		f->store_8(0);
-		s++;
 	}
-	jpg_frame_sizes.push_back(s);
+	jpg_frame_sizes.push_back(jpg_unpadded);
+
+	audio_frame_sizes.push_back(frame_audio_bytes);
+	total_audio_samples += frame_audio_samples;
 
 	f->store_buffer((const uint8_t *)"01wb", 4); // Stream 1, Audio.
-	f->store_32(audio_block_size);
+	f->store_32(frame_audio_bytes);
 	if (audio_bit_depth == 16) {
 		// Convert from 32bit to 16bit.
 		Vector<int16_t> audio_buffer_16;
-		int num_samples = audio_block_size / 2;
+		int num_samples = frame_audio_bytes / 2;
 		audio_buffer_16.resize(num_samples);
 		for (int i = 0; i < num_samples; ++i) {
 			audio_buffer_16.write[i] = (int16_t)(p_audio_data[i] >> 16);
 		}
-		f->store_buffer((const uint8_t *)audio_buffer_16.ptr(), audio_block_size);
+		f->store_buffer((const uint8_t *)audio_buffer_16.ptr(), frame_audio_bytes);
 	} else {
-		f->store_buffer((const uint8_t *)p_audio_data, audio_block_size);
+		f->store_buffer((const uint8_t *)p_audio_data, frame_audio_bytes);
+	}
+	if (frame_audio_bytes & 1) {
+		f->store_8(0);
 	}
 
 	frame_count++;
@@ -232,28 +248,33 @@ void MovieWriterMJPEG::write_end() {
 		// Finalize the file (frame indices)
 		f->store_buffer((const uint8_t *)"idx1", 4);
 		f->store_32(8 * 4 * frame_count);
-		uint32_t ofs = 4;
-		uint32_t all_data_size = 0;
+		uint64_t ofs = 4;
+		uint64_t all_data_size = 0;
 		for (uint32_t i = 0; i < frame_count; i++) {
+			const uint32_t jpg_sz = jpg_frame_sizes[i];
+			const uint32_t jpg_padded = (jpg_sz + 1) & ~1u;
+			const uint32_t aud_sz = audio_frame_sizes[i];
+			const uint32_t aud_padded = (aud_sz + 1) & ~1u;
+
 			f->store_buffer((const uint8_t *)"00db", 4);
 			f->store_32(16); // AVI_KEYFRAME
-			f->store_32(ofs);
-			f->store_32(jpg_frame_sizes[i]);
+			f->store_32(uint32_t(ofs));
+			f->store_32(jpg_sz);
 
-			ofs += jpg_frame_sizes[i] + 8;
+			ofs += jpg_padded + 8;
 
 			f->store_buffer((const uint8_t *)"01wb", 4);
 			f->store_32(16); // AVI_KEYFRAME
-			f->store_32(ofs);
-			f->store_32(audio_block_size);
+			f->store_32(uint32_t(ofs));
+			f->store_32(aud_sz);
 
-			ofs += audio_block_size + 8;
-			all_data_size += jpg_frame_sizes[i] + audio_block_size;
+			ofs += aud_padded + 8;
+			all_data_size += jpg_padded + aud_padded;
 		}
 
-		uint32_t file_size = f->get_position();
+		uint64_t file_size = f->get_position();
 		f->seek(4);
-		f->store_32(file_size - 78);
+		f->store_32(uint32_t(file_size - 8));
 		f->seek(total_frames_ofs);
 		f->store_32(frame_count);
 		f->seek(total_frames_ofs2);
@@ -261,9 +282,9 @@ void MovieWriterMJPEG::write_end() {
 		f->seek(total_frames_ofs3);
 		f->store_32(frame_count);
 		f->seek(total_audio_frames_ofs4);
-		f->store_32(frame_count * mix_rate / fps);
+		f->store_32(uint32_t(MIN(total_audio_samples, uint64_t(UINT32_MAX))));
 		f->seek(movi_data_ofs);
-		f->store_32(all_data_size + 4 + 16 * frame_count);
+		f->store_32(uint32_t(all_data_size + 4 + 16ULL * frame_count));
 
 		f.unref();
 	}

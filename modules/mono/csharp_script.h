@@ -628,6 +628,7 @@ public:
 #ifdef TOOLS_ENABLED
 	Error open_in_external_editor(const Ref<Script> &p_script, int p_line, int p_col) override;
 	bool overrides_external_editor() override;
+	static int run_dotnet_tests(const String &p_dll_path, const String &p_filter, const String &p_trx_path, bool p_allow_skip);
 #endif
 
 	RBMap<Object *, CSharpScriptBinding>::Element *insert_script_binding(Object *p_object, const CSharpScriptBinding &p_script_binding);

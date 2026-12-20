@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/os/mutex.h"
 #include "core/os/thread.h"
 #include "editor/doc/doc_tools.h"
 #include "editor/plugins/editor_plugin.h"
@@ -191,6 +192,9 @@ class EditorHelp : public VBoxContainer {
 	inline static Thread loader_thread; // Only load scripts here to avoid deadlocking with main thread.
 
 	inline static SafeFlag _script_docs_loaded = SafeFlag(false);
+	inline static SafeFlag _doc_cleaned_up = SafeFlag(false);
+	inline static Mutex _doc_thread_mutex;
+	inline static bool _worker_owns_loader_join = false;
 	inline static LocalVector<DocData::ClassDoc> _docs_to_add;
 	inline static LocalVector<String> _docs_to_remove;
 	inline static LocalVector<String> _docs_to_remove_by_path;
@@ -199,6 +203,7 @@ class EditorHelp : public VBoxContainer {
 	static void _load_doc_thread(void *p_udata);
 	static void _gen_doc_thread(void *p_udata);
 	static void _gen_extensions_docs();
+	static void _regenerate_doc_deferred(bool p_use_cache, bool p_use_script_cache);
 	static void _process_postponed_docs();
 	static void _load_script_doc_cache_thread(void *p_udata);
 	static void _regen_script_doc_thread(void *p_udata);

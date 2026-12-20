@@ -9,6 +9,7 @@ SConscript("effects/SCsub")
 SConscript("environment/SCsub")
 SConscript("storage_rd/SCsub")
 if env["forward_plus_renderer"]:
+    SConscript("apex/SCsub")
     SConscript("forward_clustered/SCsub")
 if env["forward_mobile_renderer"]:
     SConscript("forward_mobile/SCsub")

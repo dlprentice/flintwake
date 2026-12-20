@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics.CodeAnalysis;
+using System.Threading;
 using Godot.NativeInterop;
 
 #nullable enable
@@ -46,6 +47,7 @@ namespace Godot
     {
         internal godot_node_path.movable NativeValue;
 
+        private int _disposed;
         private WeakReference<IDisposable>? _weakReferenceToSelf;
 
         ~NodePath()
@@ -64,12 +66,26 @@ namespace Godot
 
         public void Dispose(bool disposing)
         {
-            // Always dispose `NativeValue` even if disposing is true
-            NativeValue.DangerousSelfRef.Dispose();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
 
-            if (_weakReferenceToSelf != null)
+            // Always dispose `NativeValue` even if disposing is false, unless native runtime already shut down.
+            if (DisposablesTracker.TryEnterDisposal())
             {
-                DisposablesTracker.UnregisterDisposable(_weakReferenceToSelf);
+                try
+                {
+                    NativeValue.DangerousSelfRef.Dispose();
+                }
+                finally
+                {
+                    DisposablesTracker.ExitDisposal();
+                }
+            }
+
+            var weakRef = Interlocked.Exchange(ref _weakReferenceToSelf, null);
+            if (weakRef != null)
+            {
+                DisposablesTracker.TryUnregisterDisposable(weakRef);
             }
         }
 

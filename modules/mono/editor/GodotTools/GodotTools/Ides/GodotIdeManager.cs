@@ -29,9 +29,17 @@ namespace GodotTools.Ides
             return _messagingServer;
         }
 
+        private static bool ShouldAutoStartMessagingServer()
+        {
+            string ds = DisplayServer.GetName();
+            return !string.Equals(ds, "headless", StringComparison.OrdinalIgnoreCase) &&
+                   !string.Equals(ds, "offscreen", StringComparison.OrdinalIgnoreCase);
+        }
+
         public override void _Ready()
         {
-            _ = GetRunningOrNewServer();
+            if (ShouldAutoStartMessagingServer())
+                _ = GetRunningOrNewServer();
         }
 
         public void OnBeforeSerialize()
@@ -40,7 +48,8 @@ namespace GodotTools.Ides
 
         public void OnAfterDeserialize()
         {
-            _ = GetRunningOrNewServer();
+            if (ShouldAutoStartMessagingServer())
+                _ = GetRunningOrNewServer();
         }
 
         protected override void Dispose(bool disposing)

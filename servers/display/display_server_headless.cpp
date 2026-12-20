@@ -32,8 +32,33 @@
 
 #include "core/input/input.h"
 #include "core/input/input_event.h"
+#include "core/os/main_loop.h"
+#include "core/os/os.h"
 #include "servers/display/native_menu.h"
 #include "servers/rendering/dummy/rasterizer_dummy.h"
+
+void DisplayServerHeadless::inject_window_event(DisplayServerEnums::WindowEvent p_event, DisplayServerEnums::WindowID p_window) {
+	if (p_window != DisplayServerEnums::MAIN_WINDOW_ID) {
+		return;
+	}
+	if (p_event == DisplayServerEnums::WINDOW_EVENT_FOCUS_IN) {
+		window_focused = true;
+	} else if (p_event == DisplayServerEnums::WINDOW_EVENT_FOCUS_OUT) {
+		window_focused = false;
+	}
+	if (window_event_callback.is_valid()) {
+		window_event_callback.call(Variant(p_event));
+	}
+	if (p_event == DisplayServerEnums::WINDOW_EVENT_FOCUS_IN) {
+		if (OS::get_singleton() && OS::get_singleton()->get_main_loop()) {
+			OS::get_singleton()->get_main_loop()->notification(MainLoop::NOTIFICATION_APPLICATION_FOCUS_IN);
+		}
+	} else if (p_event == DisplayServerEnums::WINDOW_EVENT_FOCUS_OUT) {
+		if (OS::get_singleton() && OS::get_singleton()->get_main_loop()) {
+			OS::get_singleton()->get_main_loop()->notification(MainLoop::NOTIFICATION_APPLICATION_FOCUS_OUT);
+		}
+	}
+}
 
 DisplayServer *DisplayServerHeadless::create_func(const String &p_rendering_driver, DisplayServerEnums::WindowMode p_mode, DisplayServerEnums::VSyncMode p_vsync_mode, uint32_t p_flags, const Vector2i *p_position, const Vector2i &p_resolution, int p_screen, DisplayServerEnums::Context p_context, int64_t p_parent_window, Error &r_error) {
 	r_error = OK;

@@ -694,9 +694,9 @@ static inline Error _get_gl_uncompressed_format(const Ref<Image> &p_image, Image
 					r_gl_type = GL_FLOAT;
 				} else {
 					if (p_image.is_valid()) {
-						p_image->convert(Image::FORMAT_RGH);
+						p_image->convert(Image::FORMAT_RGBAH);
 					}
-					r_real_format = Image::FORMAT_RGH;
+					r_real_format = Image::FORMAT_RGBAH;
 					r_gl_internal_format = GL_RGBA16F;
 					r_gl_format = GL_RGBA;
 					r_gl_type = GL_HALF_FLOAT;

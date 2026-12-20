@@ -111,6 +111,12 @@ class MainTimerSync {
 
 	int fixed_fps = 0;
 
+	// Deterministic rational SimClock state (active when --sim-clock is enabled).
+	bool sim_clock_enabled = false;
+	uint64_t sim_physics_accum = 0;
+	uint64_t sim_frame_index = 0;
+	uint64_t sim_ticks_usec = 0;
+
 protected:
 	// returns the fraction of p_physics_step required for the timer to overshoot
 	// before advance_core considers changing the physics_steps return from
@@ -139,6 +145,8 @@ public:
 	void set_cpu_ticks_usec(uint64_t p_cpu_ticks_usec);
 	//set fixed fps
 	void set_fixed_fps(int p_fixed_fps);
+	void set_sim_clock_enabled(bool p_enabled);
+	uint64_t get_sim_ticks_usec() const { return sim_ticks_usec; }
 
 	// advance one frame, return timesteps to take
 	MainFrameTime advance(double p_physics_step, int p_physics_ticks_per_second);

@@ -201,6 +201,13 @@ void SceneTree::remove_from_group(const StringName &p_group, Node *p_node) {
 void SceneTree::flush_transform_notifications() {
 	_THREAD_SAFE_METHOD_
 
+	// Guard against re-entrant calls (e.g. a NOTIFICATION_TRANSFORM_CHANGED handler invoking
+	// RenderingServer.force_draw()) that would invalidate the outer SelfList iterator.
+	if (flushing_transform_notifications) {
+		return;
+	}
+	flushing_transform_notifications = true;
+
 	SelfList<Node> *n = xform_change_list.first();
 	while (n) {
 		Node *node = n->self();
@@ -209,6 +216,8 @@ void SceneTree::flush_transform_notifications() {
 		n = nx;
 		node->notification(NOTIFICATION_TRANSFORM_CHANGED);
 	}
+
+	flushing_transform_notifications = false;
 }
 
 bool SceneTree::is_accessibility_enabled() const {
@@ -2074,9 +2083,16 @@ void SceneTree::set_disable_node_threading(bool p_disable) {
 	node_threading_disabled = p_disable;
 }
 
+static void _flintwake_scene_tree_force_draw_flush() {
+	if (SceneTree *st = SceneTree::get_singleton()) {
+		st->flush_transform_notifications();
+	}
+}
+
 SceneTree::SceneTree() {
 	if (singleton == nullptr) {
 		singleton = this;
+		RenderingServer::set_force_draw_pre_callback(&_flintwake_scene_tree_force_draw_flush);
 	}
 	debug_collisions_color = GLOBAL_DEF("debug/shapes/collision/shape_color", Color(0.0, 0.6, 0.7, 0.42));
 	debug_collision_contact_color = GLOBAL_DEF("debug/shapes/collision/contact_color", Color(1.0, 0.2, 0.1, 0.8));
@@ -2285,6 +2301,7 @@ SceneTree::~SceneTree() {
 	memdelete(process_group_call_queue_allocator);
 
 	if (singleton == this) {
+		RenderingServer::set_force_draw_pre_callback(nullptr);
 		singleton = nullptr;
 	}
 }

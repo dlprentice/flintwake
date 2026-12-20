@@ -35,8 +35,180 @@
 #endif
 
 #include <png.h>
+#include <csetjmp>
+#include <cstdint>
+#include <cstring>
 
 namespace PNGDriverCommon {
+
+namespace {
+
+struct PngMemReader {
+	const uint8_t *data = nullptr;
+	size_t size = 0;
+	size_t offset = 0;
+};
+
+static void png_mem_read_cb(png_structp p_png_ptr, png_bytep p_out, size_t p_count) {
+	PngMemReader *reader = static_cast<PngMemReader *>(png_get_io_ptr(p_png_ptr));
+	if (!reader || p_count > reader->size - reader->offset) {
+		png_error(p_png_ptr, "Truncated PNG input buffer.");
+		return;
+	}
+	memcpy(p_out, reader->data + reader->offset, p_count);
+	reader->offset += p_count;
+}
+
+static void png_silent_warning_cb(png_structp, png_const_charp p_msg) {
+	WARN_PRINT(p_msg);
+}
+
+static void png_silent_error_cb(png_structp p_png_ptr, png_const_charp p_msg) {
+	ERR_PRINT(p_msg);
+	png_longjmp(p_png_ptr, 1);
+}
+
+typedef uint8_t *(*PngAllocCallback)(void *p_ctx, size_t p_bytes);
+
+static uint8_t *png_vec_alloc_cb(void *p_ctx, size_t p_bytes) {
+	Vector<uint8_t> *vec = static_cast<Vector<uint8_t> *>(p_ctx);
+	if (p_bytes > size_t(INT64_MAX) || vec->resize(int64_t(p_bytes)) != OK) {
+		return nullptr;
+	}
+	return vec->ptrw();
+}
+
+// Reads a 16-bit PNG directly into the caller-owned buffer via p_alloc_cb without libpng
+// simplified API alpha premultiplication or sRGB/gamma mangling.
+// Uses plain heap/POD pointers across setjmp so no non-trivial C++ objects cross longjmp.
+// Returns ERR_SKIP when the PNG is not 16-bit per channel (caller uses stock simplified API).
+static Error read_raw_16bit_png(const uint8_t *p_source, size_t p_size, PngAllocCallback p_alloc_cb, void *p_alloc_ctx, uint32_t &r_width, uint32_t &r_height, Image::Format &r_format) {
+	r_width = 0;
+	r_height = 0;
+	r_format = Image::FORMAT_L8;
+
+	if (!p_source || p_size < 8 || png_sig_cmp(p_source, 0, 8) != 0) {
+		return ERR_FILE_CORRUPT;
+	}
+
+	png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, png_silent_error_cb, png_silent_warning_cb);
+	if (!png_ptr) {
+		return ERR_OUT_OF_MEMORY;
+	}
+	png_infop info_ptr = png_create_info_struct(png_ptr);
+	if (!info_ptr) {
+		png_destroy_read_struct(&png_ptr, nullptr, nullptr);
+		return ERR_OUT_OF_MEMORY;
+	}
+
+	png_bytep *volatile row_ptrs = nullptr;
+
+	if (setjmp(png_jmpbuf(png_ptr))) {
+		if (row_ptrs) {
+			memfree(row_ptrs);
+		}
+		png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+		return ERR_FILE_CORRUPT;
+	}
+
+	PngMemReader reader{ p_source, p_size, 0 };
+	png_set_read_fn(png_ptr, &reader, png_mem_read_cb);
+	png_read_info(png_ptr, info_ptr);
+
+	const png_byte bit_depth = png_get_bit_depth(png_ptr, info_ptr);
+	png_byte color_type = png_get_color_type(png_ptr, info_ptr);
+	if (bit_depth != 16 || color_type == PNG_COLOR_TYPE_PALETTE) {
+		png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+		return ERR_SKIP;
+	}
+
+	if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS)) {
+		png_set_tRNS_to_alpha(png_ptr);
+		if (color_type == PNG_COLOR_TYPE_GRAY) {
+			color_type = PNG_COLOR_TYPE_GRAY_ALPHA;
+		} else if (color_type == PNG_COLOR_TYPE_RGB) {
+			color_type = PNG_COLOR_TYPE_RGB_ALPHA;
+		}
+	}
+
+	Image::Format dest_format = Image::FORMAT_L8;
+	size_t expected_bpp = 0;
+	switch (color_type) {
+		case PNG_COLOR_TYPE_GRAY:
+			dest_format = Image::FORMAT_R16;
+			expected_bpp = 2;
+			break;
+		case PNG_COLOR_TYPE_GRAY_ALPHA:
+			// Image::FORMAT_RG16 swizzles to (R, G, 0, 1) with no alpha channel; expand to RGBA16 (L, L, L, A).
+			png_set_gray_to_rgb(png_ptr);
+			dest_format = Image::FORMAT_RGBA16;
+			expected_bpp = 8;
+			break;
+		case PNG_COLOR_TYPE_RGB:
+			dest_format = Image::FORMAT_RGB16;
+			expected_bpp = 6;
+			break;
+		case PNG_COLOR_TYPE_RGB_ALPHA:
+			dest_format = Image::FORMAT_RGBA16;
+			expected_bpp = 8;
+			break;
+		default:
+			png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+			return ERR_UNAVAILABLE;
+	}
+
+	const png_uint_32 width = png_get_image_width(png_ptr, info_ptr);
+	const png_uint_32 height = png_get_image_height(png_ptr, info_ptr);
+	if (width == 0 || height == 0 || width > Image::MAX_WIDTH || height > Image::MAX_HEIGHT || uint64_t(width) * uint64_t(height) > uint64_t(Image::MAX_PIXELS)) {
+		png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+		return ERR_FILE_CORRUPT;
+	}
+
+	const uint16_t endian_probe = 1;
+	if (*reinterpret_cast<const uint8_t *>(&endian_probe) == 1) {
+		png_set_swap(png_ptr);
+	}
+	(void)png_set_interlace_handling(png_ptr);
+	png_read_update_info(png_ptr, info_ptr);
+
+	const size_t row_bytes = png_get_rowbytes(png_ptr, info_ptr);
+	if (size_t(width) > SIZE_MAX / expected_bpp || row_bytes != size_t(width) * expected_bpp) {
+		png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+		return ERR_FILE_CORRUPT;
+	}
+	if (row_bytes == 0 || size_t(height) > SIZE_MAX / row_bytes || size_t(height) > SIZE_MAX / sizeof(png_bytep)) {
+		png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+		return ERR_OUT_OF_MEMORY;
+	}
+	const size_t total_bytes = row_bytes * size_t(height);
+
+	uint8_t *dest = p_alloc_cb(p_alloc_ctx, total_bytes);
+	row_ptrs = static_cast<png_bytep *>(memalloc(size_t(height) * sizeof(png_bytep)));
+	if (!dest || !row_ptrs) {
+		if (row_ptrs) {
+			memfree(row_ptrs);
+		}
+		png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+		return ERR_OUT_OF_MEMORY;
+	}
+
+	for (png_uint_32 y = 0; y < height; y++) {
+		row_ptrs[y] = dest + size_t(y) * row_bytes;
+	}
+	png_read_image(png_ptr, row_ptrs);
+	png_read_end(png_ptr, nullptr);
+
+	memfree(row_ptrs);
+	row_ptrs = nullptr;
+	png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+
+	r_width = width;
+	r_height = height;
+	r_format = dest_format;
+	return OK;
+}
+
+} // namespace
 
 // Print any warnings.
 // On error, set explain and return true.
@@ -59,7 +231,26 @@ static bool check_error(const png_image &image) {
 	return false;
 }
 
-Error png_to_image(const uint8_t *p_source, size_t p_size, bool p_force_linear, Ref<Image> p_image) {
+Error png_to_image(const uint8_t *p_source, size_t p_size, bool p_force_linear, Ref<Image> p_image, bool p_preserve_16bit) {
+	if (p_preserve_16bit) {
+		Vector<uint8_t> buffer;
+		uint32_t w = 0;
+		uint32_t h = 0;
+		Image::Format fmt = Image::FORMAT_L8;
+		const Error raw_err = read_raw_16bit_png(p_source, p_size, png_vec_alloc_cb, &buffer, w, h, fmt);
+		if (raw_err == OK) {
+			p_image->set_data(int(w), int(h), false, fmt, buffer);
+			if (p_image->is_empty()) {
+				return ERR_FILE_CORRUPT;
+			}
+			return OK;
+		}
+		if (raw_err != ERR_SKIP) {
+			buffer.clear();
+			return raw_err;
+		}
+	}
+
 	png_image png_img;
 	memset(&png_img, 0, sizeof(png_img));
 	png_img.version = PNG_IMAGE_VERSION;

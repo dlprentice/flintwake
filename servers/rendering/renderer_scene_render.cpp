@@ -45,6 +45,7 @@ void RendererSceneRender::CameraData::set_camera(const Transform3D p_transform, 
 
 	visible_layers = p_visible_layers;
 	view_offset[0] = Transform3D();
+	view_lens[0] = p_projection;
 	view_projection[0] = p_projection;
 	taa_jitter = p_taa_jitter;
 	taa_frame_count = p_taa_frame_count;
@@ -64,6 +65,7 @@ void RendererSceneRender::CameraData::set_multiview_camera(const Transform3D &p_
 
 	for (uint32_t v = 0; v < view_count; v++) {
 		view_offset[v] = p_offsets[v];
+		view_lens[v] = p_projections[v];
 		view_projection[v] = p_projections[v] * Projection(view_offset[v].inverse());
 	}
 }

@@ -30,6 +30,7 @@
 
 #include "time.h" // NOLINT(modernize-deprecated-headers) False positive with C-Header of the same name.
 
+#include "core/config/engine.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 
@@ -389,6 +390,20 @@ uint64_t Time::get_ticks_usec() const {
 	return OS::get_singleton()->get_ticks_usec();
 }
 
+uint64_t Time::_get_ticks_msec_script() const {
+	if (Engine::get_singleton() && Engine::get_singleton()->is_sim_clock_enabled()) {
+		return Engine::get_singleton()->get_sim_clock_ticks_usec() / 1000ULL;
+	}
+	return OS::get_singleton()->get_ticks_msec();
+}
+
+uint64_t Time::_get_ticks_usec_script() const {
+	if (Engine::get_singleton() && Engine::get_singleton()->is_sim_clock_enabled()) {
+		return Engine::get_singleton()->get_sim_clock_ticks_usec();
+	}
+	return OS::get_singleton()->get_ticks_usec();
+}
+
 void Time::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_datetime_dict_from_unix_time", "unix_time_val"), &Time::get_datetime_dict_from_unix_time);
 	ClassDB::bind_method(D_METHOD("get_date_dict_from_unix_time", "unix_time_val"), &Time::get_date_dict_from_unix_time);
@@ -410,8 +425,8 @@ void Time::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_time_string_from_system", "utc"), &Time::get_time_string_from_system, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("get_time_zone_from_system"), &Time::get_time_zone_from_system);
 	ClassDB::bind_method(D_METHOD("get_unix_time_from_system"), &Time::get_unix_time_from_system);
-	ClassDB::bind_method(D_METHOD("get_ticks_msec"), &Time::get_ticks_msec);
-	ClassDB::bind_method(D_METHOD("get_ticks_usec"), &Time::get_ticks_usec);
+	ClassDB::bind_method(D_METHOD("get_ticks_msec"), &Time::_get_ticks_msec_script);
+	ClassDB::bind_method(D_METHOD("get_ticks_usec"), &Time::_get_ticks_usec_script);
 
 	BIND_ENUM_CONSTANT(MONTH_JANUARY);
 	BIND_ENUM_CONSTANT(MONTH_FEBRUARY);

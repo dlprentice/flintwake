@@ -199,8 +199,19 @@ public:
 		return Iterator(nullptr, this);
 	}
 
-	// Calling this will cause zero to many deallocations.
-	bool maybe_cleanup() {
+	class Graveyard {
+		friend class SafeList;
+		SafeListNode *head = nullptr;
+		explicit Graveyard(SafeListNode *p_head) :
+				head(p_head) {}
+
+	public:
+		Graveyard() = default;
+		explicit operator bool() const { return head != nullptr; }
+	};
+
+	// Detach queued deletions when no iterators are active (caller must destroy them via destroy_graveyard()).
+	Graveyard take_graveyard() {
 		SafeListNode *cursor = nullptr;
 		SafeListNode *new_graveyard_head = nullptr;
 		do {
@@ -209,11 +220,16 @@ public:
 			if (active_iterator_count.load() != 0) {
 				// It's not safe to clean up with an active iterator, because that iterator
 				// could be pointing to an element that we want to delete.
-				return false;
+				return Graveyard();
 			}
 			// Any iterator created after this point will never point to a deleted node.
 			// Swap it out with the current graveyard head.
 		} while (!graveyard_head.compare_exchange_strong(/* expected= */ cursor, /* new= */ new_graveyard_head));
+		return Graveyard(cursor);
+	}
+
+	static void destroy_graveyard(Graveyard p_graveyard) {
+		SafeListNode *cursor = p_graveyard.head;
 		// Our graveyard list is now unreachable by any active iterators,
 		// detached from the main graveyard head and ready for deletion.
 		while (cursor) {
@@ -222,6 +238,19 @@ public:
 			tmp->deletion_fn(tmp->val);
 			memdelete_allocator<SafeListNode, A>(tmp);
 		}
+	}
+
+	// Calling this will cause zero to many deallocations.
+	bool maybe_cleanup() {
+		SafeListNode *cursor = nullptr;
+		SafeListNode *new_graveyard_head = nullptr;
+		do {
+			cursor = graveyard_head.load();
+			if (active_iterator_count.load() != 0) {
+				return false;
+			}
+		} while (!graveyard_head.compare_exchange_strong(/* expected= */ cursor, /* new= */ new_graveyard_head));
+		destroy_graveyard(Graveyard(cursor));
 		return true;
 	}
 
