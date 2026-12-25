@@ -26,12 +26,12 @@
 #include <cfloat>       // for FLT_EPSILON
 #include <FidelityFX/host/ffx_fsr3upscaler.h>
 
-// Flintwake: the SDK uses the MSVC array overloads even on Unix.
+// Flintwake: the SDK uses the array overloads of the Windows runtime even on Unix.
 #include <cwchar>
 #ifndef _countof
 #define _countof(array) (sizeof(array) / sizeof((array)[0]))
 #endif
-#ifndef _MSC_VER
+#ifndef _WIN32
 template <size_t N>
 static void wcscpy_s(wchar_t (&dst)[N], const wchar_t* src)
 {
