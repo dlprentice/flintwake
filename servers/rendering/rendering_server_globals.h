@@ -67,7 +67,7 @@ public:
 	static inline RendererViewport *viewport = nullptr;
 	static inline RenderingMethod *scene = nullptr;
 
-	static inline SafeNumeric<uint32_t> pipelines_pending;
+	static inline SafeNumeric<uint32_t> pipelines_pending{ 0 }; // GCC finds no constructor without the braces.
 };
 
 #define RSG RenderingServerGlobals
