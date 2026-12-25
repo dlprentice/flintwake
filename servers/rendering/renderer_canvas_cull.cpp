@@ -2547,6 +2547,12 @@ Rect2 RendererCanvasCull::_debug_canvas_item_get_rect(RID p_item) {
 	return canvas_item->get_rect();
 }
 
+bool RendererCanvasCull::_debug_canvas_item_is_empty(RID p_item) {
+	Item *canvas_item = canvas_item_owner.get_or_null(p_item);
+	ERR_FAIL_NULL_V(canvas_item, true);
+	return canvas_item->commands == nullptr;
+}
+
 void RendererCanvasCull::_item_queue_update(Item *p_item, bool p_update_dependencies) {
 	if (p_update_dependencies) {
 		p_item->update_dependencies = true;

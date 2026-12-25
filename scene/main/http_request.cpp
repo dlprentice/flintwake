@@ -515,14 +515,12 @@ bool HTTPRequest::_update_connection() {
 
 			if (body_len >= 0) {
 				if (downloaded.get() == body_len) {
-					download_complete = true;
-					_defer_done(RESULT_SUCCESS, response_code, response_headers, body);
+					_body_done();
 					return true;
 				}
 			} else if (client->get_status() == HTTPClient::STATUS_DISCONNECTED) {
 				// We read till EOF, with no errors. Request is done.
-				download_complete = true;
-				_defer_done(RESULT_SUCCESS, response_code, response_headers, body);
+				_body_done();
 				return true;
 			}
 
@@ -540,6 +538,12 @@ bool HTTPRequest::_update_connection() {
 	}
 
 	ERR_FAIL_V(false);
+}
+
+void HTTPRequest::_body_done() {
+	// The last part of a file is still in a buffer, and a full disk may not take it.
+	download_complete = file.is_null() || file->finish_writing() == OK;
+	_defer_done(download_complete ? RESULT_SUCCESS : RESULT_DOWNLOAD_FILE_WRITE_ERROR, response_code, response_headers, body);
 }
 
 void HTTPRequest::_defer_done(int p_status, int p_code, const PackedStringArray &p_headers, const PackedByteArray &p_data) {

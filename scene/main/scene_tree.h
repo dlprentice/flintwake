@@ -448,6 +448,9 @@ public:
 	//used by Main::start, don't use otherwise
 	void add_current_scene(Node *p_current);
 
+	// Called with a scene that change_scene_to_file or change_scene_to_packed just made, before the tree or its scripts use it.
+	static inline void (*scene_instantiated_func)(Node *p_root) = nullptr;
+
 	static SceneTree *get_singleton() { return singleton; }
 
 #ifdef TOOLS_ENABLED

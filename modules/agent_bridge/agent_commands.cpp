@@ -659,9 +659,112 @@ bool coerce_variant_by_type(const Variant &p_json, Variant::Type p_type, const P
 	}
 }
 
-Variant variant_to_compact_json_depth(const Variant &p_val, int p_depth) {
+// The first value if all have its type, else nil.
+Variant shared_sample(const Array &p_values) {
+	for (const Variant &value : p_values) {
+		if (value.get_type() != p_values[0].get_type()) {
+			return Variant();
+		}
+	}
+	return p_values.is_empty() ? Variant() : p_values[0];
+}
+
+// JSON has only decimal numbers, texts, lists and objects: gives each element the type of the one that it replaces.
+bool keep_element_types(const Variant &p_json, const Variant &p_old, const AgentJournal *p_journal, const String &p_at, int p_depth, Variant &r_out, String &r_err) {
+	if (p_depth > 64) { // Deeper than any property, far from the end of the stack.
+		r_err = p_at + ": nested too deeply";
+		return false;
+	}
+	const Variant::Type type = p_old.get_type();
+	if (p_json.get_type() == Variant::ARRAY && (type == Variant::NIL || type == Variant::ARRAY)) {
+		const Array list = p_json, old = type == Variant::NIL ? Array() : Array(p_old);
+		Array out;
+		Variant sample = shared_sample(old); // For new elements.
+		if (sample.get_type() == Variant::NIL) {
+			bool whole = true;
+			for (const Variant &value : list) {
+				whole = whole && value.get_type() == Variant::FLOAT && std::floor(double(value)) == double(value) && std::abs(double(value)) < 9007199254740992.0;
+			}
+			sample = whole ? Variant(0) : Variant();
+		}
+		for (int i = 0; i < list.size(); i++) {
+			Variant value;
+			if (!keep_element_types(list[i], i < old.size() ? old[i] : sample, p_journal, vformat("%s[%d]", p_at, i), p_depth + 1, value, r_err)) {
+				return false;
+			}
+			out.push_back(value);
+		}
+		r_out = out;
+	} else if (p_json.get_type() == Variant::DICTIONARY && (type == Variant::NIL || type == Variant::DICTIONARY)) {
+		const Dictionary dict = p_json, old = type == Variant::NIL ? Dictionary() : Dictionary(p_old);
+		Dictionary keys, out; // JSON has every key as a text.
+		for (const Variant &key : old.keys()) {
+			keys[String(key)] = key;
+		}
+		if (keys.size() != old.size()) {
+			r_err = p_at + ": two keys read the same, so one would be lost";
+			return false;
+		}
+		for (const KeyValue<Variant, Variant> &kv : dict) {
+			const String at = vformat("%s['%s']", p_at, kv.key);
+			Variant key = keys.get(kv.key, kv.key), value;
+			if (!keys.has(kv.key) && !old.is_empty() && shared_sample(old.keys()).get_type() != Variant::NIL && !keep_element_types(kv.key, shared_sample(old.keys()), p_journal, at, p_depth + 1, key, r_err)) {
+				return false;
+			}
+			if (out.has(key)) {
+				r_err = at + ": another entry has this key already";
+				return false;
+			}
+			if (!keep_element_types(kv.value, old.has(key) ? old[key] : shared_sample(old.values()), p_journal, at, p_depth + 1, value, r_err)) {
+				return false;
+			}
+			out[key] = value;
+		}
+		r_out = out;
+	} else if (type == Variant::NIL || (type != Variant::ARRAY && type != Variant::DICTIONARY && AgentCommands::variant_to_compact_json(p_old) == p_json)) {
+		r_out = type == Variant::NIL ? p_json : p_old; // Sent back as node_inspect shows it, such as a resource or a Rect2.
+	} else {
+		const PropertyInfo resource(Variant::OBJECT, "", PROPERTY_HINT_RESOURCE_TYPE, "Resource");
+		if (!coerce_variant_by_type(p_json, type, Object::cast_to<Resource>(p_old.get_validated_object()) ? &resource : nullptr, p_journal, r_out, r_err)) {
+			r_err = p_at + ": " + r_err;
+			return false;
+		}
+	}
+	return true;
+}
+
+constexpr int MAX_ITEMS = 128;
+
+// Whether `p_new` is the shortened form of `p_old` that node_inspect shows. Setting it would delete the other entries.
+bool lacks_cut_entries(const Variant &p_old, const Variant &p_new) {
+	if (p_old.get_type() == Variant::ARRAY && p_new.get_type() == Variant::ARRAY) {
+		const Array before = p_old;
+		const Array after = p_new;
+		if (before.size() > MAX_ITEMS && after.size() == MAX_ITEMS) {
+			return true;
+		}
+		for (int i = 0; i < MIN(before.size(), after.size()); i++) {
+			if (lacks_cut_entries(before[i], after[i])) {
+				return true;
+			}
+		}
+	} else if (p_old.get_type() == Variant::DICTIONARY && p_new.get_type() == Variant::DICTIONARY) {
+		const Dictionary before = p_old;
+		const Dictionary after = p_new;
+		if (before.size() > MAX_ITEMS && after.size() == MAX_ITEMS) {
+			return true;
+		}
+		for (const KeyValue<Variant, Variant> &kv : after) {
+			if (before.has(kv.key) && lacks_cut_entries(before[kv.key], kv.value)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+Variant variant_to_compact_json_depth(const Variant &p_val, int p_depth, bool &r_cut) {
 	constexpr int MAX_DEPTH = 6;
-	constexpr int MAX_ITEMS = 128;
 
 	switch (p_val.get_type()) {
 		case Variant::NIL:
@@ -771,8 +874,9 @@ Variant variant_to_compact_json_depth(const Variant &p_val, int p_depth) {
 			Array src = p_val;
 			Array out;
 			const int n = MIN(src.size(), MAX_ITEMS);
+			r_cut = r_cut || src.size() > n;
 			for (int i = 0; i < n; i++) {
-				out.push_back(variant_to_compact_json_depth(src[i], p_depth + 1));
+				out.push_back(variant_to_compact_json_depth(src[i], p_depth + 1, r_cut));
 			}
 			return out;
 		}
@@ -784,8 +888,9 @@ Variant variant_to_compact_json_depth(const Variant &p_val, int p_depth) {
 			Dictionary out;
 			Array keys = src.keys();
 			const int n = MIN(keys.size(), MAX_ITEMS);
+			r_cut = r_cut || keys.size() > n;
 			for (int i = 0; i < n; i++) {
-				out[String(keys[i])] = variant_to_compact_json_depth(src[keys[i]], p_depth + 1);
+				out[String(keys[i])] = variant_to_compact_json_depth(src[keys[i]], p_depth + 1, r_cut);
 			}
 			return out;
 		}
@@ -944,8 +1049,13 @@ bool AgentLint3D::Options::parse(SceneTree *p_tree, const Dictionary &p_args, St
 	return true;
 }
 
-Variant AgentCommands::variant_to_compact_json(const Variant &p_val) {
-	return variant_to_compact_json_depth(p_val, 0);
+Variant AgentCommands::variant_to_compact_json(const Variant &p_val, bool *r_cut) {
+	bool cut = false;
+	const Variant json = variant_to_compact_json_depth(p_val, 0, cut);
+	if (r_cut) {
+		*r_cut = cut;
+	}
+	return json;
 }
 
 bool AgentCommands::json_to_variant_for_property(const Variant &p_json, const PropertyInfo &p_pi, const AgentJournal *p_journal, Variant &r_out, String &r_err) {
@@ -980,7 +1090,7 @@ Array AgentCommands::build_tools_list_array() {
 		Dictionary p;
 		p["path"] = prop_schema("string", "Target node path inside current_scene");
 		p["set"] = prop_schema("object", "Property map; vectors as [x,y,z], colors as [r,g,b,a]/#hex, resources as res://");
-		tools.push_back(make_tool("node_set", "Validate and set one or more typed properties on a node.", p, { "path", "set" }));
+		tools.push_back(make_tool("node_set", "Set one or more typed properties on a node.", p, { "path", "set" }));
 	}
 
 	// 5. node_create
@@ -1004,15 +1114,16 @@ Array AgentCommands::build_tools_list_array() {
 	{
 		Dictionary p;
 		p["path"] = prop_schema("string", "Optional res:// or user:// .tscn/.scn path");
-		p["force"] = prop_schema("boolean", "Allow overwrite after stepped frames or inherited scene");
-		tools.push_back(make_tool("scene_save", "Atomically save current_scene to .tscn/.scn (preserving UID).", p));
+		p["force"] = prop_schema("boolean", "May overwrite changes or lose edits");
+		p["live"] = prop_schema("boolean", "Save the running state instead");
+		tools.push_back(make_tool("scene_save", "Save your edits to .tscn/.scn. Check shared parts that scripts change and other files that setters write into.", p));
 	}
 
 	// 8. scene_load
 	{
 		Dictionary p;
 		p["path"] = prop_schema("string", "Confined res:// or user:// .tscn/.scn path");
-		tools.push_back(make_tool("scene_load", "Load scene cleanly with isolated resource cache and swap current_scene.", p, { "path" }));
+		tools.push_back(make_tool("scene_load", "Load scene with fresh resources and swap current_scene. render_valid then misses autoload shaders.", p, { "path" }));
 	}
 
 	// 9. snapshot_create
@@ -1026,7 +1137,7 @@ Array AgentCommands::build_tools_list_array() {
 	{
 		Dictionary p;
 		p["snapshot_id"] = prop_schema("string", "Opaque snapshot_id from snapshot_create/snapshot_list");
-		tools.push_back(make_tool("snapshot_restore", "Restore a snapshot with isolated resources via SceneTree swap.", p, { "snapshot_id" }));
+		tools.push_back(make_tool("snapshot_restore", "Restore a snapshot with fresh resources (render_valid: see scene_load).", p, { "snapshot_id" }));
 	}
 
 	// 11. snapshot_list
@@ -1036,7 +1147,7 @@ Array AgentCommands::build_tools_list_array() {
 	{
 		Dictionary p;
 		p["count"] = prop_schema("integer", "Process frames to advance (1..600)");
-		tools.push_back(make_tool("step_frames", "Advance N deterministic frames (requires --mcp-paused/--sim-clock for gating).", p, { "count" }));
+		tools.push_back(make_tool("step_frames", "Advance N deterministic frames (exact only with --mcp-paused).", p, { "count" }));
 	}
 
 	// 13. capture_frame
@@ -1077,7 +1188,7 @@ Array AgentCommands::build_tools_list_array() {
 		p["since_seq"] = prop_schema("integer", "Return records with seq >= since_seq (default 0)");
 		p["max"] = prop_schema("integer", "Max records (default 64)");
 		p["clear"] = prop_schema("boolean", "Clear returned records from ring");
-		tools.push_back(make_tool("errors_tail", "Read recent structured engine errors/warnings from ring buffer.", p));
+		tools.push_back(make_tool("errors_tail", "Read recent engine errors/warnings.", p));
 	}
 
 	// 16. scene_lint
@@ -1146,7 +1257,7 @@ Array AgentCommands::build_tools_list_array() {
 		p["step"] = prop_int_schema(0, 60, "Steps before sample");
 		p["profile"] = prop_schema("boolean", "Capture pass timings (default true)");
 		p["max_passes"] = prop_int_schema(1, 128, "Max passes (default 48)");
-		tools.push_back(make_tool("render_inspect", "Switch debug_draw and inspect render_info, GPU/CPU pass timings, environment, and lights.", p, Vector<String>(), true));
+		tools.push_back(make_tool("render_inspect", "Switch debug_draw, inspect render_info, GPU/CPU pass timings, environment, lights.", p, Vector<String>(), true));
 	}
 
 	// 22. orbit_sweep
@@ -1258,6 +1369,41 @@ Dictionary AgentCommands::execute_io_thread_tool(const String &p_name, const Dic
 	return err;
 }
 
+static Dictionary count_by_code(const Array &p_findings) {
+	Dictionary totals;
+	for (const Variant &finding : p_findings) {
+		const Variant code = Dictionary(finding)["code"];
+		totals[code] = int(totals.get(code, 0)) + 1;
+	}
+	return totals;
+}
+
+// Shortens the list, and lets every kind of finding keep a fair share of it.
+static Array limit_findings(const Array &p_findings, int p_limit) {
+	const Dictionary totals = count_by_code(p_findings);
+	Dictionary shares;
+	int left = MIN(p_limit, int(p_findings.size()));
+	while (left > 0) {
+		for (const KeyValue<Variant, Variant> &total : totals) {
+			const int share = shares.get(total.key, 0);
+			if (left > 0 && share < int(total.value)) {
+				shares[total.key] = share + 1;
+				left--;
+			}
+		}
+	}
+	Array shown;
+	for (const Variant &finding : p_findings) {
+		const Variant code = Dictionary(finding)["code"];
+		const int share = shares.get(code, 0);
+		if (share > 0) {
+			shares[code] = share - 1;
+			shown.push_back(finding);
+		}
+	}
+	return shown;
+}
+
 Dictionary AgentCommands::default_structural_lint(SceneTree *p_tree, const Dictionary &p_args) {
 	Dictionary out;
 	String err;
@@ -1268,16 +1414,18 @@ Dictionary AgentCommands::default_structural_lint(SceneTree *p_tree, const Dicti
 	}
 	Array findings;
 	int checked = 0;
-	lint_node_recursive(p_tree, options.root, options.scene, options.max_findings, findings, checked);
-	if (findings.size() > options.max_findings) {
-		findings.resize(options.max_findings);
+	constexpr int MAX_FOUND = 4096; // More than the answer shows, so that common findings don't hide rare ones.
+	lint_node_recursive(p_tree, options.root, options.scene, MAX_FOUND, findings, checked);
+	const Array shown = limit_findings(findings, options.max_findings);
+	if (shown.size() < findings.size()) {
 		out["budget_truncated"] = true;
+		out["finding_totals"] = count_by_code(findings);
 	}
 	out["provider"] = "structural_1b";
 	out["geometry_lint_enabled"] = false;
 	out["nodes_checked"] = checked;
-	out["finding_count"] = findings.size();
-	out["findings"] = findings;
+	out["finding_count"] = shown.size();
+	out["findings"] = shown;
 	return out;
 }
 
@@ -1528,6 +1676,7 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 		List<PropertyInfo> props;
 		n->get_property_list(&props);
 		Dictionary prop_vals;
+		PackedStringArray cut_names;
 		for (const PropertyInfo &pi : props) {
 			if (pi.usage & (PROPERTY_USAGE_CATEGORY | PROPERTY_USAGE_GROUP | PROPERTY_USAGE_SUBGROUP | PROPERTY_USAGE_INTERNAL)) {
 				continue;
@@ -1547,7 +1696,11 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 					continue;
 				}
 			}
-			prop_vals[pi.name] = variant_to_compact_json(v);
+			bool cut = false;
+			prop_vals[pi.name] = variant_to_compact_json(v, &cut);
+			if (cut) {
+				cut_names.push_back(pi.name);
+			}
 		}
 #ifndef _3D_DISABLED
 		// Explicitly include Node3D convenience transform aliases for symmetry with node_set.
@@ -1571,6 +1724,9 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 		out["class"] = n->get_class();
 		out["owner"] = n->get_owner() ? node_rel_path(p_tree, n->get_owner()) : String();
 		out["properties"] = prop_vals;
+		if (!cut_names.is_empty()) {
+			out[vformat("cut_to_%d_entries", MAX_ITEMS)] = cut_names;
+		}
 		return out;
 	}
 
@@ -1639,12 +1795,29 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 				return out;
 			}
 			StringName sn(k);
+			const Variant before = n->get(sn);
+			if ((coerced.get_type() == Variant::ARRAY || coerced.get_type() == Variant::DICTIONARY) && (before.get_type() == coerced.get_type() || before.get_type() == Variant::NIL) &&
+					!keep_element_types(patch[k], before, journal, k, 0, coerced, cerr)) {
+				r_is_error = true;
+				out["error"] = cerr;
+				out["property"] = k;
+				return out;
+			}
+			if (lacks_cut_entries(before, coerced)) {
+				r_is_error = true;
+				out["error"] = vformat("'%s' has more entries than the %d that node_inspect shows, and this would delete the others. To shorten it on purpose, set it to an empty value first", k, MAX_ITEMS);
+				out["property"] = k;
+				return out;
+			}
 			validated.push_back({ sn, coerced });
-			previous.push_back({ sn, n->get(sn) });
+			previous.push_back({ sn, before });
 		}
 
 		Node *cur = p_tree->get_current_scene();
 		mark_owning_instance_chain_editable(cur, n);
+		if (journal) {
+			journal->get_scene_edits().before_set(cur, n, validated);
+		}
 
 		Dictionary applied;
 		for (int i = 0; i < validated.size(); i++) {
@@ -1659,9 +1832,17 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 				out["error"] = vformat("Object::set failed for '%s' (prior values restored)", String(validated[i].first));
 				return out;
 			}
+			if (journal) {
+				journal->get_scene_edits().after_one(n, validated[i].first);
+			}
 			applied[String(validated[i].first)] = variant_to_compact_json(n->get(validated[i].first));
 		}
 
+		if (journal) {
+			journal->get_scene_edits().after_set(cur, n);
+		}
+		// Tell the physics servers now. Otherwise the next physics step puts a rigid body back where it was.
+		p_tree->flush_transform_notifications();
 		p_bridge->bump_scene_revision();
 		if (AgentReplay *replay = p_bridge->get_replay()) {
 			replay->on_scene_mutated();
@@ -1670,7 +1851,9 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 			Dictionary log_d;
 			log_d["path"] = node_rel_path(p_tree, n);
 			log_d["applied"] = applied;
-			journal->log_mutation("node_set", log_d);
+			if (journal->log_mutation("node_set", log_d) != OK) {
+				out["journal_error"] = "done, but not written to the journal";
+			}
 		}
 		out["path"] = node_rel_path(p_tree, n);
 		out["applied"] = applied;
@@ -1762,19 +1945,48 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 			created->set_name(desired_name);
 		}
 
+		const ObjectID created_id = created->get_instance_id();
+		const ObjectID parent_id = parent ? parent->get_instance_id() : p_tree->get_root()->get_instance_id();
+		const auto has_left = [&]() {
+			created = ObjectDB::get_instance<Node>(created_id);
+			if (created && created->get_parent() && created->get_parent()->get_instance_id() == parent_id) {
+				return false;
+			}
+			r_is_error = true;
+			out["error"] = "a script of the new node freed or moved it while it was added, so there's nothing to edit or save";
+			p_bridge->bump_scene_revision();
+			return true;
+		};
 		if (!parent) {
+			if (journal) {
+				journal->get_scene_edits().observe(created, true);
+			}
 			p_tree->add_current_scene(created);
+			if (has_left()) {
+				return out;
+			}
 		} else {
 			if (cur) {
 				mark_owning_instance_chain_editable(cur, parent);
+				if (journal) {
+					journal->get_scene_edits().before_create(cur, created);
+				}
 			}
 			parent->add_child(created, true);
+			if (has_left()) {
+				return out;
+			}
 			Node *scene_owner = cur ? cur : parent;
 			if (scene_owner && scene_owner != created && scene_owner->is_ancestor_of(created)) {
 				created->set_owner(scene_owner);
 			}
+			if (cur && journal) {
+				journal->get_scene_edits().created(cur, created, scene_path);
+			}
 		}
 
+		// Tell the physics servers now. Otherwise the next physics step puts a rigid body back where it was.
+		p_tree->flush_transform_notifications();
 		p_bridge->bump_scene_revision();
 		if (AgentReplay *replay = p_bridge->get_replay()) {
 			replay->on_scene_mutated();
@@ -1784,7 +1996,9 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 			Dictionary log_d;
 			log_d["path"] = rel;
 			log_d["class"] = created->get_class();
-			journal->log_mutation("node_create", log_d);
+			if (journal->log_mutation("node_create", log_d) != OK) {
+				out["journal_error"] = "done, but not written to the journal";
+			}
 		}
 		out["path"] = rel;
 		out["name"] = String(created->get_name());
@@ -1811,7 +2025,16 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 			out["error"] = "cannot delete root, current_scene, or nodes outside current_scene";
 			return out;
 		}
+		Node *cur = p_tree->get_current_scene();
+		if (Node *owner = n->get_owner(); owner && owner != cur && cur->is_ancestor_of(owner)) {
+			r_is_error = true;
+			out["error"] = vformat("this node belongs to the instanced scene '%s' and would be back after a save or restore; change that scene, or hide the node", owner->get_scene_file_path());
+			return out;
+		}
 		String rel = node_rel_path(p_tree, n);
+		if (journal) {
+			journal->get_scene_edits().before_remove(cur, n);
+		}
 		if (Node *parent = n->get_parent()) {
 			parent->remove_child(n);
 		}
@@ -1823,7 +2046,9 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 		if (journal && journal->is_initialized()) {
 			Dictionary log_d;
 			log_d["path"] = rel;
-			journal->log_mutation("node_delete", log_d);
+			if (journal->log_mutation("node_delete", log_d) != OK) {
+				out["journal_error"] = "done, but not written to the journal";
+			}
 		}
 		out["deleted"] = rel;
 		out["scene_revision"] = int64_t(p_bridge->get_scene_revision());
@@ -1833,12 +2058,13 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 	if (p_name == "scene_save") {
 		String err;
 		bool force = false;
-		if (!read_strict_bool(p_args, "force", false, force, err)) {
+		bool live = false;
+		if (!read_strict_bool(p_args, "force", false, force, err) || !read_strict_bool(p_args, "live", false, live, err)) {
 			r_is_error = true;
 			out["error"] = err;
 			return out;
 		}
-		if (!journal || journal->scene_save(p_tree, p_args.get("path", ""), force, p_bridge->get_steps_since_load(), out, err) != OK) {
+		if (!journal || journal->scene_save(p_tree, p_args.get("path", ""), force, live, p_bridge->get_steps_since_load(), out, err) != OK) {
 			r_is_error = true;
 			out["error"] = err;
 		}
@@ -1899,21 +2125,18 @@ Dictionary AgentCommands::execute_main_thread_tool(AgentBridge *p_bridge, SceneT
 			if (base.has("budget_truncated")) {
 				geom["budget_truncated"] = true;
 			}
-			// Reserve fair budget so structural warnings never starve 3D geometry findings.
-			Array merged;
-			int struct_cap = sf.size();
-			if (sf.size() + gf.size() > limit) {
+			Dictionary totals = geom.get("finding_totals", Dictionary());
+			totals.merge(base.get("finding_totals", count_by_code(sf))); // The two checks have no codes in common.
+			sf.append_array(gf);
+			const Array shown = limit_findings(sf, limit);
+			if (shown.size() < sf.size() || geom.get("budget_truncated", false)) {
 				geom["budget_truncated"] = true;
-				struct_cap = MIN(sf.size(), MAX(limit - gf.size(), limit / 2));
+				geom["finding_totals"] = totals; // Tells what the list leaves out.
+			} else {
+				geom.erase("finding_totals");
 			}
-			for (int i = 0; i < struct_cap && merged.size() < limit; i++) {
-				merged.push_back(sf[i]);
-			}
-			for (int i = 0; i < gf.size() && merged.size() < limit; i++) {
-				merged.push_back(gf[i]);
-			}
-			geom["findings"] = merged;
-			geom["finding_count"] = merged.size();
+			geom["findings"] = shown;
+			geom["finding_count"] = shown.size();
 			geom["nodes_checked"] = base["nodes_checked"];
 			geom["geometry_lint_enabled"] = !geom.has("skipped_3d_disabled");
 			geom["lint_ms"] = double(OS::get_singleton()->get_ticks_usec() - start) / 1000.0;

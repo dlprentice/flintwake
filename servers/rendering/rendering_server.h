@@ -418,6 +418,7 @@ public:
 	virtual void voxel_gi_set_quality(RSE::VoxelGIQuality) = 0;
 
 	virtual void sdfgi_reset() = 0;
+	virtual void sdfgi_refresh(const AABB &p_region) = 0;
 
 	/* LIGHTMAP API */
 
@@ -590,6 +591,7 @@ public:
 	virtual bool viewport_is_using_hdr_2d(RID p_viewport) const = 0;
 	virtual void viewport_set_raw_display_bypass(RID p_viewport, bool p_enabled) = 0;
 	virtual bool viewport_is_raw_display_bypass(RID p_viewport) const = 0;
+	virtual void viewport_set_color_8bit(RID p_viewport, bool p_enabled) = 0;
 	virtual void viewport_set_directional_shadows_enabled(RID p_viewport, bool p_enabled) = 0;
 	virtual bool viewport_is_directional_shadows_enabled(RID p_viewport) const = 0;
 	virtual Size2i viewport_get_internal_render_size(RID p_viewport) const = 0;
@@ -950,6 +952,7 @@ public:
 
 	Rect2 debug_canvas_item_get_rect(RID p_item);
 	virtual Rect2 _debug_canvas_item_get_rect(RID p_item) = 0;
+	virtual bool _debug_canvas_item_is_empty(RID p_item) = 0; // Draws nothing. Its rectangle can still have a size, as with a plain Control.
 
 	/* GLOBAL SHADER PARAMETERS API */
 

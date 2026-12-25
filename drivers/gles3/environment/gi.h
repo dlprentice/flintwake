@@ -81,6 +81,7 @@ public:
 	virtual uint32_t voxel_gi_get_version(RID p_voxel_gi) const override;
 
 	virtual void sdfgi_reset() override;
+	virtual void sdfgi_refresh(const AABB &p_region) override {}
 };
 
 }; // namespace GLES3

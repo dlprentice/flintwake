@@ -25,16 +25,21 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
+from contextlib import nullcontext
+
+from csharp_project import BINARY, DOTNET_10, NUPKGS, engine_sdk
+from gpu_queue import exclusive_card
 
 ROOT = Path(__file__).resolve().parents[3]
-BIN = ROOT / "bin/godot.linuxbsd.editor.x86_64.llvm.mono"
-NUPKGS = ROOT / "local-data/nupkgs"
-QA_BASE = Path("/var/tmp/flintwake-qa/verify-phase2b")
+BIN = BINARY
+QA_BASE = Path(os.environ.get("FLINTWAKE_TEST_QA", "/var/tmp/flintwake-qa")) / "verify-phase2b"
+GPU_LOCK = Path("/var/tmp/godot-gpu.lock")
 
 
 def clean_env(extra=None):
@@ -49,30 +54,23 @@ def clean_env(extra=None):
 
 
 def run_with_error_fd(args, env=None, use_gpu=False, timeout=90, cwd=None):
-    r_fd, w_fd = os.pipe()
-    os.set_inheritable(w_fd, True)
-    cmd = [str(BIN), f"--error-fd={w_fd}"] + list(args)
-    if use_gpu:
-        cmd = ["flock", "-x", "/var/tmp/godot-gpu.lock"] + cmd
-    p = subprocess.run(
-        cmd,
-        pass_fds=(w_fd,),
-        env=env if env is not None else clean_env(),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        cwd=cwd,
-    )
-    os.close(w_fd)
-    chunks = []
-    while True:
-        b = os.read(r_fd, 65536)
-        if not b:
-            break
-        chunks.append(b)
-    os.close(r_fd)
-    raw = b"".join(chunks).decode("utf-8", errors="replace")
-    recs = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    # The engine writes without blocking. A pipe read only after exit can
+    # discard the most important events at the end of a noisy test.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as events:
+        fd = events.fileno()
+        cmd = [str(BIN), f"--error-fd={fd}"] + list(args)
+        with exclusive_card(GPU_LOCK) if use_gpu else nullcontext():
+            p = subprocess.run(
+                cmd,
+                pass_fds=(fd,),
+                env=env if env is not None else clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=cwd,
+            )
+        events.seek(0)
+        recs = [json.loads(line) for line in events if line.strip()]
     return p, recs
 
 
@@ -126,9 +124,20 @@ def snapshot_tree(root: Path):
 # ---------------------------------------------------------------------------
 # 2B-1: C# lifetime, pre-shutdown finalizer drain, zero-alloc collections
 # ---------------------------------------------------------------------------
+def build_csharp(project: Path):
+    (project.parent / "global.json").write_text(DOTNET_10)
+    env = clean_env({
+        "NUGET_PACKAGES": str(QA_BASE / "packages"), "NUGET_HTTP_CACHE_PATH": str(QA_BASE / "http"),
+        "DOTNET_CLI_HOME": str(QA_BASE / "dotnet"), "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "MSBUILDDISABLENODEREUSE": "1",
+    })
+    subprocess.run(["dotnet", "build", str(project), "-c", "Debug", "--nologo", "-v:q", "-p:UseSharedCompilation=false"],
+                   cwd=project.parent, env=env, check=True)
+
+
 def verify_2b1():
+    sdk = engine_sdk()
     for cfg in ("Debug", "Release"):
-        rc = json.loads((ROOT / f"bin/GodotSharp/Api/{cfg}/GodotPlugins.runtimeconfig.json").read_text())
+        rc = json.loads((BIN.parent / f"GodotSharp/Api/{cfg}/GodotPlugins.runtimeconfig.json").read_text())
         assert rc["runtimeOptions"]["rollForward"] == "LatestMinor", f"{cfg}: {rc}"
 
     p, recs = run_with_error_fd(["--lifetime=oops", "--version"])
@@ -150,15 +159,15 @@ def verify_2b1():
         f'<add key="flintwake-local" value="{NUPKGS}" /></packageSources></configuration>\n'
     )
     (work / "Flintwake2B1.csproj").write_text(
-        '''<Project Sdk="Godot.NET.Sdk/4.8.0.1-flintwake.3">
+        f'''<Project Sdk="Godot.NET.Sdk/{sdk}">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <DisableImplicitGodotSharpReferences>true</DisableImplicitGodotSharpReferences>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="GodotSharp" Version="4.8.0.1-flintwake.3" />
-    <PackageReference Include="GodotSharpEditor" Version="4.8.0.1-flintwake.3" Condition=" '$(Configuration)' == 'Debug' " />
+    <PackageReference Include="GodotSharp" Version="{sdk}" />
+    <PackageReference Include="GodotSharpEditor" Version="{sdk}" Condition=" '$(Configuration)' == 'Debug' " />
   </ItemGroup>
 </Project>
 '''
@@ -348,7 +357,7 @@ public partial class Main : Node
 }
 '''
     )
-    subprocess.run(["dotnet", "build", str(work / "Flintwake2B1.csproj"), "-c", "Debug", "--nologo"], cwd=work, check=True, stdout=subprocess.DEVNULL)
+    build_csharp(work / "Flintwake2B1.csproj")
 
     p, recs = run_with_error_fd(["--headless", "--lifetime=strict", "--path", str(work)], env=clean_env({"FW_2B1_MODE": "clean"}))
     assert p.returncode == 0 and "FW_2B1_CLEAN_OK" in p.stdout and "FW_2B1_ALLOC_DELTA=0" in p.stdout, (p.returncode, p.stdout, p.stderr)
@@ -584,18 +593,14 @@ func _test_ogg_eof() -> bool:
     assert cap4["frames_written"] == 12000 and cap4["peak_abs"] > 0.35 and cap4["rms"] > 0.20 and cap4["ok"] is True, cap4
 
     # Council P0/P1-2: unwritable --audio-out must fail closed (never enter loop / quit(0)!)
-    bad_dir = work / "unwritable_dir"
-    bad_dir.mkdir(exist_ok=True)
-    os.chmod(bad_dir, 0o555)
-    try:
-        p_bad, _ = run_with_error_fd(
-            ["--headless", "--path", str(work), "--audio-out", str(bad_dir / "nope.wav"), "--audio-out-rate=48000"],
-            env=clean_env({"FW_2B2_MODE": "quit_zero"}),
-        )
-        assert p_bad.returncode != 0, f"unwritable --audio-out exited 0!\nstdout={p_bad.stdout}\nstderr={p_bad.stderr}"
-        assert "SHOULD_NOT_RUN_ON_CAPTURE_FAIL" not in p_bad.stdout, "Main::start() entered run loop after capture begin failure!"
-    finally:
-        os.chmod(bad_dir, 0o755)
+    blocked = work / "nope.wav"
+    blocked.mkdir(exist_ok=True)  # Not a folder without write access: that doesn't stop root.
+    p_bad, _ = run_with_error_fd(
+        ["--headless", "--path", str(work), "--audio-out", str(blocked), "--audio-out-rate=48000"],
+        env=clean_env({"FW_2B2_MODE": "quit_zero"}),
+    )
+    assert p_bad.returncode != 0, f"unwritable --audio-out exited 0!\nstdout={p_bad.stdout}\nstderr={p_bad.stderr}"
+    assert "SHOULD_NOT_RUN_ON_CAPTURE_FAIL" not in p_bad.stdout, "Main::start() entered run loop after capture begin failure!"
 
     # Council P1-4: End-to-end AudioStreamPlayer -> AudioServer -> --audio-out impulse across 512/64 lookahead boundaries!
     for n_imp in (446, 447, 500, 509, 510):
@@ -765,6 +770,7 @@ def verify_2b3_hermetic_and_hygiene():
     print("PASS 2B-3a hermetic_export_and_hygiene: RO chmod a-w 0 mutations + mkdtemp + refuse -e/self-TMPDIR/escape-symlink + early-alert + 0 SocketException")
 
 
+@exclusive_card(GPU_LOCK)
 def verify_2b3_virtual_input_mcp():
     work = QA_BASE / "2b3_input_mcp"
     work.mkdir(parents=True, exist_ok=True)
@@ -810,7 +816,6 @@ func _input(event: InputEvent) -> void:
 
     proc = subprocess.Popen(
         [
-            "flock", "-x", "/var/tmp/godot-gpu.lock",
             str(BIN),
             "--display-driver", "offscreen",
             "--rendering-driver", "vulkan",
@@ -921,13 +926,13 @@ def verify_2b3_test_dotnet():
         f'<add key="flintwake-local" value="{NUPKGS}" /></packageSources></configuration>\n'
     )
     (work / "FlintwakeDotnetTests.csproj").write_text(
-        '''<Project Sdk="Microsoft.NET.Sdk">
+        f'''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="GodotSharp" Version="4.8.0.1-flintwake.3" />
+    <PackageReference Include="GodotSharp" Version="{engine_sdk()}" />
   </ItemGroup>
 </Project>
 '''
@@ -1029,7 +1034,7 @@ public sealed class EdgeSuite
 }
 '''
     )
-    subprocess.run(["dotnet", "build", str(work / "FlintwakeDotnetTests.csproj"), "-c", "Debug", "--nologo"], cwd=work, check=True, stdout=subprocess.DEVNULL)
+    build_csharp(work / "FlintwakeDotnetTests.csproj")
     dll = work / "bin/Debug/net10.0/FlintwakeDotnetTests.dll"
     trx = work / "results.trx"
     assert dll.exists(), f"test dll missing: {dll}"

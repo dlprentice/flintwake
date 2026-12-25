@@ -39,18 +39,54 @@
 #include <cmath>
 
 #if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
+#include <unistd.h>
+
+#include <atomic>
 #include <csignal>
+#include <ctime>
 #endif
 
 namespace {
 
+// The new scene didn't come. The old one stays, and so do its errors, without those of the new one.
+void keep_shader_errors(uint64_t p_old) {
+	ErrorPipe::reset_active_shader_errors();
+	ErrorPipe::add_active_shader_errors(p_old);
+}
+
 thread_local int g_iter_depth = 0;
 
 #if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
-volatile sig_atomic_t g_signal_exit_requested = 0;
+volatile sig_atomic_t g_signal_exit_requested = 0; // The signal that asked for the exit.
+volatile sig_atomic_t g_exit_under_way = 0; // The main loop is shutting down, for a signal or for any other reason.
+std::atomic<int64_t> g_signal_exit_time_ms{ 0 };
 
-void agent_bridge_signal_handler(int /*p_sig*/) {
-	g_signal_exit_requested = 1;
+// How long the main loop gets to notice the request, in case a script never returns.
+constexpr unsigned int SIGNAL_EXIT_TIMEOUT_SEC = 10;
+// `timeout` signals the process and then its whole group, so one request often arrives twice.
+constexpr int64_t SIGNAL_REPEAT_IGNORE_MS = 1000;
+
+// Only calls functions that are safe in a signal handler.
+void agent_bridge_signal_handler(int p_sig) {
+	if (g_exit_under_way) {
+		return; // A clean exit can take as long as it needs, for example to save.
+	}
+	struct timespec now = {};
+	::clock_gettime(CLOCK_MONOTONIC, &now);
+	const int64_t now_ms = int64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+
+	if (!g_signal_exit_requested) {
+		if (p_sig != SIGALRM) {
+			g_signal_exit_time_ms.store(now_ms, std::memory_order_relaxed);
+			g_signal_exit_requested = p_sig;
+			::alarm(SIGNAL_EXIT_TIMEOUT_SEC);
+		}
+	} else if (p_sig == SIGALRM || now_ms - g_signal_exit_time_ms.load(std::memory_order_relaxed) >= SIGNAL_REPEAT_IGNORE_MS) {
+		// Out of time, or asked again. End the process the way the signal would have without this handler.
+		const int sig = p_sig == SIGALRM ? int(g_signal_exit_requested) : p_sig;
+		::signal(sig, SIG_DFL);
+		::raise(sig);
+	}
 }
 
 void install_termination_handlers() {
@@ -60,6 +96,7 @@ void install_termination_handlers() {
 	sa.sa_flags = 0;
 	::sigaction(SIGTERM, &sa, nullptr);
 	::sigaction(SIGINT, &sa, nullptr);
+	::sigaction(SIGALRM, &sa, nullptr);
 }
 #endif
 
@@ -181,6 +218,7 @@ Error AgentBridge::configure_cli(const String &p_mcp_socket, bool p_mcp_paused, 
 	startup_failed.store(false, std::memory_order_release);
 	io_exited_unexpectedly.store(false, std::memory_order_release);
 	configured.store(true, std::memory_order_release);
+	SceneTree::scene_instantiated_func = AgentBridgeHooks::on_scene_instantiated;
 	ErrorPipe::set_ring_enabled(true);
 	return OK;
 #endif
@@ -245,6 +283,7 @@ void AgentBridge::initialize_module() {
 
 #if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
 	g_signal_exit_requested = 0;
+	g_exit_under_way = 0;
 	install_termination_handlers();
 #endif
 }
@@ -253,6 +292,11 @@ void AgentBridge::shutdown() {
 	if (!started.load(std::memory_order_acquire) && !configured.load(std::memory_order_acquire) && !socket_server && !journal && !replay) {
 		return;
 	}
+
+#if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
+	g_exit_under_way = 1;
+	::alarm(0);
+#endif
 
 	std::deque<AgentPendingRequest> abandoned;
 	{
@@ -342,7 +386,7 @@ void AgentBridge::send_tool_result(uint64_t p_client_id, uint64_t p_client_gen, 
 		return;
 	}
 	std::string wire = build_mcp_tool_reply(p_id_json, p_payload, p_is_error, p_inline_png_b64);
-	socket_server->post_reply(p_client_id, p_client_gen, std::move(wire));
+	socket_server->post_reply(p_client_id, p_client_gen, p_id_json, std::move(wire));
 }
 
 void AgentBridge::send_rpc_error(uint64_t p_client_id, uint64_t p_client_gen, const std::string &p_id_json, int p_code, const String &p_message) {
@@ -350,7 +394,7 @@ void AgentBridge::send_rpc_error(uint64_t p_client_id, uint64_t p_client_gen, co
 		return;
 	}
 	std::string wire = build_rpc_error_str(p_id_json, p_code, p_message);
-	socket_server->post_reply(p_client_id, p_client_gen, std::move(wire));
+	socket_server->post_reply(p_client_id, p_client_gen, p_id_json, std::move(wire));
 }
 
 AgentCaptureArtifact AgentBridge::store_capture_artifact(const Ref<Image> &p_image, const String &p_pixel_sha256, const String &p_file_path, uint64_t p_frame, uint64_t p_sim_ticks_usec) {
@@ -519,6 +563,9 @@ bool AgentBridge::sync_current_scene_root(SceneTree *p_tree, bool p_post_draw) {
 	Node *cur = p_tree ? p_tree->get_current_scene() : nullptr;
 	const ObjectID cur_id = cur ? cur->get_instance_id() : ObjectID();
 	if (cur_id != last_scene_root_id) {
+		if (cur && journal) {
+			journal->get_scene_edits().observe(cur, false);
+		}
 		const bool had_prev = last_scene_root_id.is_valid();
 		last_scene_root_id = cur_id;
 		if (had_prev || p_post_draw || steps_since_load > 0 || physics_steps_since_load > 0 || physics_query_sync_pending) {
@@ -710,7 +757,10 @@ void AgentBridge::execute_main_thread_request(SceneTree *p_tree, const AgentPend
 		AgentSnapshotPhysicsState phys_state;
 		AgentTapeBookmark bm;
 		String err_msg;
+		// Loading the scene counts its broken shaders, so the count starts again before that.
+		const uint64_t old_shader_errors = ErrorPipe::reset_active_shader_errors();
 		if (!replay->prepare_rewind(journal, p_req.arguments, new_scene, rec, phys_state, bm, err_msg)) {
+			keep_shader_errors(old_shader_errors);
 			Dictionary err;
 			err["error"] = err_msg;
 			send_tool_result(p_req.client_id, p_req.client_gen, p_req.id_json, err, true);
@@ -719,12 +769,12 @@ void AgentBridge::execute_main_thread_request(SceneTree *p_tree, const AgentPend
 		Error ch_err = p_tree->change_scene_to_node(new_scene);
 		if (ch_err != OK) {
 			memdelete(new_scene);
+			keep_shader_errors(old_shader_errors);
 			Dictionary err;
 			err["error"] = vformat("change_scene_to_node failed during replay rewind (err=%d)", ch_err);
 			send_tool_result(p_req.client_id, p_req.client_gen, p_req.id_json, err, true);
 			return;
 		}
-		ErrorPipe::reset_active_shader_errors();
 		replay->apply_rewind_pre_swap(p_tree, bm);
 		Dictionary meta;
 		meta["op"] = "rewind";
@@ -781,14 +831,18 @@ void AgentBridge::execute_main_thread_request(SceneTree *p_tree, const AgentPend
 		uint64_t target_phys_steps = 0;
 		bool target_phys_sync_pending = false;
 		// Reset the per-scene shader-error epoch so repaired scenes or Baku rollbacks can become render_valid again.
-		ErrorPipe::reset_active_shader_errors();
+		const uint64_t old_shader_errors = ErrorPipe::reset_active_shader_errors();
+		const auto fail = [&](const String &p_message) {
+			keep_shader_errors(old_shader_errors);
+			Dictionary err;
+			err["error"] = p_message;
+			send_tool_result(p_req.client_id, p_req.client_gen, p_req.id_json, err, true);
+		};
 		if (name == "snapshot_restore") {
 			String sid = p_req.arguments.get("snapshot_id", "");
 			AgentSnapshotRecord rec;
 			if (journal->snapshot_prepare_restore(sid, new_scene, rec, phys_state, err_msg) != OK) {
-				Dictionary err;
-				err["error"] = err_msg;
-				send_tool_result(p_req.client_id, p_req.client_gen, p_req.id_json, err, true);
+				fail(err_msg);
 				return;
 			}
 			meta["snapshot_id"] = rec.snapshot_id;
@@ -801,9 +855,7 @@ void AgentBridge::execute_main_thread_request(SceneTree *p_tree, const AgentPend
 			String spath = p_req.arguments.get("path", "");
 			String resolved;
 			if (journal->scene_prepare_load(spath, new_scene, resolved, err_msg) != OK) {
-				Dictionary err;
-				err["error"] = err_msg;
-				send_tool_result(p_req.client_id, p_req.client_gen, p_req.id_json, err, true);
+				fail(err_msg);
 				return;
 			}
 			meta["scene_file_path"] = resolved;
@@ -815,9 +867,7 @@ void AgentBridge::execute_main_thread_request(SceneTree *p_tree, const AgentPend
 		Error ch_err = p_tree->change_scene_to_node(new_scene);
 		if (ch_err != OK) {
 			memdelete(new_scene);
-			Dictionary err;
-			err["error"] = vformat("change_scene_to_node failed (err=%d)", ch_err);
-			send_tool_result(p_req.client_id, p_req.client_gen, p_req.id_json, err, true);
+			fail(vformat("change_scene_to_node failed (err=%d)", ch_err));
 			return;
 		}
 
@@ -940,6 +990,12 @@ void AgentBridge::finish_inflight_step(SceneTree *p_tree, bool p_drew_current_sc
 			}
 		} else {
 			AgentJournal::clear_pending_physics_publishes();
+		}
+		if (done.extra_meta.has("snapshot_id")) { // A rewind or snapshot_restore.
+			const Dictionary not_restored = AgentJournal::describe_not_restored(p_tree, cur);
+			if (!not_restored.is_empty()) {
+				out["not_restored"] = not_restored;
+			}
 		}
 		if (replay) {
 			if (done.is_replay_rewind) {
@@ -1355,6 +1411,12 @@ bool consume_pending_physics_phase_sync(uint64_t &r_target_phase) {
 
 bool is_active() {
 	return AgentBridge::get_singleton()->is_active();
+}
+
+void on_scene_instantiated(Node *p_root) {
+	if (AgentJournal *journal = AgentBridge::get_singleton()->get_journal()) {
+		journal->get_scene_edits().observe(p_root, true);
+	}
 }
 
 bool has_startup_error() {

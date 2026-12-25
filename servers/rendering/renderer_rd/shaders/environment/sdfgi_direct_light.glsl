@@ -104,6 +104,9 @@ layout(push_constant, std430) uniform Params {
 	float bounce_feedback;
 	float y_mult;
 	bool use_occlusion;
+
+	ivec3 scroll; // Static lights only: how far the cells moved.
+	uint pad;
 }
 params;
 
@@ -185,7 +188,8 @@ void main() {
 		voxel_index += params.process_offset;
 	}
 
-	if (voxel_index >= dispatch_data.total_count) {
+	// The count may be larger than the list. The number of groups never is.
+	if (voxel_index >= min(dispatch_data.total_count, dispatch_data.x * 64)) {
 		return;
 	}
 
@@ -193,6 +197,16 @@ void main() {
 
 	//keep for storing to texture
 	ivec3 positioni = ivec3((uvec3(voxel_position, voxel_position, voxel_position) >> uvec3(0, 7, 14)) & uvec3(0x7F));
+
+#ifdef MODE_PROCESS_STATIC
+	{
+		// The light is saved in the cell and moves along with it, so only a new cell needs it.
+		ivec3 old_position = positioni - params.scroll;
+		if (all(greaterThanEqual(old_position, ivec3(0))) && all(lessThan(old_position, ivec3(params.grid_size)))) {
+			return;
+		}
+	}
+#endif
 
 	vec3 position = vec3(positioni) + vec3(0.5);
 	position /= cascades.data[params.cascade].to_cell;
@@ -329,8 +343,8 @@ void main() {
 				vec3 rel_vec = lights.data[i].position - position;
 				direction = normalize(rel_vec);
 				light_distance = length(rel_vec);
-				rel_vec.y /= params.y_mult;
-				attenuation = get_omni_attenuation(light_distance, 1.0 / lights.data[i].radius, lights.data[i].attenuation);
+				rel_vec.y /= params.y_mult; // The cells are stretched, the light's range is not.
+				attenuation = get_omni_attenuation(length(rel_vec), 1.0 / lights.data[i].radius, lights.data[i].attenuation);
 
 			} break;
 			case LIGHT_TYPE_SPOT: {
@@ -338,10 +352,10 @@ void main() {
 				direction = normalize(rel_vec);
 				light_distance = length(rel_vec);
 				rel_vec.y /= params.y_mult;
-				attenuation = get_omni_attenuation(light_distance, 1.0 / lights.data[i].radius, lights.data[i].attenuation);
+				attenuation = get_omni_attenuation(length(rel_vec), 1.0 / lights.data[i].radius, lights.data[i].attenuation);
 
 				float cos_spot_angle = lights.data[i].cos_spot_angle;
-				float cos_angle = dot(-direction, lights.data[i].direction);
+				float cos_angle = dot(-normalize(rel_vec), lights.data[i].direction);
 
 				if (cos_angle < cos_spot_angle) {
 					continue;

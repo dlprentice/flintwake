@@ -69,6 +69,13 @@ shared vec4 local_cache[256];
 shared vec4 temp_cache[128];
 #endif
 
+#ifdef MODE_GLOW
+// One invalid pixel would spread over a large area. A shader makes these with pow() of a negative number, for example.
+vec4 drop_invalid(vec4 color) {
+	return any(isnan(color)) ? vec4(0.0) : clamp(color, vec4(0.0), vec4(65504.0));
+}
+#endif // MODE_GLOW
+
 void main() {
 	// Pixel being shaded
 	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
@@ -108,6 +115,10 @@ void main() {
 	if (bool(params.flags & FLAG_GLOW_FIRST_PASS)) {
 		// Tonemap initial samples to reduce weight of fireflies: https://graphicrants.blogspot.com/2013/12/tone-mapping.html
 		vec3 tonemap_col = vec3(0.299, 0.587, 0.114) / max(params.glow_luminance_cap, 6.0);
+		local_cache[dest_index] = drop_invalid(local_cache[dest_index]);
+		local_cache[dest_index + 1] = drop_invalid(local_cache[dest_index + 1]);
+		local_cache[dest_index + 16] = drop_invalid(local_cache[dest_index + 16]);
+		local_cache[dest_index + 16 + 1] = drop_invalid(local_cache[dest_index + 16 + 1]);
 		local_cache[dest_index] /= 1.0 + dot(local_cache[dest_index].rgb, tonemap_col);
 		local_cache[dest_index + 1] /= 1.0 + dot(local_cache[dest_index + 1].rgb, tonemap_col);
 		local_cache[dest_index + 16] /= 1.0 + dot(local_cache[dest_index + 16].rgb, tonemap_col);

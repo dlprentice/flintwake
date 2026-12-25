@@ -1368,6 +1368,7 @@ void ShaderLanguage::clear() {
 	used_structs.clear();
 	used_local_vars.clear();
 	warnings.clear();
+	negative_unsafe_calls.clear();
 #endif // DEBUG_ENABLED
 
 	error_line = 0;
@@ -6516,6 +6517,11 @@ ShaderLanguage::Node *ShaderLanguage::_parse_expression(BlockNode *p_block, cons
 						return nullptr;
 					}
 					completion_class = TAG_GLOBAL; // reset sub-class
+#ifdef DEBUG_ENABLED
+					if (!is_custom_func && check_warnings && HAS_WARNING(ShaderWarning::UNCLAMPED_INTERPOLATION_FLAG) && (name == SNAME("pow") || name == SNAME("sqrt") || name == SNAME("inversesqrt") || name == SNAME("log") || name == SNAME("log2"))) {
+						negative_unsafe_calls[func] = { include_positions[include_positions.size() - 1].file, tk_line };
+					}
+#endif // DEBUG_ENABLED
 					if (function_index >= 0) {
 						//connect texture arguments, so we can cache in the
 						//argument what type of filter and repeat to use
@@ -11497,7 +11503,147 @@ bool ShaderLanguage::is_builtin_func_out_parameter(const String &p_name, int p_p
 }
 
 #ifdef DEBUG_ENABLED
+// With MSAA, a pixel's center can lie outside of the triangle, where the interpolated values go a little beyond those of its corners.
+// `p_names` are the variables with such a value. This rather misses a case than names a harmless one.
+bool ShaderLanguage::_may_be_negative_at_edges(const Node *p_node, const HashSet<StringName> &p_names) const {
+	if (!p_node) {
+		return false;
+	}
+	if (p_node->type == Node::NODE_TYPE_VARIABLE) {
+		return p_names.has(static_cast<const VariableNode *>(p_node)->name);
+	}
+	if (p_node->type == Node::NODE_TYPE_ARRAY) {
+		return p_names.has(static_cast<const ArrayNode *>(p_node)->name);
+	}
+	if (p_node->type == Node::NODE_TYPE_MEMBER) {
+		return _may_be_negative_at_edges(static_cast<const MemberNode *>(p_node)->owner, p_names);
+	}
+	if (p_node->type != Node::NODE_TYPE_OPERATOR) {
+		return false;
+	}
+
+	const OperatorNode *op = static_cast<const OperatorNode *>(p_node);
+	int first = 0;
+	bool all = false; // Whether it takes all arguments and not just one.
+	switch (op->op) {
+		case OP_NEGATE:
+		case OP_SUB:
+		case OP_DIV:
+			break;
+		case OP_ADD:
+			all = true;
+			break;
+		case OP_MUL: {
+			const Node *a = op->arguments[0];
+			const Node *b = op->arguments[1];
+			while (a->type == Node::NODE_TYPE_MEMBER && b->type == Node::NODE_TYPE_MEMBER && static_cast<const MemberNode *>(a)->name == static_cast<const MemberNode *>(b)->name) {
+				a = static_cast<const MemberNode *>(a)->owner;
+				b = static_cast<const MemberNode *>(b)->owner;
+			}
+			if (a->type == Node::NODE_TYPE_VARIABLE && b->type == Node::NODE_TYPE_VARIABLE && static_cast<const VariableNode *>(a)->name == static_cast<const VariableNode *>(b)->name) {
+				return false; // A square.
+			}
+		} break;
+		case OP_INDEX:
+			return _may_be_negative_at_edges(op->arguments[0], p_names);
+		case OP_SELECT_IF:
+		case OP_CONSTRUCT:
+			first = 1;
+			break;
+		case OP_CALL: {
+			const StringName &function = static_cast<const VariableNode *>(op->arguments[0])->name;
+			if (function != SNAME("min") && function != SNAME("mix") && function != SNAME("max")) {
+				return false;
+			}
+			first = 1;
+			all = function == SNAME("max");
+		} break;
+		default:
+			return false;
+	}
+	for (int i = first; i < op->arguments.size(); i++) {
+		if (_may_be_negative_at_edges(op->arguments[i], p_names) != all) {
+			return !all;
+		}
+	}
+	return all;
+}
+
+void ShaderLanguage::_check_unclamped_calls(const Node *p_node, const HashSet<StringName> &p_names) {
+	if (!p_node) {
+		return;
+	}
+	if (p_node->type == Node::NODE_TYPE_MEMBER) {
+		_check_unclamped_calls(static_cast<const MemberNode *>(p_node)->owner, p_names);
+	}
+	if (p_node->type != Node::NODE_TYPE_OPERATOR) {
+		return;
+	}
+	const OperatorNode *op = static_cast<const OperatorNode *>(p_node);
+	const HashMap<const OperatorNode *, FilePosition>::ConstIterator call = negative_unsafe_calls.find(op);
+	if (call && _may_be_negative_at_edges(op->arguments[1], p_names)) {
+		_add_warning(ShaderWarning::UNCLAMPED_INTERPOLATION, call->value.line, static_cast<const VariableNode *>(op->arguments[0])->name, { call->value.file });
+	}
+	for (const Node *argument : op->arguments) {
+		_check_unclamped_calls(argument, p_names);
+	}
+}
+
+void ShaderLanguage::_check_unclamped_block(const BlockNode *p_block, HashSet<StringName> &r_names) {
+	for (const Node *statement : p_block->statements) {
+		if (statement->type == Node::NODE_TYPE_BLOCK) {
+			_check_unclamped_block(static_cast<const BlockNode *>(statement), r_names);
+		} else if (statement->type == Node::NODE_TYPE_CONTROL_FLOW) {
+			const ControlFlowNode *flow = static_cast<const ControlFlowNode *>(statement);
+			for (const Node *expression : flow->expressions) {
+				_check_unclamped_calls(expression, r_names);
+			}
+			for (const BlockNode *block : flow->blocks) {
+				_check_unclamped_block(block, r_names);
+			}
+		} else if (statement->type == Node::NODE_TYPE_VARIABLE_DECLARATION) {
+			for (const VariableDeclarationNode::Declaration &declaration : static_cast<const VariableDeclarationNode *>(statement)->declarations) {
+				bool negative = false;
+				for (const Node *value : declaration.initializer) {
+					_check_unclamped_calls(value, r_names);
+					negative = negative || _may_be_negative_at_edges(value, r_names);
+				}
+				if (negative) {
+					r_names.insert(declaration.name);
+				} else {
+					r_names.erase(declaration.name);
+				}
+			}
+		} else {
+			_check_unclamped_calls(statement, r_names);
+			const OperatorNode *op = statement->type == Node::NODE_TYPE_OPERATOR ? static_cast<const OperatorNode *>(statement) : nullptr;
+			if (op && op->op == OP_ASSIGN && op->arguments[0]->type == Node::NODE_TYPE_VARIABLE) {
+				const StringName &name = static_cast<const VariableNode *>(op->arguments[0])->name;
+				if (_may_be_negative_at_edges(op->arguments[1], r_names)) {
+					r_names.insert(name);
+				} else {
+					r_names.erase(name);
+				}
+			}
+		}
+	}
+}
+
 void ShaderLanguage::_check_warning_accums() {
+	for (const ShaderNode::Function &function : shader->vfunctions) {
+		if (error_set || negative_unsafe_calls.is_empty() || !function.function || !function.function->body || (function.name != SNAME("fragment") && function.name != SNAME("light"))) {
+			continue;
+		}
+		HashSet<StringName> names = { SNAME("COLOR"), SNAME("UV"), SNAME("UV2") };
+		for (const KeyValue<StringName, ShaderNode::Varying> &varying : shader->varyings) {
+			if (varying.value.interpolation != INTERPOLATION_FLAT) {
+				names.insert(varying.key);
+			}
+		}
+		_check_unclamped_block(function.function->body, names);
+	}
+	negative_unsafe_calls.clear();
+
 	for (const KeyValue<ShaderWarning::Code, HashMap<StringName, HashMap<StringName, Usage>> *> &E : warnings_check_map2) {
 		for (const KeyValue<StringName, HashMap<StringName, Usage>> &T : *E.value) {
 			for (const KeyValue<StringName, Usage> &U : T.value) {

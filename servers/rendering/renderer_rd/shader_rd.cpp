@@ -238,6 +238,7 @@ RID ShaderRD::version_create(bool p_embedded) {
 	Version version;
 	version.dirty = true;
 	version.valid = false;
+	version.failed = false;
 	version.initialize_needed = true;
 	version.embedded = p_embedded;
 	version.variants.clear();
@@ -262,6 +263,7 @@ void ShaderRD::_initialize_version(Version *p_version) {
 	_clear_version(p_version);
 
 	p_version->valid = false;
+	p_version->failed = false;
 	p_version->dirty = false;
 
 	p_version->variants.resize_initialized(variant_defines.size());
@@ -632,6 +634,7 @@ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) 
 
 	if (shader.is_null()) {
 		p_data.version->group_loaded_from_cache.write[p_data.group] = false;
+		p_data.version->variant_data.write[variant].clear(); // Empty means that the variant didn't compile.
 		_compile_variant(p_variant, p_data);
 	} else {
 		p_data.version->variants.write[variant] = shader;
@@ -767,25 +770,29 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 		if (!variants_enabled[variant_id]) {
 			continue; // Disabled.
 		}
-		if (p_version->variants[variant_id].is_null()) {
+		// The RID alone doesn't tell, because a group that was enabled later starts with placeholders.
+		if (p_version->variants[variant_id].is_null() || p_version->variant_data[variant_id].is_empty()) {
 			all_valid = false;
 			break;
 		}
 	}
 
 	if (!all_valid) {
-		// Clear versions if they exist.
-		for (int i = 0; i < variant_defines.size(); i++) {
-			if (!variants_enabled[i] || !group_enabled[variant_defines[i].group]) {
+		// Drop only this group and keep the arrays at their full size. Another group may be compiling into them right now, or
+		// have shaders in them that are already in use.
+		for (const int variant_id : group_to_variant_map[p_group]) {
+			if (!variants_enabled[variant_id]) {
 				continue; // Disabled.
 			}
-			if (!p_version->variants[i].is_null()) {
-				RD::get_singleton()->free_rid(p_version->variants[i]);
+			if (p_version->variants[variant_id].is_valid()) {
+				RD::get_singleton()->free_rid(p_version->variants[variant_id]);
+				p_version->variants.write[variant_id] = RID();
 			}
+			p_version->variant_data.write[variant_id].clear();
 		}
 
-		p_version->variants.clear();
-		p_version->variant_data.clear();
+		p_version->failed = true;
+		p_version->valid = false;
 		return;
 	}
 #if ENABLE_SHADER_CACHE
@@ -794,7 +801,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	}
 #endif
 
-	p_version->valid = true;
+	p_version->valid = !p_version->failed;
 }
 
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
@@ -958,7 +965,11 @@ void ShaderRD::enable_group(int p_group) {
 	for (const RID &version_rid : version_owner.get_owned_list()) {
 		Version *version = version_owner.get_or_null(version_rid);
 		version->mutex->lock();
-		_compile_version_start(version, p_group);
+		// A version with new code compiles all of its groups when it's next used. Compiling only this one now would mark the
+		// whole version as up to date, and the other groups would keep the old code.
+		if (!version->dirty) {
+			_compile_version_start(version, p_group);
+		}
 		version->mutex->unlock();
 	}
 }

@@ -153,8 +153,9 @@ int zipio_close(voidpf p_opaque, voidpf p_stream) {
 	ERR_FAIL_NULL_V(fa, 0);
 	ERR_FAIL_COND_V(fa->is_null(), 0);
 
+	const Error err = (*fa)->finish_writing();
 	fa->unref();
-	return 0;
+	return err == OK ? 0 : -1;
 }
 
 int zipio_testerror(voidpf p_opaque, voidpf p_stream) {

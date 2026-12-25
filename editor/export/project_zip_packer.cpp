@@ -60,7 +60,7 @@ void ProjectZIPPacker::pack_project_zip(const String &p_path) {
 
 	zipFile zip = zipOpen2(p_path.utf8().get_data(), APPEND_STATUS_CREATE, nullptr, &io);
 	_zip_recursive(resource_path, base_path, zip);
-	zipClose(zip, nullptr);
+	ERR_FAIL_COND_MSG(zipClose(zip, nullptr) != ZIP_OK, vformat("Can't write all of '%s'.", p_path));
 }
 
 void ProjectZIPPacker::pack_zip_absolute_path(const String &p_output_path, const String &p_source_absolute_path) {
@@ -78,7 +78,7 @@ void ProjectZIPPacker::pack_zip_absolute_path(const String &p_output_path, const
 	zipFile zip = zipOpen2(p_output_path.utf8().get_data(), APPEND_STATUS_CREATE, nullptr, &io);
 
 	_zip_recursive(p_source_absolute_path, base_path + "/", zip);
-	zipClose(zip, nullptr);
+	ERR_FAIL_COND_MSG(zipClose(zip, nullptr) != ZIP_OK, vformat("Can't write all of '%s'.", p_output_path));
 }
 
 void ProjectZIPPacker::_zip_file(const String &p_path, const String &p_base_path, zipFile p_zip) {

@@ -15,6 +15,7 @@
 
 #include "core/core_string_names.h"
 #include "core/error/error_pipe.h"
+#include "core/io/config_file.h"
 #include "core/io/file_access.h"
 #include "core/io/file_access_memory.h"
 #include "core/io/image.h"
@@ -26,16 +27,13 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "core/templates/pair.h"
-#include "scene/2d/sprite_2d.h"
-#include "scene/gui/texture_button.h"
-#include "scene/gui/texture_rect.h"
+#include "scene/main/canvas_item.h"
 #include "scene/main/node.h"
 #include "scene/main/scene_tree.h"
-#include "scene/resources/atlas_texture.h"
 #include "scene/resources/compressed_texture.h"
 #include "scene/resources/image_texture.h"
 #include "scene/resources/material.h"
-#include "scene/resources/placeholder_textures.h"
+#include "scene/resources/packed_scene.h"
 #include "scene/resources/shader.h"
 #include "scene/resources/shader_include.h"
 #include "servers/display/display_server.h"
@@ -43,18 +41,23 @@
 
 #include "modules/modules_enabled.gen.h"
 #ifndef _3D_DISABLED
-#include "scene/3d/physics/collision_object_3d.h"
 #include "scene/3d/fog_volume.h"
 #include "scene/3d/gpu_particles_3d.h"
 #include "scene/3d/mesh_instance_3d.h"
 #include "scene/3d/multimesh_instance_3d.h"
 #include "scene/3d/node_3d.h"
-#include "scene/3d/sprite_3d.h"
+#include "scene/3d/occluder_instance_3d.h"
+#include "scene/3d/physics/collision_object_3d.h"
+#include "scene/3d/skeleton_3d.h"
 #include "scene/3d/world_environment.h"
+#include "scene/animation/animation_player.h"
 #include "scene/resources/environment.h"
 #include "scene/resources/mesh.h"
 #include "scene/resources/multimesh.h"
 #include "scene/resources/sky.h"
+#ifndef NAVIGATION_3D_DISABLED
+#include "scene/3d/navigation/navigation_region_3d.h"
+#endif
 #ifdef MODULE_GLTF_ENABLED
 #include "modules/gltf/gltf_document.h"
 #include "modules/gltf/gltf_state.h"
@@ -78,6 +81,8 @@ constexpr uint32_t GLB_CHUNK_JSON = 0x4E4F534Au;
 constexpr uint32_t GLB_CHUNK_BIN = 0x004E4942u;
 constexpr const char *META_RELOAD_SRC = "_flintwake_reload_src";
 constexpr const char *META_RELOAD_REL = "_flintwake_reload_rel";
+constexpr const char *META_RELOAD_PLACES = "_flintwake_reload_places";
+constexpr int MAX_NOT_APPLIED = 64;
 
 uint32_t read_le_u32(const uint8_t *p_ptr) {
 	return uint32_t(p_ptr[0]) | (uint32_t(p_ptr[1]) << 8) | (uint32_t(p_ptr[2]) << 16) | (uint32_t(p_ptr[3]) << 24);
@@ -565,32 +570,6 @@ bool check_image_header_bounds(const Vector<uint8_t> &p_bytes, const String &p_e
 	return false;
 }
 
-bool format_can_have_alpha(Image::Format p_fmt) {
-	switch (p_fmt) {
-		case Image::FORMAT_L8:
-		case Image::FORMAT_R8:
-		case Image::FORMAT_RG8:
-		case Image::FORMAT_RGB8:
-		case Image::FORMAT_RGB565:
-		case Image::FORMAT_RF:
-		case Image::FORMAT_RGF:
-		case Image::FORMAT_RGBF:
-		case Image::FORMAT_RH:
-		case Image::FORMAT_RGH:
-		case Image::FORMAT_RGBH:
-		case Image::FORMAT_RGBE9995:
-		case Image::FORMAT_R16:
-		case Image::FORMAT_RG16:
-		case Image::FORMAT_RGB16:
-		case Image::FORMAT_R16I:
-		case Image::FORMAT_RG16I:
-		case Image::FORMAT_RGB16I:
-			return false;
-		default:
-			return true;
-	}
-}
-
 void collect_material_ids_from_node(Node *p_node, HashSet<ObjectID> &r_visited_mats, Vector<ObjectID> &r_mat_ids) {
 	auto add_mat = [&](const Ref<Material> &p_mat) {
 		Ref<Material> cur = p_mat;
@@ -685,145 +664,32 @@ bool tex_matches_res_path(const Texture2D *p_tex, const String &p_res_path) {
 	return p_tex->has_meta(META_RELOAD_SRC) && String(p_tex->get_meta(META_RELOAD_SRC)) == p_res_path;
 }
 
-enum SpriteTexSlot {
-	SPRITE_SLOT_SINGLE = 0,
-	SPRITE_SLOT_TB_NORMAL = 1,
-	SPRITE_SLOT_TB_PRESSED = 2,
-	SPRITE_SLOT_TB_HOVER = 3,
-	SPRITE_SLOT_TB_DISABLED = 4,
-	SPRITE_SLOT_TB_FOCUSED = 5,
-};
-
-void collect_sprite_textures_in_scene(Node *p_node, const String &p_res_path, Vector<ObjectID> &r_node_ids, Vector<int> &r_slots, Vector<Ref<Texture2D>> &r_textures) {
-	if (TextureButton *tb = Object::cast_to<TextureButton>(p_node)) {
-		const Pair<SpriteTexSlot, Ref<Texture2D>> slots[5] = {
-			{ SPRITE_SLOT_TB_NORMAL, tb->get_texture_normal() },
-			{ SPRITE_SLOT_TB_PRESSED, tb->get_texture_pressed() },
-			{ SPRITE_SLOT_TB_HOVER, tb->get_texture_hover() },
-			{ SPRITE_SLOT_TB_DISABLED, tb->get_texture_disabled() },
-			{ SPRITE_SLOT_TB_FOCUSED, tb->get_texture_focused() },
-		};
-		for (int si = 0; si < 5; si++) {
-			if (slots[si].second.is_valid() && tex_matches_res_path(slots[si].second.ptr(), p_res_path)) {
-				r_node_ids.push_back(p_node->get_instance_id());
-				r_slots.push_back(int(slots[si].first));
-				r_textures.push_back(slots[si].second);
-			}
-		}
-	} else {
-		Ref<Texture2D> t;
-		if (Sprite2D *s2 = Object::cast_to<Sprite2D>(p_node)) {
-			t = s2->get_texture();
-		} else if (TextureRect *tr = Object::cast_to<TextureRect>(p_node)) {
-			t = tr->get_texture();
-		}
-#ifndef _3D_DISABLED
-		else if (Sprite3D *s3 = Object::cast_to<Sprite3D>(p_node)) {
-			t = s3->get_texture();
-		}
-#endif
-		if (t.is_valid() && tex_matches_res_path(t.ptr(), p_res_path)) {
-			r_node_ids.push_back(p_node->get_instance_id());
-			r_slots.push_back(int(SPRITE_SLOT_SINGLE));
-			r_textures.push_back(t);
+// Every live texture that comes from this file. Scenes loaded through the tools have copies that aren't in the cache.
+Vector<Ref<Texture2D>> find_textures(const String &p_res_path) {
+	Vector<ObjectID> ids;
+	ObjectDB::debug_objects(
+			[](Object *p_object, void *p_ids) {
+				if (Object::cast_to<Texture2D>(p_object)) {
+					static_cast<Vector<ObjectID> *>(p_ids)->push_back(p_object->get_instance_id());
+				}
+			},
+			&ids);
+	Vector<Ref<Texture2D>> textures;
+	for (const ObjectID &id : ids) {
+		const Ref<Texture2D> texture = ObjectDB::get_ref<Texture2D>(id);
+		if (tex_matches_res_path(texture.ptr(), p_res_path)) {
+			textures.push_back(texture);
 		}
 	}
-	for (int i = 0; i < p_node->get_child_count(); i++) {
-		collect_sprite_textures_in_scene(p_node->get_child(i), p_res_path, r_node_ids, r_slots, r_textures);
-	}
+	return textures;
 }
 
-Ref<Texture2D> get_sprite_texture(Node *p_node, int p_slot) {
-	if (TextureButton *tb = Object::cast_to<TextureButton>(p_node)) {
-		switch (p_slot) {
-			case SPRITE_SLOT_TB_NORMAL:
-				return tb->get_texture_normal();
-			case SPRITE_SLOT_TB_PRESSED:
-				return tb->get_texture_pressed();
-			case SPRITE_SLOT_TB_HOVER:
-				return tb->get_texture_hover();
-			case SPRITE_SLOT_TB_DISABLED:
-				return tb->get_texture_disabled();
-			case SPRITE_SLOT_TB_FOCUSED:
-				return tb->get_texture_focused();
-			default:
-				return Ref<Texture2D>();
-		}
-	}
-	if (Sprite2D *s2 = Object::cast_to<Sprite2D>(p_node)) {
-		return s2->get_texture();
-	}
-	if (TextureRect *tr = Object::cast_to<TextureRect>(p_node)) {
-		return tr->get_texture();
-	}
-#ifndef _3D_DISABLED
-	if (Sprite3D *s3 = Object::cast_to<Sprite3D>(p_node)) {
-		return s3->get_texture();
-	}
-#endif
-	return Ref<Texture2D>();
-}
-
-void set_sprite_texture(Node *p_node, int p_slot, const Ref<Texture2D> &p_replacement) {
-	if (TextureButton *tb = Object::cast_to<TextureButton>(p_node)) {
-		switch (p_slot) {
-			case SPRITE_SLOT_TB_NORMAL:
-				tb->set_texture_normal(p_replacement);
-				break;
-			case SPRITE_SLOT_TB_PRESSED:
-				tb->set_texture_pressed(p_replacement);
-				break;
-			case SPRITE_SLOT_TB_HOVER:
-				tb->set_texture_hover(p_replacement);
-				break;
-			case SPRITE_SLOT_TB_DISABLED:
-				tb->set_texture_disabled(p_replacement);
-				break;
-			case SPRITE_SLOT_TB_FOCUSED:
-				tb->set_texture_focused(p_replacement);
-				break;
-			default:
-				break;
-		}
-		return;
-	}
-	if (Sprite2D *s2 = Object::cast_to<Sprite2D>(p_node)) {
-		s2->set_texture(p_replacement);
-	} else if (TextureRect *tr = Object::cast_to<TextureRect>(p_node)) {
-		tr->set_texture(p_replacement);
-	}
-#ifndef _3D_DISABLED
-	else if (Sprite3D *s3 = Object::cast_to<Sprite3D>(p_node)) {
-		s3->set_texture(p_replacement);
-	}
-#endif
-}
-
-bool texture_is_proxy_or_unsupported(const Texture2D *p_tex) {
-	if (!p_tex) {
-		return true;
-	}
-	if (Object::cast_to<AtlasTexture>(p_tex) != nullptr || Object::cast_to<PlaceholderTexture2D>(p_tex) != nullptr) {
-		return true;
-	}
-	const String cls = p_tex->get_class();
-	return cls == "ViewportTexture" || cls == "ExternalTexture" || cls == "CameraTexture";
-}
-
-bool apply_image_to_texture(
-		const Ref<Texture2D> &p_tex,
-		const Ref<Image> &p_src_img,
-		const String &p_res_path,
-		Ref<ImageTexture> &r_shared_fresh_tex,
-		bool &r_needs_ref_swap,
-		String &r_err) {
-	r_needs_ref_swap = false;
-	if (p_tex.is_null() || p_src_img.is_null() || p_src_img->is_empty()) {
-		r_err = "null or empty decoded image";
-		return false;
-	}
-	if (texture_is_proxy_or_unsupported(p_tex.ptr())) {
-		r_err = vformat("unsupported/proxy texture class '%s' for in-place reload", p_tex->get_class());
+// Changes the contents and keeps the object, so that everything that uses the texture shows the new image.
+bool apply_image_to_texture(const Ref<Texture2D> &p_tex, const Ref<Image> &p_src_img, const String &p_res_path, String &r_err) {
+	ImageTexture *image_texture = Object::cast_to<ImageTexture>(p_tex.ptr());
+	CompressedTexture2D *imported_texture = Object::cast_to<CompressedTexture2D>(p_tex.ptr());
+	if (!image_texture && !imported_texture) {
+		r_err = vformat("the contents of a %s can't be replaced", p_tex->get_class());
 		return false;
 	}
 	Ref<Image> img = p_src_img->duplicate();
@@ -831,56 +697,15 @@ bool apply_image_to_texture(
 		r_err = "failed duplicating decoded image";
 		return false;
 	}
-	if (ImageTexture *it = Object::cast_to<ImageTexture>(p_tex.ptr())) {
-		if (it->get_image().is_valid() && it->get_image()->has_mipmaps() && !img->has_mipmaps() && !img->is_compressed()) {
-			img->generate_mipmaps();
-		}
-		it->set_image(img);
-		it->set_meta(META_RELOAD_SRC, p_res_path);
-		return true;
-	}
-	// Only call texture_replace on non-proxy CompressedTexture2D with matching dimensions/format/mipmaps.
-	// When metadata differs, swap references to a fresh ImageTexture (keeping CPU width/height/format accurate).
-	const bool is_ctex = Object::cast_to<CompressedTexture2D>(p_tex.ptr()) != nullptr;
-	const bool want_mips = p_tex->has_mipmaps();
-	if (want_mips && !img->has_mipmaps() && !img->is_compressed()) {
+	if (p_tex->has_mipmaps() && !img->has_mipmaps() && !img->is_compressed()) {
 		img->generate_mipmaps();
 	}
-	// Only use texture_replace when CompressedTexture2D format cannot carry an alpha cache
-	// (CompressedTexture2D::has_alpha() is hardcoded false!) and matches dims/format/mipmaps.
-	const bool img_has_alpha = (img->detect_alpha() != Image::ALPHA_NONE);
-	const bool meta_matches = is_ctex &&
-			!format_can_have_alpha(p_tex->get_format()) &&
-			!img_has_alpha &&
-			p_tex->get_width() == img->get_width() &&
-			p_tex->get_height() == img->get_height() &&
-			p_tex->get_format() == img->get_format() &&
-			p_tex->has_mipmaps() == img->has_mipmaps();
-	if (meta_matches) {
-		const RID old_rid = p_tex->get_rid();
-		RenderingServer *rs = RenderingServer::get_singleton();
-		if (rs && old_rid.is_valid()) {
-			const RID new_rid = rs->texture_2d_create(img);
-			if (!new_rid.is_valid()) {
-				r_err = "texture_2d_create failed";
-				return false;
-			}
-			rs->texture_replace(old_rid, new_rid);
-			p_tex->emit_changed();
-			return true;
-		}
+	if (image_texture) {
+		image_texture->set_image(img);
+		image_texture->set_meta(META_RELOAD_SRC, p_res_path);
+	} else {
+		imported_texture->replace_image(img);
 	}
-	if (r_shared_fresh_tex.is_null()) {
-		r_shared_fresh_tex = ImageTexture::create_from_image(img);
-		if (r_shared_fresh_tex.is_null()) {
-			r_err = "ImageTexture::create_from_image failed";
-			return false;
-		}
-		// Defer set_path(p_res_path, true) until AFTER all material/sprite swaps complete so
-		// clearing ctex->path_cache cannot break tex_matches_res_path() during reference collection.
-		r_shared_fresh_tex->set_meta(META_RELOAD_SRC, p_res_path);
-	}
-	r_needs_ref_swap = true;
 	return true;
 }
 
@@ -940,9 +765,14 @@ bool node_has_authored_state_recursive(const Node *p_node, const Node *p_inst_ro
 	if (p_node == p_inst_root && p_old_owner && p_old_owner->is_editable_instance(p_inst_root)) {
 		return true;
 	}
-	if (Object::cast_to<CollisionObject3D>(p_node) != nullptr) {
+	if (Object::cast_to<CollisionObject3D>(p_node) != nullptr || Object::cast_to<OccluderInstance3D>(p_node) != nullptr) {
 		return true;
 	}
+#ifndef NAVIGATION_3D_DISABLED
+	if (Object::cast_to<NavigationRegion3D>(p_node) != nullptr) {
+		return true;
+	}
+#endif
 	const String nm = String(p_node->get_name());
 	if (nm.ends_with("-col") || nm.ends_with("-colonly") || nm.ends_with("-convcol") || nm.ends_with("-convcolonly")) {
 		return true;
@@ -1018,6 +848,22 @@ void collect_gltf_instance_ids(Node *p_node, const String &p_res_path, Vector<Ob
 	}
 }
 
+// The importer reads the end of a node's name as an order, such as "-col" for a collision shape, and takes it off the name.
+String name_without_order(const String &p_name) {
+	static const char *orders[] = { "noimp", "occ", "occonly", "navmesh", "col", "colonly", "convcol", "convcolonly", "rigid", "vehicle", "wheel" };
+	String name = p_name;
+	while (!name.is_empty() && (is_digit(name[name.length() - 1]) || name[name.length() - 1] <= 32 || name[name.length() - 1] == '_')) {
+		name = name.left(-1);
+	}
+	for (const char *order : orders) {
+		const int start = name.length() - int(strlen(order)) - 1;
+		if (start >= 0 && name.to_lower().ends_with(order) && (name[start] == '-' || name[start] == '_' || name[start] == '$')) {
+			return name.left(start) + p_name.substr(name.length());
+		}
+	}
+	return p_name;
+}
+
 void collect_meshes_index(
 		Node *p_root,
 		Node *p_node,
@@ -1041,6 +887,19 @@ void collect_meshes_index(
 			r_name_counts[nm] = r_name_counts.has(nm) ? (r_name_counts[nm] + 1) : 1;
 			r_by_name[nm] = m;
 			r_all.push_back(m);
+			// An imported instance has the names without the orders.
+			PackedStringArray plain_path = rel.split("/");
+			for (String &part : plain_path) {
+				part = name_without_order(part);
+			}
+			const String plain_rel = String("/").join(plain_path);
+			if (plain_rel != rel && !r_by_rel.has(plain_rel)) {
+				r_by_rel[plain_rel] = m;
+			}
+			if (const String plain_name = name_without_order(nm); plain_name != nm) {
+				r_name_counts[plain_name] = r_name_counts.has(plain_name) ? (r_name_counts[plain_name] + 1) : 1;
+				r_by_name[plain_name] = m;
+			}
 		}
 	}
 	for (int i = 0; i < p_node->get_child_count(); i++) {
@@ -1113,6 +972,244 @@ void plan_child_mesh_swaps(
 		plan_child_mesh_swaps(p_root, p_node->get_child(c), p_res_path, p_by_rel, p_by_name, p_name_counts, r_plan, r_total_refs);
 	}
 }
+
+// What an instance keeps from its last import when it only gets new meshes, places and nodes.
+#ifdef MODULE_GLTF_ENABLED
+// Why a model can't be taken from its file alone, because the import changes it in a way that a reload would drop. Empty if it can.
+String get_import_only_change(const String &p_res_path) {
+	Ref<ConfigFile> settings;
+	settings.instantiate();
+	if (settings->load(p_res_path + ".import") != OK) {
+		return String();
+	}
+	if (bool(settings->get_value("params", "nodes/apply_root_scale", true)) && !Math::is_equal_approx(double(settings->get_value("params", "nodes/root_scale", 1.0)), 1.0)) {
+		return "the import scales this model, so its meshes would come in the wrong size";
+	}
+	const String script = settings->get_value("params", "import_script/path", "");
+	if (!script.is_empty()) {
+		return vformat("the import runs %s on this model, and a reload doesn't", script);
+	}
+	const Dictionary subresources = settings->get_value("params", "_subresources", Dictionary());
+	const Dictionary materials = subresources.get("materials", Dictionary());
+	for (const KeyValue<Variant, Variant> &material : materials) {
+		if (bool(Dictionary(material.value).get("use_external/enabled", false))) {
+			return vformat("the import takes the material \"%s\" from a file of its own, and a reload would take the model's", material.key);
+		}
+	}
+	const Dictionary nodes = subresources.get("nodes", Dictionary());
+	for (const KeyValue<Variant, Variant> &node : nodes) {
+		if (bool(Dictionary(node.value).get("import/skip_import", false))) {
+			return vformat("the import leaves out \"%s\", and a reload would bring it back", String(node.key).trim_prefix("PATH:"));
+		}
+	}
+	return String();
+}
+#endif
+
+void collect_kept_parts(const Node *p_root, const Node *p_node, Array &r_parts) {
+	const char *part = nullptr;
+	if (p_node != p_root && p_node->get_owner() != p_root) {
+		// The scene or the game added it. It isn't from the file.
+	} else if (Object::cast_to<CollisionObject3D>(p_node)) {
+		part = "collision shapes";
+	} else if (Object::cast_to<AnimationPlayer>(p_node)) {
+		part = "animations";
+	} else if (Object::cast_to<Skeleton3D>(p_node)) {
+		part = "skeletons";
+	} else if (Object::cast_to<OccluderInstance3D>(p_node)) {
+		part = "occluders";
+#ifndef NAVIGATION_3D_DISABLED
+	} else if (Object::cast_to<NavigationRegion3D>(p_node)) {
+		part = "navigation meshes";
+#endif
+	}
+	if (part && !r_parts.has(part)) {
+		r_parts.push_back(part);
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		collect_kept_parts(p_root, p_node->get_child(i), r_parts);
+	}
+}
+
+// Whether the scene in this file is an inherited scene of the model.
+bool scene_inherits(const String &p_scene_path, const String &p_res_path) {
+	const Ref<PackedScene> scene = p_scene_path.is_empty() ? Ref<PackedScene>() : Ref<PackedScene>(ResourceLoader::load(p_scene_path, "PackedScene"));
+	Ref<SceneState> state = scene.is_valid() ? scene->get_state()->get_base_scene_state() : Ref<SceneState>();
+	while (state.is_valid() && state->get_path() != p_res_path) {
+		state = state->get_base_scene_state();
+	}
+	return state.is_valid();
+}
+
+// Brings new nodes and moved nodes of a model file into an instance that the scene has changed, so it can't be replaced as a whole.
+// Whatever the running scene has moved, removed or renamed stays, and the answer says so.
+class InstanceUpdate {
+	struct Addition {
+		ObjectID parent;
+		Node *model = nullptr;
+	};
+
+	Node *instance = nullptr;
+	HashMap<String, Transform3D> old_places; // As the file had them when the running scene was made, or at the last reload.
+	Dictionary new_places;
+	HashSet<String> known_names;
+	HashSet<Ref<Mesh>> matched_meshes;
+	Vector<Pair<ObjectID, Transform3D>> moves;
+	Vector<Addition> additions;
+
+	void note(const String &p_place, const String &p_reason) {
+		Dictionary entry;
+		entry["node"] = p_place;
+		entry["reason"] = p_reason;
+		not_applied.push_back(entry);
+	}
+
+	void collect_names(const Node *p_node) {
+		known_names.insert(p_node->get_name());
+		for (int i = 0; i < p_node->get_child_count(); i++) {
+			collect_names(p_node->get_child(i));
+		}
+	}
+
+	bool has_matched_mesh(const Node *p_model) const {
+		const MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(p_model);
+		if (mi && matched_meshes.has(mi->get_mesh())) {
+			return true;
+		}
+		for (int i = 0; i < p_model->get_child_count(); i++) {
+			if (has_matched_mesh(p_model->get_child(i))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static void remember_places(const Node *p_model, const String &p_place, Dictionary &r_places) {
+		const Node3D *model_3d = Object::cast_to<Node3D>(p_model);
+		r_places[p_place] = model_3d ? model_3d->get_transform() : Transform3D();
+		for (int i = 0; i < p_model->get_child_count(); i++) {
+			remember_places(p_model->get_child(i), p_place.path_join(p_model->get_child(i)->get_name()), r_places);
+		}
+	}
+
+	void compare(Node *p_model_parent, Node *p_live_parent, const String &p_parent_place) {
+		for (int i = 0; i < p_model_parent->get_child_count(); i++) {
+			Node *model = p_model_parent->get_child(i);
+			const String name = model->get_name();
+			const String plain_name = name_without_order(name);
+			Node *live = p_live_parent->get_node_or_null(name);
+			if (!live) {
+				live = p_live_parent->get_node_or_null(plain_name);
+			}
+			const String place = p_parent_place.path_join(live ? String(live->get_name()) : name);
+			if (!live) {
+				remember_places(model, place, new_places);
+				if (old_places.has(place)) {
+					note(place, "the running scene doesn't have this node any more");
+				} else if (name != plain_name) {
+					note(place, "new, but the end of its name is an order for the importer, so it needs an import and a restart");
+				} else if (known_names.has(name) || has_matched_mesh(model)) {
+					note(place, "new in this place, but the running scene has it or its mesh in another place");
+				} else {
+					additions.push_back({ p_live_parent->get_instance_id(), model });
+				}
+				continue;
+			}
+			const Node3D *model_3d = Object::cast_to<Node3D>(model);
+			const Node3D *live_3d = Object::cast_to<Node3D>(live);
+			new_places[place] = model_3d ? model_3d->get_transform() : Transform3D();
+			if (model_3d && live_3d && !live_3d->get_transform().is_equal_approx(model_3d->get_transform())) {
+				const Transform3D *old_place = old_places.getptr(place);
+				if (old_place && live_3d->get_transform().is_equal_approx(*old_place)) {
+					moves.push_back(Pair<ObjectID, Transform3D>(live->get_instance_id(), model_3d->get_transform()));
+				} else if (!old_place || !old_place->is_equal_approx(model_3d->get_transform())) {
+					note(place, "moved in the file, but the running scene has moved it too");
+				}
+			}
+			compare(model, live, place);
+		}
+	}
+
+	static void set_owner_recursive(Node *p_node, Node *p_owner) {
+		p_node->set_owner(p_owner);
+		for (int i = 0; i < p_node->get_child_count(); i++) {
+			set_owner_recursive(p_node->get_child(i), p_owner);
+		}
+	}
+
+public:
+	Array not_applied;
+
+	// A replacement can gain a group or an override and need an in-place update next time.
+	// Record the file's part transforms before any enter-tree callbacks can move them.
+	static void remember_replacement(Node *p_instance) {
+		Dictionary places;
+		for (int i = 0; i < p_instance->get_child_count(); i++) {
+			const Node *child = p_instance->get_child(i);
+			remember_places(child, child->get_name(), places);
+		}
+		p_instance->set_meta(META_RELOAD_PLACES, places);
+	}
+
+	InstanceUpdate(const String &p_res_path, Node *p_instance, Node *p_model, const Vector<Pair<ObjectID, Ref<Mesh>>> &p_swaps) {
+		instance = p_instance;
+		if (p_instance->has_meta(META_RELOAD_PLACES)) {
+			const Dictionary places = p_instance->get_meta(META_RELOAD_PLACES);
+			for (const KeyValue<Variant, Variant> &E : places) {
+				old_places[E.key] = E.value;
+			}
+		} else if (ResourceLoader::exists(p_res_path, "PackedScene")) {
+			const Ref<PackedScene> scene = ResourceLoader::load(p_res_path, "PackedScene");
+			const Ref<SceneState> state = scene.is_valid() ? scene->get_state() : Ref<SceneState>();
+			for (int i = 0; state.is_valid() && i < state->get_node_count(); i++) {
+				Transform3D place;
+				for (int j = 0; j < state->get_node_property_count(i); j++) {
+					if (state->get_node_property_name(i, j) == SNAME("transform")) {
+						place = state->get_node_property_value(i, j);
+					}
+				}
+				old_places[String(state->get_node_path(i)).trim_prefix("./")] = place;
+			}
+		}
+		collect_names(p_instance);
+		for (const Pair<ObjectID, Ref<Mesh>> &swap : p_swaps) {
+			matched_meshes.insert(swap.second);
+		}
+		compare(p_model, p_instance, "");
+	}
+
+	// Returns how many nodes it moved or added. Every step may run code of the game, so each node is looked up again.
+	int apply() {
+		const ObjectID instance_id = instance->get_instance_id();
+		int updated = 0;
+		if (!new_places.is_empty()) {
+			instance->set_meta(META_RELOAD_PLACES, new_places);
+		}
+		for (const Pair<ObjectID, Transform3D> &move : moves) {
+			if (Node3D *live = ObjectDB::get_instance<Node3D>(move.first)) {
+				live->set_transform(move.second);
+				live->reset_physics_interpolation();
+				updated++;
+			}
+		}
+		for (const Addition &addition : additions) {
+			Node *parent = ObjectDB::get_instance<Node>(addition.parent);
+			Node *added = parent ? addition.model->duplicate() : nullptr;
+			if (!added) {
+				continue;
+			}
+			const ObjectID added_id = added->get_instance_id();
+			parent->add_child(added, true);
+			added = ObjectDB::get_instance<Node>(added_id);
+			Node *owner = ObjectDB::get_instance<Node>(instance_id);
+			if (added && owner && owner->is_ancestor_of(added)) {
+				set_owner_recursive(added, owner);
+				updated++;
+			}
+		}
+		return updated;
+	}
+};
 #endif
 
 } // namespace
@@ -1196,7 +1293,12 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 	uint64_t shader_error_gap = 0;
 
 	Array reloaded;
+	Array unused;
 	Array failed;
+	Array not_applied;
+	int not_applied_count = 0;
+	Array kept;
+	int kept_count = 0;
 	Array shader_errors;
 	int updated_nodes = 0;
 	int updated_resources = 0;
@@ -1208,6 +1310,18 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 		fd["path"] = p_path;
 		fd["error"] = p_msg;
 		failed.push_back(fd);
+	};
+
+	// A path only counts as reloaded if something in the running game took it.
+	auto push_outcome = [&](const String &p_path, int p_updated_before, const char *p_unused_reason) {
+		if (updated_nodes + updated_resources > p_updated_before) {
+			reloaded.push_back(p_path);
+		} else if (p_unused_reason) {
+			Dictionary ud;
+			ud["path"] = p_path;
+			ud["reason"] = p_unused_reason;
+			unused.push_back(ud);
+		}
 	};
 
 	auto push_shader_error = [&](const String &p_path, const String &p_file, int p_line, const String &p_msg) {
@@ -1247,6 +1361,7 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 			continue;
 		}
 		const String ext = res_path.get_extension().to_lower();
+		const int updated_before = updated_nodes + updated_resources;
 
 		if (ext == "gdshader" || ext == "gdshaderinc") {
 			const bool is_inc = (ext == "gdshaderinc");
@@ -1380,7 +1495,7 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 					}
 				}
 			}
-			reloaded.push_back(res_path);
+			push_outcome(res_path, updated_before, is_inc ? "no loaded shader includes it" : "no loaded shader comes from this file");
 			continue;
 		}
 
@@ -1413,180 +1528,22 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 				continue;
 			}
 
-			HashSet<ObjectID> updated_tex_ids;
-			HashSet<ObjectID> swapped_tex_ids;
-			Ref<ImageTexture> shared_fresh;
-			String tex_err;
 			bool any_tex_err = false;
-
-			auto handle_tex_failure = [&](const String &p_msg) {
-				push_failure(res_path, p_msg.is_empty() ? "texture reload failed" : p_msg);
-				any_tex_err = true;
-			};
-
-			// Collect sprite/node refs BEFORE any set_path(..., true) takeover so path_cache stays intact.
-			Vector<ObjectID> sprite_node_ids;
-			Vector<int> sprite_slots;
-			Vector<Ref<Texture2D>> sprite_textures;
-			if (cur_scene) {
-				collect_sprite_textures_in_scene(cur_scene, res_path, sprite_node_ids, sprite_slots, sprite_textures);
-			}
-
-			Ref<Resource> cached = ResourceCache::get_ref(res_path);
-			if (Texture2D *ctex = Object::cast_to<Texture2D>(cached.ptr())) {
-				bool need_swap = false;
-				if (apply_image_to_texture(Ref<Texture2D>(ctex), img, res_path, shared_fresh, need_swap, tex_err)) {
-					const ObjectID cid = ctex->get_instance_id();
-					updated_tex_ids.insert(cid);
-					if (need_swap) {
-						swapped_tex_ids.insert(cid);
-					}
+			for (const Ref<Texture2D> &texture : find_textures(res_path)) {
+				String tex_err;
+				if (apply_image_to_texture(texture, img, res_path, tex_err)) {
 					updated_resources++;
 					mutated_scene = true;
 				} else {
-					handle_tex_failure(tex_err);
-					continue;
+					push_failure(res_path, tex_err);
+					any_tex_err = true;
 				}
-			}
-			for (const ObjectID mid : scene_mat_ids) {
-				Object *mo = ObjectDB::get_instance(mid);
-				if (Ref<BaseMaterial3D> bm(Object::cast_to<BaseMaterial3D>(mo)); bm.is_valid()) {
-					for (int slot = 0; slot < BaseMaterial3D::TEXTURE_MAX; slot++) {
-						const BaseMaterial3D::TextureParam tp = static_cast<BaseMaterial3D::TextureParam>(slot);
-						Ref<Texture2D> t = bm->get_texture(tp);
-						if (t.is_null() || !tex_matches_res_path(t.ptr(), res_path)) {
-							continue;
-						}
-						const ObjectID tid = t->get_instance_id();
-						if (updated_tex_ids.has(tid)) {
-							if (swapped_tex_ids.has(tid) && shared_fresh.is_valid()) {
-								bm->set_texture(tp, shared_fresh);
-							}
-							continue;
-						}
-						bool need_swap = false;
-						String local_err;
-						if (apply_image_to_texture(t, img, res_path, shared_fresh, need_swap, local_err)) {
-							updated_tex_ids.insert(tid);
-							updated_resources++;
-							mutated_scene = true;
-							if (need_swap && shared_fresh.is_valid()) {
-								swapped_tex_ids.insert(tid);
-								bm->set_texture(tp, shared_fresh);
-							}
-						} else {
-							handle_tex_failure(local_err);
-						}
-					}
-				} else if (Ref<ShaderMaterial> sm(Object::cast_to<ShaderMaterial>(mo)); sm.is_valid()) {
-					Ref<Shader> sm_shader = sm->get_shader();
-					if (sm_shader.is_valid()) {
-						List<PropertyInfo> ulist;
-						sm_shader->get_shader_uniform_list(&ulist, false);
-						for (const PropertyInfo &pi : ulist) {
-							const Variant pv = sm->get_shader_parameter(pi.name);
-							if (pv.get_type() == Variant::OBJECT) {
-								if (Texture2D *st = Object::cast_to<Texture2D>(Object::cast_to<Object>(pv))) {
-									if (!tex_matches_res_path(st, res_path)) {
-										continue;
-									}
-									const ObjectID sid = st->get_instance_id();
-									if (updated_tex_ids.has(sid)) {
-										if (swapped_tex_ids.has(sid) && shared_fresh.is_valid()) {
-											sm->set_shader_parameter(pi.name, shared_fresh);
-										}
-										continue;
-									}
-									bool need_swap = false;
-									String local_err;
-									if (apply_image_to_texture(Ref<Texture2D>(st), img, res_path, shared_fresh, need_swap, local_err)) {
-										updated_tex_ids.insert(sid);
-										updated_resources++;
-										mutated_scene = true;
-										if (need_swap && shared_fresh.is_valid()) {
-											swapped_tex_ids.insert(sid);
-											sm->set_shader_parameter(pi.name, shared_fresh);
-										}
-									} else {
-										handle_tex_failure(local_err);
-									}
-								}
-							}
-						}
-						List<StringName> def_names;
-						sm_shader->get_default_texture_parameter_list(&def_names);
-						for (const StringName &dn : def_names) {
-							Ref<Texture> dt = sm_shader->get_default_texture_parameter(dn);
-							if (Texture2D *t2 = Object::cast_to<Texture2D>(dt.ptr())) {
-								if (!tex_matches_res_path(t2, res_path)) {
-									continue;
-								}
-								const ObjectID t2id = t2->get_instance_id();
-								if (updated_tex_ids.has(t2id)) {
-									if (swapped_tex_ids.has(t2id) && shared_fresh.is_valid()) {
-										sm_shader->set_default_texture_parameter(dn, shared_fresh);
-									}
-									continue;
-								}
-								bool need_swap = false;
-								String local_err;
-								if (apply_image_to_texture(Ref<Texture2D>(t2), img, res_path, shared_fresh, need_swap, local_err)) {
-									updated_tex_ids.insert(t2id);
-									updated_resources++;
-									mutated_scene = true;
-									if (need_swap && shared_fresh.is_valid()) {
-										swapped_tex_ids.insert(t2id);
-										sm_shader->set_default_texture_parameter(dn, shared_fresh);
-									}
-								} else {
-									handle_tex_failure(local_err);
-								}
-							}
-						}
-					}
-				}
-			}
-			// Handle Sprite2D/TextureRect/Sprite3D/TextureButton per-texture (never overwrite in-place ImageTexture).
-			for (int si = 0; si < sprite_node_ids.size(); si++) {
-				const int sslot = sprite_slots[si];
-				Ref<Texture2D> st = sprite_textures[si];
-				const ObjectID stid = st->get_instance_id();
-				if (updated_tex_ids.has(stid)) {
-					if (swapped_tex_ids.has(stid) && shared_fresh.is_valid()) {
-						if (Node *sn = Object::cast_to<Node>(ObjectDB::get_instance(sprite_node_ids[si])); sn && sn->is_inside_tree() && get_sprite_texture(sn, sslot) == st) {
-							set_sprite_texture(sn, sslot, shared_fresh);
-							mats_dirty = true;
-						}
-					}
-					continue;
-				}
-				bool need_swap = false;
-				String local_err;
-				if (apply_image_to_texture(st, img, res_path, shared_fresh, need_swap, local_err)) {
-					updated_tex_ids.insert(stid);
-					updated_resources++;
-					mutated_scene = true;
-					mats_dirty = true;
-					if (need_swap && shared_fresh.is_valid()) {
-						swapped_tex_ids.insert(stid);
-						// Re-resolve sn AFTER apply_image_to_texture() (script-virtual has_mipmaps() may mutate scene).
-						if (Node *sn = Object::cast_to<Node>(ObjectDB::get_instance(sprite_node_ids[si])); sn && sn->is_inside_tree() && get_sprite_texture(sn, sslot) == st) {
-							set_sprite_texture(sn, sslot, shared_fresh);
-						}
-					}
-				} else {
-					handle_tex_failure(local_err);
-				}
-			}
-			// Now safe to transfer ResourceCache ownership to shared_fresh (all swapped refs already updated).
-			if (!swapped_tex_ids.is_empty() && shared_fresh.is_valid()) {
-				shared_fresh->set_path(res_path, true);
 			}
 			if (mutated_scene) {
 				mats_dirty = true;
 			}
 			if (!any_tex_err) {
-				reloaded.push_back(res_path);
+				push_outcome(res_path, updated_before, "no loaded texture comes from this file; a later load still brings the last import");
 			}
 			continue;
 		}
@@ -1603,6 +1560,11 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 			}
 			if (!validate_gltf_or_glb_uris(journal, res_path, gltf_bytes, err)) {
 				push_failure(res_path, err);
+				continue;
+			}
+			const String import_only = get_import_only_change(res_path);
+			if (!import_only.is_empty()) {
+				push_failure(res_path, import_only + ". Import it and start the game again");
 				continue;
 			}
 			PackedByteArray pba;
@@ -1643,6 +1605,8 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 			bool proto_consumed = false;
 			bool inst_error = false;
 			bool glb_mutated = false;
+			bool used = false;
+			const int told_before = not_applied_count + kept_count;
 			HashSet<ObjectID> replaced_inst_roots;
 			if (cur_scene) {
 				Vector<ObjectID> inst_ids;
@@ -1658,6 +1622,7 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 					auto apply_in_place_swaps = [&](Node *p_target, bool p_has_authored) {
 						Vector<Pair<ObjectID, Ref<Mesh>>> plan;
 						int total_refs = 0;
+						const ObjectID target_id = p_target->get_instance_id();
 						plan_child_mesh_swaps(p_target, p_target, res_path, meshes_by_rel, meshes_by_name, name_counts, plan, total_refs);
 						replaced_inst_roots.insert(old_id);
 						if (plan.size() < total_refs || (p_has_authored && total_refs == 0 && !all_meshes.is_empty())) {
@@ -1682,6 +1647,38 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 							mutated_scene = true;
 							glb_mutated = true;
 							mats_dirty = true;
+						}
+						Node *live_target = ObjectDB::get_instance<Node>(target_id);
+						Array kept_parts;
+						if (live_target) {
+							collect_kept_parts(live_target, live_target, kept_parts);
+						}
+						if (!kept_parts.is_empty()) {
+							kept_count++;
+							if (kept.size() < MAX_NOT_APPLIED) {
+								Dictionary named;
+								named["path"] = res_path;
+								named["node"] = live_target->get_name();
+								named["parts"] = kept_parts;
+								kept.push_back(named);
+							}
+						}
+						if (live_target && !proto_consumed) {
+							InstanceUpdate update(res_path, live_target, proto, plan);
+							if (const int changed = update.apply(); changed > 0) {
+								updated_nodes += changed;
+								mutated_scene = true;
+								glb_mutated = true;
+								mats_dirty = true;
+							}
+							for (const Variant &entry : update.not_applied) {
+								if (not_applied.size() < MAX_NOT_APPLIED) {
+									Dictionary named = entry;
+									named["path"] = res_path;
+									not_applied.push_back(named);
+								}
+								not_applied_count++;
+							}
 						}
 						sync_scene_cache();
 					};
@@ -1766,6 +1763,8 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 					for (const StringName &mk : meta_keys) {
 						fresh->set_meta(mk, old_node->get_meta(mk));
 					}
+					InstanceUpdate::remember_replacement(fresh);
+					journal->get_scene_edits().replaced(cur_scene, old_node, fresh);
 					auto rollback_or_delete_old = [&]() {
 						Node *p_now = Object::cast_to<Node>(ObjectDB::get_instance(parent_id));
 						Node *o_now = Object::cast_to<Node>(ObjectDB::get_instance(old_id));
@@ -1888,6 +1887,8 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 				if (cur_scene) {
 					Vector<ObjectID> direct_ids;
 					collect_mesh_instance_ids_referencing(cur_scene, res_path, direct_ids);
+					used = !direct_ids.is_empty();
+					HashSet<ObjectID> owners;
 					for (const ObjectID mid : direct_ids) {
 						MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(ObjectDB::get_instance(mid));
 						if (!mi || !mi->is_inside_tree()) {
@@ -1902,6 +1903,9 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 						}
 						if (inside_handled) {
 							continue;
+						}
+						if (const Node *owner = mi->get_owner()) {
+							owners.insert(owner->get_instance_id());
 						}
 						Ref<Mesh> cur_m = mi->get_mesh();
 						Ref<Mesh> replacement;
@@ -1929,8 +1933,45 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 							glb_mutated = true;
 							mats_dirty = true;
 							sync_scene_cache();
+						} else {
+							if (not_applied.size() < MAX_NOT_APPLIED) {
+								Dictionary named;
+								named["path"] = res_path;
+								named["node"] = mi->get_name();
+								named["reason"] = name_counts.has(String(mi->get_name())) ? "its mesh comes from this file, but several meshes there have its name" : "its mesh comes from this file, but no mesh there has its name any more";
+								not_applied.push_back(named);
+							}
+							not_applied_count++;
 						}
 					}
+					// An inherited scene only got the meshes. Everything else of it stays as it was imported.
+					HashMap<String, bool> inherits; // Per scene file.
+					Array parts;
+					for (const ObjectID &id : owners) {
+						const Node *owner = ObjectDB::get_instance<Node>(id);
+						const String scene_path = owner ? owner->get_scene_file_path() : String();
+						if (!inherits.has(scene_path)) {
+							inherits[scene_path] = scene_inherits(scene_path, res_path);
+						}
+						if (!inherits[scene_path] || kept_count++ >= MAX_NOT_APPLIED) {
+							continue;
+						}
+						Dictionary named;
+						named["path"] = res_path;
+						named["node"] = owner->get_name();
+						if (parts.is_empty()) {
+							const Ref<PackedScene> model = ResourceLoader::load(res_path, "PackedScene");
+							if (Node *last_import = model.is_valid() ? model->instantiate() : nullptr) {
+								collect_kept_parts(last_import, last_import, parts);
+								memdelete(last_import);
+							}
+							parts.push_back("node places");
+							parts.push_back("node list");
+						}
+						named["parts"] = parts;
+						kept.push_back(named);
+					}
+					sync_scene_cache();
 				}
 			}
 			if (!proto_consumed) {
@@ -1940,7 +1981,12 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 				sync_scene_cache(true);
 			}
 			if (!inst_error) {
-				reloaded.push_back(res_path);
+				const char *reason = "no node of the current scene uses it; a later load or spawn still brings the last import";
+				if (used || !replaced_inst_roots.is_empty()) {
+					// If not_applied or kept_from_import names this path already, that is enough.
+					reason = not_applied_count + kept_count > told_before ? nullptr : "the current scene uses it, but none of its nodes had to change";
+				}
+				push_outcome(res_path, updated_before, reason);
 			}
 			continue;
 #endif
@@ -1977,7 +2023,9 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 		Vector<String> new_lines;
 		uint64_t next_seq = 0;
 		uint64_t dropped = 0;
-		ErrorPipe::tail_ring(seq_before, 64, new_lines, next_seq, dropped, false);
+		// The named rejection comes after a diagnostic for every compiled variant.
+		// Read the entire bounded ring, including the last records in a busy frame.
+		ErrorPipe::tail_ring(seq_before, 0, new_lines, next_seq, dropped, false);
 		uint64_t seq_head = 0;
 		uint64_t head_gap = 0;
 		Vector<String> head_dummy;
@@ -2068,6 +2116,18 @@ Dictionary AgentAssetReload::execute(AgentBridge *p_bridge, SceneTree *p_tree, c
 	const double elapsed_ms = double(OS::get_singleton()->get_ticks_usec() - start_usec) / 1000.0;
 	out["reloaded"] = reloaded;
 	out["failed"] = failed;
+	if (!unused.is_empty()) {
+		out["unused"] = unused;
+	}
+	if (not_applied_count > 0) {
+		out["not_applied"] = not_applied;
+		out["not_applied_count"] = not_applied_count;
+	}
+	if (!kept.is_empty()) {
+		out["kept_from_import"] = kept;
+		out["kept_from_import_count"] = kept_count;
+		out["kept_note"] = "these parts are as they were at the last import. If the file changes them, import it and start the game again";
+	}
 	out["shader_errors"] = shader_errors;
 	if (shader_errors_truncated) {
 		out["shader_errors_truncated"] = true;

@@ -89,8 +89,8 @@ public:
 	float radiance_border_size;
 	Size2 reflection_atlas_border_size;
 
-	float time;
-	float time_step;
+	float time = 0.0;
+	float time_step = 0.0;
 
 	virtual Transform3D get_cam_transform() const override;
 	virtual Projection get_cam_projection() const override;

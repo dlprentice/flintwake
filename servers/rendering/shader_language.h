@@ -1062,6 +1062,12 @@ private:
 		warnings.push_back(ShaderWarning(p_code, p_line, p_subject, p_extra_args));
 	}
 	void _check_warning_accums();
+
+	// Calls that give an invalid number for a negative value, and where they are. The nodes don't keep that.
+	HashMap<const OperatorNode *, FilePosition> negative_unsafe_calls;
+	bool _may_be_negative_at_edges(const Node *p_node, const HashSet<StringName> &p_names) const;
+	void _check_unclamped_calls(const Node *p_node, const HashSet<StringName> &p_names);
+	void _check_unclamped_block(const BlockNode *p_block, HashSet<StringName> &r_names);
 #endif // DEBUG_ENABLED
 
 	String code;

@@ -3464,6 +3464,12 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 
 		if (err == VK_ERROR_DEVICE_LOST) {
 			print_lost_device_info();
+#ifdef MACOS_ENABLED
+			if (Thread::is_main_thread()) // macOS allows windows only there.
+#endif
+			{
+				OS::get_singleton()->alert("The graphics card stopped responding, so this program has to close.\n\nIf it happens again, update the graphics driver.", GLOBAL_GET("application/config/name"));
+			}
 			CRASH_NOW_MSG("Vulkan device was lost. This could be due to a driver issue, a hardware issue, or the driver resetting itself because it was unresponsive for too long (TDR).");
 		}
 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't submit to Vulkan queue (VkResult error %d).", err));

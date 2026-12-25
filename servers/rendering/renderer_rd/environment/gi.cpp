@@ -31,7 +31,9 @@
 #include "gi.h"
 
 #include "core/config/project_settings.h"
+#include "core/io/marshalls.h"
 #include "core/math/geometry_3d.h"
+#include "core/object/callable_mp.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -398,6 +400,11 @@ void GI::sdfgi_reset() {
 	sdfgi_current_version++;
 }
 
+void GI::sdfgi_refresh(const AABB &p_region) {
+	sdfgi_refresh_regions[sdfgi_refresh_count % std_size(sdfgi_refresh_regions)] = p_region;
+	sdfgi_refresh_count++;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // SDFGI
 
@@ -423,10 +430,9 @@ void GI::SDFGI::create(RID p_env, const Vector3 &p_world_position, uint32_t p_re
 	static const float y_scale[3] = { 2.0, 1.5, 1.0 };
 	y_mult = y_scale[y_scale_mode];
 	version = gi->sdfgi_current_version;
+	refreshes_seen = gi->sdfgi_refresh_count;
 	cascades.resize(num_cascades);
 	probe_axis_count = SDFGI::PROBE_DIVISOR + 1;
-	solid_cell_ratio = gi->sdfgi_solid_cell_ratio;
-	solid_cell_count = uint32_t(float(cascade_size * cascade_size * cascade_size) * solid_cell_ratio);
 
 	float base_cell_size = min_cell_size;
 
@@ -473,7 +479,10 @@ void GI::SDFGI::create(RID p_env, const Vector3 &p_world_position, uint32_t p_re
 	RD::TextureFormat tf_occlusion = tf_sdf;
 	tf_occlusion.format = RD::DATA_FORMAT_R16_UINT;
 	tf_occlusion.shareable_formats.push_back(RD::DATA_FORMAT_R16_UINT);
-	tf_occlusion.shareable_formats.push_back(RD::DATA_FORMAT_R4G4B4A4_UNORM_PACK16);
+	// Not every card can read R4G4B4A4, and would find zeros, so no probe would see anything. All can read the one with red and blue swapped.
+	const bool can_read_rgba4 = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R4G4B4A4_UNORM_PACK16, RD::TEXTURE_USAGE_SAMPLING_BIT);
+	const RD::DataFormat occlusion_format = can_read_rgba4 ? RD::DATA_FORMAT_R4G4B4A4_UNORM_PACK16 : RD::DATA_FORMAT_B4G4R4A4_UNORM_PACK16;
+	tf_occlusion.shareable_formats.push_back(occlusion_format);
 	tf_occlusion.depth *= cascades.size(); //use depth for occlusion slices
 	tf_occlusion.width *= 2; //use width for the other half
 
@@ -542,7 +551,11 @@ void GI::SDFGI::create(RID p_env, const Vector3 &p_world_position, uint32_t p_re
 	occlusion_data = create_clear_texture(tf_occlusion, "SDFGI Occlusion Data");
 	{
 		RD::TextureView tv;
-		tv.format_override = RD::DATA_FORMAT_R4G4B4A4_UNORM_PACK16;
+		tv.format_override = occlusion_format;
+		if (!can_read_rgba4) {
+			tv.swizzle_r = RD::TEXTURE_SWIZZLE_B;
+			tv.swizzle_b = RD::TEXTURE_SWIZZLE_R;
+		}
 		occlusion_texture = RD::get_singleton()->texture_create_shared(tv, occlusion_data);
 	}
 
@@ -586,136 +599,9 @@ void GI::SDFGI::create(RID p_env, const Vector3 &p_world_position, uint32_t p_re
 
 		/* Buffers */
 
-		cascade.solid_cell_buffer = RD::get_singleton()->storage_buffer_create(sizeof(SDFGI::Cascade::SolidCell) * solid_cell_count);
 		cascade.solid_cell_dispatch_buffer_storage = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4, Vector<uint8_t>());
 		cascade.solid_cell_dispatch_buffer_call = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4, Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		cascade.lights_buffer = RD::get_singleton()->storage_buffer_create(sizeof(SDFGIShader::Light) * MAX(SDFGI::MAX_STATIC_LIGHTS, SDFGI::MAX_DYNAMIC_LIGHTS));
-		{
-			Vector<RD::Uniform> uniforms;
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 1;
-				u.append_id(render_sdf[(passes & 1) ? 1 : 0]); //if passes are even, we read from buffer 0, else we read from buffer 1
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 2;
-				u.append_id(render_albedo);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 3;
-				for (int j = 0; j < 8; j++) {
-					u.append_id(render_occlusion[j]);
-				}
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 4;
-				u.append_id(render_emission);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 5;
-				u.append_id(render_emission_aniso);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 6;
-				u.append_id(render_geom_facing);
-				uniforms.push_back(u);
-			}
-
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 7;
-				u.append_id(cascade.sdf_tex);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 8;
-				u.append_id(occlusion_data);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-				u.binding = 10;
-				u.append_id(cascade.solid_cell_dispatch_buffer_storage);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-				u.binding = 11;
-				u.append_id(cascade.solid_cell_buffer);
-				uniforms.push_back(u);
-			}
-
-			cascade.sdf_store_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.preprocess.version_get_shader(gi->sdfgi_shader.preprocess_shader, SDFGIShader::PRE_PROCESS_STORE), 0);
-		}
-
-		{
-			Vector<RD::Uniform> uniforms;
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 1;
-				u.append_id(render_albedo);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 2;
-				u.append_id(render_geom_facing);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 3;
-				u.append_id(render_emission);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-				u.binding = 4;
-				u.append_id(render_emission_aniso);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-				u.binding = 5;
-				u.append_id(cascade.solid_cell_dispatch_buffer_storage);
-				uniforms.push_back(u);
-			}
-			{
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-				u.binding = 6;
-				u.append_id(cascade.solid_cell_buffer);
-				uniforms.push_back(u);
-			}
-
-			cascade.scroll_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.preprocess.version_get_shader(gi->sdfgi_shader.preprocess_shader, SDFGIShader::PRE_PROCESS_SCROLL), 0);
-		}
 		{
 			Vector<RD::Uniform> uniforms;
 			{
@@ -739,102 +625,8 @@ void GI::SDFGI::create(RID p_env, const Vector3 &p_world_position, uint32_t p_re
 		}
 	}
 
-	//direct light
 	for (SDFGI::Cascade &cascade : cascades) {
-		Vector<RD::Uniform> uniforms;
-		{
-			RD::Uniform u;
-			u.binding = 1;
-			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-			for (uint32_t j = 0; j < SDFGI::MAX_CASCADES; j++) {
-				if (j < cascades.size()) {
-					u.append_id(cascades[j].sdf_tex);
-				} else {
-					u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE));
-				}
-			}
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 2;
-			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER;
-			u.append_id(material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED));
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 3;
-			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER;
-			u.append_id(material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED));
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 4;
-			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-			u.append_id(cascade.solid_cell_dispatch_buffer_storage);
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 5;
-			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-			u.append_id(cascade.solid_cell_buffer);
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 6;
-			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-			u.append_id(cascade.light_data);
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 7;
-			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-			u.append_id(cascade.light_aniso_0_tex);
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 8;
-			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
-			u.append_id(cascade.light_aniso_1_tex);
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 9;
-			u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
-			u.append_id(cascades_ubo);
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 10;
-			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-			u.append_id(cascade.lights_buffer);
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 11;
-			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-			u.append_id(lightprobe_texture);
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 12;
-			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-			u.append_id(occlusion_texture);
-			uniforms.push_back(u);
-		}
-
-		cascade.sdf_direct_light_static_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.direct_light.version_get_shader(gi->sdfgi_shader.direct_light_shader, SDFGIShader::DIRECT_LIGHT_MODE_STATIC), 0);
-		cascade.sdf_direct_light_dynamic_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.direct_light.version_get_shader(gi->sdfgi_shader.direct_light_shader, SDFGIShader::DIRECT_LIGHT_MODE_DYNAMIC), 0);
+		_create_solid_cells(cascade, SOLID_CELLS_AT_START);
 	}
 
 	//preprocess initialize uniform set
@@ -1131,6 +923,262 @@ void GI::SDFGI::create(RID p_env, const Vector3 &p_world_position, uint32_t p_re
 	reads_sky = RendererSceneRenderRD::get_singleton()->environment_get_sdfgi_read_sky_light(p_env);
 }
 
+// Makes the list of solid cells, or a larger one, and the uniform sets that use it. If there is no memory for it, the old list stays.
+bool GI::SDFGI::_create_solid_cells(SDFGI::Cascade &cascade, uint32_t p_count) {
+	RID buffer = RD::get_singleton()->storage_buffer_create(sizeof(SDFGI::Cascade::SolidCell) * p_count);
+	ERR_FAIL_COND_V_MSG(buffer.is_null(), false, "No memory for the solid cells of an SDFGI cascade.");
+	if (cascade.solid_cell_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(cascade.solid_cell_buffer); // Frees the uniform sets below, too.
+	}
+	cascade.solid_cell_buffer = buffer;
+	cascade.solid_cell_count = p_count;
+
+	// Nothing is in the new list yet.
+	uint32_t empty[4] = { 0, 0, 0, 0 };
+	RD::get_singleton()->buffer_update(cascade.solid_cell_dispatch_buffer_storage, 0, sizeof(empty), empty);
+
+	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	int passes = Math::nearest_shift(cascade_size) - 1;
+
+	{
+		Vector<RD::Uniform> uniforms;
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 1;
+			u.append_id(render_sdf[(passes & 1) ? 1 : 0]); //if passes are even, we read from buffer 0, else we read from buffer 1
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 2;
+			u.append_id(render_albedo);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 3;
+			for (int j = 0; j < 8; j++) {
+				u.append_id(render_occlusion[j]);
+			}
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 4;
+			u.append_id(render_emission);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 5;
+			u.append_id(render_emission_aniso);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 6;
+			u.append_id(render_geom_facing);
+			uniforms.push_back(u);
+		}
+
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 7;
+			u.append_id(cascade.sdf_tex);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 8;
+			u.append_id(occlusion_data);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.binding = 10;
+			u.append_id(cascade.solid_cell_dispatch_buffer_storage);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.binding = 11;
+			u.append_id(cascade.solid_cell_buffer);
+			uniforms.push_back(u);
+		}
+
+		cascade.sdf_store_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.preprocess.version_get_shader(gi->sdfgi_shader.preprocess_shader, SDFGIShader::PRE_PROCESS_STORE), 0);
+	}
+
+	{
+		Vector<RD::Uniform> uniforms;
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 1;
+			u.append_id(render_albedo);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 2;
+			u.append_id(render_geom_facing);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 3;
+			u.append_id(render_emission);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.binding = 4;
+			u.append_id(render_emission_aniso);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.binding = 5;
+			u.append_id(cascade.solid_cell_dispatch_buffer_storage);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.binding = 6;
+			u.append_id(cascade.solid_cell_buffer);
+			uniforms.push_back(u);
+		}
+
+		cascade.scroll_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.preprocess.version_get_shader(gi->sdfgi_shader.preprocess_shader, SDFGIShader::PRE_PROCESS_SCROLL), 0);
+	}
+
+	//direct light
+	{
+		Vector<RD::Uniform> uniforms;
+		{
+			RD::Uniform u;
+			u.binding = 1;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			for (uint32_t j = 0; j < SDFGI::MAX_CASCADES; j++) {
+				if (j < cascades.size()) {
+					u.append_id(cascades[j].sdf_tex);
+				} else {
+					u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE));
+				}
+			}
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 2;
+			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER;
+			u.append_id(material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED));
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 3;
+			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER;
+			u.append_id(material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED));
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 4;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.append_id(cascade.solid_cell_dispatch_buffer_storage);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 5;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.append_id(cascade.solid_cell_buffer);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 6;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.append_id(cascade.light_data);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 7;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.append_id(cascade.light_aniso_0_tex);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 8;
+			u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+			u.append_id(cascade.light_aniso_1_tex);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 9;
+			u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+			u.append_id(cascades_ubo);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 10;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.append_id(cascade.lights_buffer);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 11;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(lightprobe_texture);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 12;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(occlusion_texture);
+			uniforms.push_back(u);
+		}
+
+		cascade.sdf_direct_light_static_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.direct_light.version_get_shader(gi->sdfgi_shader.direct_light_shader, SDFGIShader::DIRECT_LIGHT_MODE_STATIC), 0);
+		cascade.sdf_direct_light_dynamic_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.direct_light.version_get_shader(gi->sdfgi_shader.direct_light_shader, SDFGIShader::DIRECT_LIGHT_MODE_DYNAMIC), 0);
+	}
+
+	return true;
+}
+
+// Runs on the render thread a few pictures after a cascade was voxelized. The shader counts all solid cells, also those that found no room.
+void GI::SDFGI::_solid_cells_counted(const Vector<uint8_t> &p_data, uint64_t p_sdfgi, uint32_t p_cascade) {
+	SDFGI *sdfgi = Object::cast_to<SDFGI>(ObjectDB::get_instance(ObjectID(p_sdfgi)));
+	if (sdfgi && p_data.size() == sizeof(uint32_t)) {
+		// Cells without room are lost when the cascade moves on, so a later count can be too small.
+		uint32_t &found = sdfgi->cascades[p_cascade].solid_cells_found;
+		found = MAX(found, decode_uint32(p_data.ptr()));
+	}
+}
+
 void GI::SDFGI::free_data() {
 	// we don't free things here, we handle SDFGI differently at the moment destructing the object when it needs to change.
 }
@@ -1199,6 +1247,7 @@ void GI::SDFGI::update(RID p_env, const Vector3 &p_world_position) {
 	reads_sky = RendererSceneRenderRD::get_singleton()->environment_get_sdfgi_read_sky_light(p_env);
 
 	int32_t drag_margin = (cascade_size / SDFGI::PROBE_DIVISOR) / 2;
+	bool remade = false;
 
 	for (SDFGI::Cascade &cascade : cascades) {
 		cascade.dirty_regions = Vector3i();
@@ -1209,6 +1258,7 @@ void GI::SDFGI::update(RID p_env, const Vector3 &p_world_position) {
 		Vector3 world_position = p_world_position;
 		world_position.y *= y_mult;
 		Vector3i pos_in_cascade = Vector3i((world_position + probe_half_size) / cascade.cell_size);
+		bool moved_too_much = false;
 
 		for (int j = 0; j < 3; j++) {
 			if (pos_in_cascade[j] < cascade.position[j]) {
@@ -1223,13 +1273,12 @@ void GI::SDFGI::update(RID p_env, const Vector3 &p_world_position) {
 				}
 			}
 
-			if (cascade.dirty_regions[j] == 0) {
-				continue; // not dirty
-			} else if (uint32_t(Math::abs(cascade.dirty_regions[j])) >= cascade_size) {
-				//moved too much, just redraw everything (make all dirty)
-				cascade.dirty_regions = SDFGI::Cascade::DIRTY_ALL;
-				break;
+			if (uint32_t(Math::abs(cascade.dirty_regions[j])) >= cascade_size) {
+				moved_too_much = true; // The other axes have to move, too, before everything is redrawn.
 			}
+		}
+		if (moved_too_much) {
+			cascade.dirty_regions = SDFGI::Cascade::DIRTY_ALL;
 		}
 
 		if (cascade.dirty_regions != Vector3i() && cascade.dirty_regions != SDFGI::Cascade::DIRTY_ALL) {
@@ -1245,7 +1294,39 @@ void GI::SDFGI::update(RID p_env, const Vector3 &p_world_position) {
 				cascade.dirty_regions = SDFGI::Cascade::DIRTY_ALL;
 			}
 		}
+
+		const uint32_t new_refreshes = gi->sdfgi_refresh_count - refreshes_seen;
+		if (new_refreshes > 0) {
+			const AABB bounds = _get_cascade_bounds(cascade);
+			cascade.needs_refresh |= new_refreshes > std_size(gi->sdfgi_refresh_regions); // Too many to remember them all.
+			for (uint32_t i = 0; i < new_refreshes && !cascade.needs_refresh; i++) {
+				cascade.needs_refresh = bounds.intersects_inclusive(gi->sdfgi_refresh_regions[(refreshes_seen + i) % std_size(gi->sdfgi_refresh_regions)]);
+			}
+		}
+
+		// While the cells move along with the camera, the probes have to move along, too, and making everything again would skip that.
+		const bool moves = cascade.dirty_regions != Vector3i() && cascade.dirty_regions != SDFGI::Cascade::DIRTY_ALL;
+
+		// A dense scene has more solid cells than the list has room for, and the rest gets no light. Make room and voxelize again, one cascade per picture.
+		if (!remade && !moves && cascade.solid_cells_can_grow && cascade.solid_cells_found > cascade.solid_cell_count) {
+			uint32_t count = cascade.solid_cells_found + cascade.solid_cells_found / 4;
+			count = MIN((count + 63) & ~63u, cascade_size * cascade_size * cascade_size); // The shaders work in groups of 64.
+			cascade.solid_cells_can_grow = _create_solid_cells(cascade, count);
+			if (cascade.solid_cells_can_grow) {
+				cascade.dirty_regions = SDFGI::Cascade::DIRTY_ALL;
+				remade = true;
+			}
+		}
+
+		if (cascade.dirty_regions == SDFGI::Cascade::DIRTY_ALL) {
+			cascade.needs_refresh = false;
+		} else if (cascade.needs_refresh && !remade && !moves) {
+			cascade.dirty_regions = SDFGI::Cascade::DIRTY_ALL;
+			cascade.needs_refresh = false;
+			remade = true;
+		}
 	}
+	refreshes_seen = gi->sdfgi_refresh_count;
 }
 
 void GI::SDFGI::update_light() {
@@ -1283,6 +1364,9 @@ void GI::SDFGI::update_light() {
 
 	for (uint32_t i = 0; i < cascades.size(); i++) {
 		SDFGI::Cascade &cascade = cascades[i];
+		if (cascade.sdf_direct_light_dynamic_uniform_set.is_null()) {
+			continue; // There was no memory for the cells. This was reported when they were made.
+		}
 		push_constant.light_count = cascade_dynamic_light_count[i];
 		push_constant.cascade = i;
 
@@ -1354,28 +1438,9 @@ void GI::SDFGI::update_probes(RID p_env, SkyRD::Sky *p_sky) {
 
 		} else if (RendererSceneRenderRD::get_singleton()->environment_get_background(p_env) == RSE::ENV_BG_SKY) {
 			if (p_sky && p_sky->radiance.is_valid()) {
-				if (integrate_sky_uniform_set.is_null() || !RD::get_singleton()->uniform_set_is_valid(integrate_sky_uniform_set)) {
-					Vector<RD::Uniform> uniforms;
-
-					{
-						RD::Uniform u;
-						u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-						u.binding = 0;
-						u.append_id(p_sky->radiance);
-						uniforms.push_back(u);
-					}
-
-					{
-						RD::Uniform u;
-						u.uniform_type = RD::UNIFORM_TYPE_SAMPLER;
-						u.binding = 1;
-						u.append_id(RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED));
-						uniforms.push_back(u);
-					}
-
-					integrate_sky_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, gi->sdfgi_shader.integrate.version_get_shader(gi->sdfgi_shader.integrate_shader, 0), 1);
-				}
-				sky_uniform_set = integrate_sky_uniform_set;
+				RD::Uniform radiance(RD::UNIFORM_TYPE_TEXTURE, 0, p_sky->radiance);
+				RD::Uniform sampler(RD::UNIFORM_TYPE_SAMPLER, 1, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED));
+				sky_uniform_set = UniformSetCacheRD::get_singleton()->get_cache(gi->sdfgi_shader.integrate.version_get_shader(gi->sdfgi_shader.integrate_shader, 0), 1, radiance, sampler);
 				push_constant.sky_flags |= SDFGIShader::IntegratePushConstant::SKY_FLAGS_MODE_SKY;
 
 				// Encode sky orientation as quaternion in existing push constants.
@@ -1455,6 +1520,12 @@ void GI::SDFGI::store_probes() {
 	RD::get_singleton()->compute_list_end();
 
 	RD::get_singleton()->draw_command_end_label();
+}
+
+// In the world, where the cells aren't stretched.
+AABB GI::SDFGI::_get_cascade_bounds(const SDFGI::Cascade &p_cascade) const {
+	const Vector3 cell = Vector3(1, 1.0 / y_mult, 1) * p_cascade.cell_size;
+	return AABB(Vector3(p_cascade.position - Vector3i(1, 1, 1) * int32_t(cascade_size >> 1)) * cell, cell * cascade_size);
 }
 
 int GI::SDFGI::get_pending_region_data(int p_region, Vector3i &r_local_offset, Vector3i &r_local_size, AABB &r_bounds) const {
@@ -1954,9 +2025,7 @@ void GI::SDFGI::pre_process_gi(const Transform3D &p_transform, RenderDataRD *p_r
 			idx++;
 		}
 
-		AABB cascade_aabb;
-		cascade_aabb.position = Vector3((Vector3i(1, 1, 1) * -int32_t(cascade_size >> 1) + cascade.position)) * cascade.cell_size;
-		cascade_aabb.size = Vector3(1, 1, 1) * cascade_size * cascade.cell_size;
+		const AABB cascade_aabb = _get_cascade_bounds(cascade);
 
 		for (uint32_t j = 0; j < p_render_data->sdfgi_update_data->positional_light_count; j++) {
 			if (idx == SDFGI::MAX_DYNAMIC_LIGHTS) {
@@ -2083,7 +2152,8 @@ void GI::SDFGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p_
 	//print_line("rendering cascade " + itos(p_region) + " objects: " + itos(p_cull_count) + " bounds: " + bounds + " from: " + from + " size: " + size + " cell size: " + rtos(cascades[cascade].cell_size));
 	RendererSceneRenderRD::get_singleton()->_render_sdfgi(p_render_buffers, from, size, bounds, p_instances, render_albedo, render_emission, render_emission_aniso, render_geom_facing, p_exposure_normalization);
 
-	if (cascade_next != cascade) {
+	// Without memory for the cells there is nowhere to store the result.
+	if (cascade_next != cascade && cascades[cascade].sdf_store_uniform_set.is_valid()) {
 		RD::get_singleton()->draw_command_begin_label("SDFGI Pre-Process Cascade");
 
 		RENDER_TIMESTAMP("> SDFGI Update SDF");
@@ -2114,6 +2184,7 @@ void GI::SDFGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p_
 
 		push_constant.grid_size = cascade_size;
 		push_constant.cascade = cascade;
+		push_constant.solid_cell_count = cascades[cascade].solid_cell_count;
 
 		if (cascades[cascade].dirty_regions != SDFGI::Cascade::DIRTY_ALL) {
 			RD::get_singleton()->buffer_copy(cascades[cascade].solid_cell_dispatch_buffer_storage, cascades[cascade].solid_cell_dispatch_buffer_call, 0, 0, sizeof(uint32_t) * 4);
@@ -2384,6 +2455,8 @@ void GI::SDFGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p_
 
 		RD::get_singleton()->compute_list_end();
 
+		RD::get_singleton()->buffer_get_data_async(cascades[cascade].solid_cell_dispatch_buffer_storage, callable_mp_static(&SDFGI::_solid_cells_counted).bind(uint64_t(get_instance_id()), cascade), sizeof(uint32_t) * 3, sizeof(uint32_t));
+
 		//clear these textures, as they will have previous garbage on next draw
 		RD::get_singleton()->texture_clear(cascades[cascade].light_tex, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		RD::get_singleton()->texture_clear(cascades[cascade].light_aniso_0_tex, Color(0, 0, 0, 0), 0, 1, 0, 1);
@@ -2421,7 +2494,7 @@ void GI::SDFGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p_
 	}
 }
 
-void GI::SDFGI::render_static_lights(RenderDataRD *p_render_data, Ref<RenderSceneBuffersRD> p_render_buffers, uint32_t p_cascade_count, const uint32_t *p_cascade_indices, const PagedArray<RID> *p_positional_light_cull_result) {
+void GI::SDFGI::render_static_lights(RenderDataRD *p_render_data, Ref<RenderSceneBuffersRD> p_render_buffers, uint32_t p_cascade_count, const uint32_t *p_cascade_indices, const PagedArray<RID> *p_cascade_lights) {
 	ERR_FAIL_COND(p_render_buffers.is_null()); // we wouldn't be here if this failed but...
 
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
@@ -2438,21 +2511,20 @@ void GI::SDFGI::render_static_lights(RenderDataRD *p_render_data, Ref<RenderScen
 		ERR_CONTINUE(p_cascade_indices[i] >= cascades.size());
 
 		SDFGI::Cascade &cc = cascades[p_cascade_indices[i]];
+		const PagedArray<RID> &cascade_lights = p_cascade_lights[p_cascade_indices[i]];
 
 		{ //fill light buffer
 
-			AABB cascade_aabb;
-			cascade_aabb.position = Vector3((Vector3i(1, 1, 1) * -int32_t(cascade_size >> 1) + cc.position)) * cc.cell_size;
-			cascade_aabb.size = Vector3(1, 1, 1) * cascade_size * cc.cell_size;
+			const AABB cascade_aabb = _get_cascade_bounds(cc);
 
 			int idx = 0;
 
-			for (uint32_t j = 0; j < (uint32_t)p_positional_light_cull_result[i].size(); j++) {
+			for (uint32_t j = 0; j < (uint32_t)cascade_lights.size(); j++) {
 				if (idx == SDFGI::MAX_STATIC_LIGHTS) {
 					break;
 				}
 
-				RID light_instance = p_positional_light_cull_result[i][j];
+				RID light_instance = cascade_lights[j];
 				ERR_CONTINUE(!light_storage->owns_light_instance(light_instance));
 
 				RID light = light_storage->light_instance_get_base_light(light_instance);
@@ -2597,8 +2669,12 @@ void GI::SDFGI::render_static_lights(RenderDataRD *p_render_data, Ref<RenderScen
 
 		dl_push_constant.light_count = light_count[i];
 		dl_push_constant.cascade = p_cascade_indices[i];
+		for (int j = 0; j < 3; j++) {
+			// Cells that only moved along with the cascade already have this light.
+			dl_push_constant.scroll[j] = cc.dirty_regions == SDFGI::Cascade::DIRTY_ALL ? int32_t(cascade_size) : cc.dirty_regions[j];
+		}
 
-		if (dl_push_constant.light_count > 0) {
+		if (dl_push_constant.light_count > 0 && cc.sdf_direct_light_static_uniform_set.is_valid()) {
 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, cc.sdf_direct_light_static_uniform_set, 0);
 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, area_light_atlas_static_uniform_set, 1);
 			RD::get_singleton()->compute_list_set_push_constant(compute_list, &dl_push_constant, sizeof(SDFGIShader::DirectLightPushConstant));
@@ -4097,7 +4173,13 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, const RID *p_nor
 		push_constant.view_index = v;
 
 		// setup our uniform set
+		if (use_sdfgi && !rbgi->uniform_set_has_sdfgi[v] && RD::get_singleton()->uniform_set_is_valid(rbgi->uniform_set[v])) {
+			// SDFGI was turned on while only VoxelGI was in use.
+			RD::get_singleton()->free_rid(rbgi->uniform_set[v]);
+			rbgi->uniform_set[v] = RID();
+		}
 		if (rbgi->uniform_set[v].is_null() || !RD::get_singleton()->uniform_set_is_valid(rbgi->uniform_set[v])) {
+			rbgi->uniform_set_has_sdfgi[v] = use_sdfgi;
 			Vector<RD::Uniform> uniforms;
 			{
 				RD::Uniform u;

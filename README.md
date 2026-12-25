@@ -20,21 +20,21 @@
 
 **Flintwake Engine** keeps stock Godot 4.8-stable scene formats (`.tscn`/`.tres`), node APIs, and C# signatures 100% intact while adding a production-hardened, deterministic, headless Vulkan engineering loop built for both human developers and coding agents.
 
-Every addition lives in internal engine fixes, strictly additive namespaces/modules (`modules/agent_bridge`), or opt-in rendering features—verified against exact upstream ClassDB hashes (`CORE=3328341454`, `EDITOR=4127424438`).
+Every addition lives in internal engine fixes, strictly additive namespaces/modules (`modules/agent_bridge`), or opt-in rendering features—verified against exact upstream ClassDB hashes (`CORE=232671167`, `EDITOR=4127424438`).
 
 ## What Flintwake Adds (Strictly Additive, Zero Breaking API Changes)
 
 | Capability | Summary |
 |---|---|
 | **Native Offscreen Vulkan** | `--display-driver offscreen --audio-driver Dummy` runs real Forward+/Vulkan rendering and Movie Maker with zero X11/Wayland/display server windows. |
-| **23-Tool Agentic MCP + Baku Time Machine** | One C++ typed command registry drives CLI and Unix-socket JSON-RPC 2.0 MCP (`<= 23` tools, `~2,976 / 3,000` est. tokens): `orbit_sweep` (incl. `SubViewport`), `asset_reload`, `visual_diff` (BSD-3 `NVlabs/flip`), 3D UV & mesh-clipping `scene_lint`, `render_inspect`, `render_pixel_probe`, `diag_viewports`, `replay_tape` (`.gdtape`), and Baku durable snapshots/rollback (`p50 = 74.6 ms` incremental loop on RTX 4060). |
-| **Deterministic `SimClock` & `AudioCaptureTap`** | `--sim-clock --fixed-fps <N>` provides exact rational physics/audio sample accounting (`_ready()` at tick `0`); `--audio-driver Capture --audio-out=<wav>` records deterministic offline PCM WAVs without PipeWire or audio hardware (`OS.has_feature("flintwake_audio_capture")`). |
-| **Structured Error Pipe & Shader Pre-Check** | `--error-fd=<N>` streams monotonic JSONL diagnostics + terminal `run_summary` (with `render_valid`) without polluting `stdout`; headless `--validate-shaders [res://path]` validates `.gdshader` graphs and `#include` DAGs offline. |
+| **23-Tool Agentic MCP + Baku Time Machine** | One C++ typed command registry drives CLI and Unix-socket JSON-RPC 2.0 MCP (`<= 23` tools, under 3,000 estimated tokens): `orbit_sweep` (incl. `SubViewport`), `asset_reload`, `visual_diff` (BSD-3 `NVlabs/flip`), 3D UV & mesh-clipping `scene_lint`, `render_inspect`, `render_pixel_probe`, `diag_viewports`, `replay_tape` (`.gdtape`), and Baku durable snapshots/rollback (`p50 = 74.6 ms` incremental loop on RTX 4060). |
+| **Deterministic `SimClock` & `AudioCaptureTap`** | `--sim-clock --fixed-fps <N>` provides exact rational physics/audio sample accounting (`_ready()` at tick `0`) and the same random numbers in every run (`--random-seed <N>` for others); `--audio-driver Capture --audio-out=<wav>` records deterministic offline PCM WAVs without PipeWire or audio hardware (`OS.has_feature("flintwake_audio_capture")`). |
+| **Structured Error Pipe & Shader Pre-Check** | `--error-fd=<N>` streams monotonic JSONL diagnostics + a terminal `run_summary` without polluting `stdout`; `--fail-on-error` exits with code 1 if an engine, script or shader error was recorded; headless `--validate-shaders [res://path]` validates `.gdshader` graphs and `#include` DAGs offline. |
 | **Hermetic Isolation & Non-Blocking Headless** | `--no-write-project`, `--isolated-xdg <dir>`, `--export-templates-dir`, and headless `OS::alert` / IDE-server suppression keep CI and agent runs symlink-safe with zero writes to source checkouts or shared user caches. |
 | **Dynamic `VK_EXT_memory_budget` Adaptive VRAM** | Per-heap dynamic residency targeting ~80–85% of live `heapBudget` (hysteresis, deferred-free accounting, OOM recovery, missing-extension fallback—no hardcoded 6 GiB lockouts), plus fail-closed `--gpu-validation=sync` and `--pso-telemetry`. |
 | **MIT AMD FSR 3.1.4 Native GLSL** | Pure MIT native GLSL integration from `FidelityFX-SDK v1.1.4` plus the dynamic `FWUpscalerV1` Tier-1 upscaler loader interface (zero proprietary binaries committed). |
 | **Opt-In `Apex` GPU-Driven Cluster-LOD** | Clean-room meshlet DAG renderer (`clusterlod.h`, MIT) built on hardened `RD::{buffer,texture}_get_data_async()`. Default-OFF (`FLIP = 0.0`); opt-in achieves `41.20x` draw-call and `3.77x` zero-estimation whole-route triangle reductions with `0` sync hazards on RTX 4060 & Intel ANV. *(Frozen / on-demand until adopted by a game milestone.)* |
-| **C# Runtime & Finalizer Hardening** | Native `bindings_generator.cpp` `GC.KeepAlive` fix, pre-shutdown finalizer drain, `--lifetime=strict`, alias-safe `Array<T>`/`Dictionary<K,V>` `Dispose()`, synchronous scene-swap audio playback drain, and `LatestMinor` runtime config (`4.8.0.1-flintwake.3` NuGet feed). |
+| **C# Runtime & Finalizer Hardening** | Native `bindings_generator.cpp` `GC.KeepAlive` fix, pre-shutdown finalizer drain, `--lifetime=strict`, alias-safe `Array<T>`/`Dictionary<K,V>` `Dispose()`, synchronous scene-swap audio playback drain, and `LatestMinor` runtime config (each build brings the NuGet feed of its own version). |
 | **Modular Tier-2 Offline Forge** | Pure Python stdlib CLI (`tools/flintwake/forge/`) with zero engine build prerequisite: swappable audio/visual/PBR adapters (incl. `Comfy-Tatami` OpenGL `+Y` normal pipeline & EXR `"R"` height), SQLite provenance memory, secret-redacting semantic diff linter, persistent Blender daemon, and `forge new-game` / `hunt-defects`. |
 
 ## Quick Start
@@ -46,14 +46,17 @@ Existing Godot 4.8 `.tscn`/`.tres` projects, GDScript, and C# codebases run unch
 ### Headless Offscreen Verification, Skills & Shader Lint
 
 ```bash
+# The socket needs a folder that only you can open
+run=$(mktemp -d /var/tmp/flintwake-run.XXXXXX)
+
 # Unset DISPLAY/WAYLAND_DISPLAY for true headless Vulkan rendering
 env -u DISPLAY -u WAYLAND_DISPLAY \
   ./bin/godot.linuxbsd.editor.x86_64.llvm.mono \
   --display-driver offscreen --audio-driver Dummy \
-  --isolated-xdg /var/tmp/flintwake-xdg --no-write-project \
+  --isolated-xdg "$run/xdg" --no-write-project \
   --sim-clock --fixed-fps 60 --error-fd=9 \
-  --mcp-socket=/var/tmp/flintwake.sock --mcp-paused \
-  --path /path/to/godot/project 9>/var/tmp/flintwake-errors.jsonl
+  --mcp-socket="$run/mcp.sock" --mcp-paused \
+  --path /path/to/godot/project 9>"$run/errors.jsonl"
 
 # Pre-validate all project shaders headlessly (exits 1 on error)
 ./bin/godot.linuxbsd.editor.x86_64.llvm.mono --quiet --validate-shaders --path /path/to/godot/project
@@ -79,11 +82,11 @@ See [docs/flintwake/skills/SKILL.md](docs/flintwake/skills/SKILL.md) for the liv
 ./tools/flintwake/build.sh template_release
 ./tools/flintwake/build.sh template_release_profile
 
-# Regenerate C# glue & pack isolated NuGet feed (default: 4.8.0.1-flintwake.3)
+# Regenerate C# glue & pack isolated NuGet feed. Use a number that has never been released: one number, one build.
 ./tools/flintwake/build.sh glue
-./tools/flintwake/build.sh assemblies local-data/nupkgs 4.8.0.1-flintwake.3
+./tools/flintwake/build.sh assemblies local-data/nupkgs 4.8.0.1-flintwake.5-dev
 
-# Run C++ doctest suite (1,453 tests)
+# Run C++ doctest suite
 ./tools/flintwake/build.sh tests
 ```
 
@@ -104,7 +107,7 @@ scons platform=windows arch=x86_64 module_mono_enabled=yes target=template_relea
 python modules\mono\build_scripts\build_assemblies.py `
   --godot-output-dir=bin --godot-platform=windows `
   --push-nupkgs-local=local-data\nupkgs --precision=single `
-  --package-version=4.8.0.1-flintwake.3
+  --package-version=4.8.0.1-flintwake.5-dev
 ```
 
 ### Offline Forge (Zero Engine Build Prerequisite)

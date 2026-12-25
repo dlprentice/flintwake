@@ -32,6 +32,7 @@
 
 #include "core/object/worker_thread_pool.h"
 #include "core/os/mutex.h"
+#include "core/os/os.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
@@ -40,6 +41,7 @@
 #include "core/templates/vector.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_enums.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #define PRINT_PIPELINE_COMPILATION_KEYS 0
 
@@ -56,6 +58,23 @@ private:
 	RBSet<uint32_t> compilation_set;
 	HashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
 	Mutex local_mutex;
+
+	SafeNumeric<uint32_t> builds_running;
+	static inline thread_local bool result_reported = false;
+
+	void _build_pipeline(Key p_key) {
+		// While this build waits for its shader, the thread may run another one, so the outer value is kept.
+		const bool outer_reported = result_reported;
+		result_reported = false;
+		(creation_object->*creation_function)(p_key);
+		if (!result_reported) {
+			// The build has failed. Without an answer, whoever needs this pipeline would wait for ever.
+			add_compiled_pipeline(p_key.hash(), RID());
+		}
+		result_reported = outer_reported;
+		RSG::pipelines_pending.decrement();
+		builds_running.decrement(); // Last: whoever waits for this may delete the map.
+	}
 
 	bool _add_new_pipelines_to_map() {
 		thread_local Vector<uint32_t> hashes_added;
@@ -97,6 +116,11 @@ private:
 		for (WorkerThreadPool::TaskID task_id : tasks_to_wait) {
 			WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id);
 		}
+
+		// A loading thread that waits for a build has taken its task away. The result must not arrive after the shader has changed.
+		while (builds_running.get() > 0) {
+			OS::get_singleton()->delay_usec(100);
+		}
 	}
 
 public:
@@ -104,6 +128,7 @@ public:
 		compiled_queue_mutex.lock();
 		compiled_queue.push_back({ p_hash, p_pipeline });
 		compiled_queue_mutex.unlock();
+		result_reported = true;
 	}
 
 	// Start compilation of a pipeline ahead of time in the background. Returns true if the compilation was started, false if it wasn't required. Source is only used for collecting statistics.
@@ -148,7 +173,9 @@ public:
 #endif
 
 		// Queue a background compilation task.
-		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(creation_object, creation_function, p_key, p_high_priority, "PipelineCompilation");
+		RSG::pipelines_pending.increment();
+		builds_running.increment();
+		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(this, &PipelineHashMapRD::_build_pipeline, p_key, p_high_priority, "PipelineCompilation");
 		compilation_tasks.insert(p_key_hash, task_id);
 	}
 
@@ -194,14 +221,12 @@ public:
 				wait_for_pipeline(p_key_hash);
 				_add_new_pipelines_to_map();
 
-				e = hash_map.find(p_key_hash);
-				if (e != nullptr) {
-					return e->value();
-				} else {
-					// Pipeline could not be compiled due to an internal error. Store an empty RID so compilation is not attempted again.
-					hash_map[p_key_hash] = RID();
-					return RID();
+				// If a loading thread already waits for this build, there was nothing to wait for above. The result still comes, and it's empty if the build has failed.
+				while ((e = hash_map.find(p_key_hash)) == nullptr) {
+					OS::get_singleton()->delay_usec(100);
+					_add_new_pipelines_to_map();
 				}
+				return e->value();
 			} else {
 				return RID();
 			}
@@ -210,16 +235,29 @@ public:
 		}
 	}
 
+	// Whether get_pipeline() can answer at once. If it can't, the build is started, unless it already runs.
+	bool request_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source) {
+		if (hash_map.has(p_key_hash) || (_add_new_pipelines_to_map() && hash_map.has(p_key_hash))) {
+			return true;
+		}
+		compile_pipeline(p_key, p_key_hash, p_source, true);
+		return false;
+	}
+
 	// Delete all cached pipelines. Can stall if background compilation is in progress.
 	void clear_pipelines() {
 		_wait_for_all_pipelines();
 		_add_new_pipelines_to_map();
 
 		for (KeyValue<uint32_t, RID> entry : hash_map) {
-			RD::get_singleton()->free_rid(entry.value);
+			if (entry.value.is_valid()) { // Empty after a failed build.
+				RD::get_singleton()->free_rid(entry.value);
+			}
 		}
 
 		hash_map.clear();
+
+		MutexLock local_lock(local_mutex); // A loading thread may submit a pipeline right now.
 		compilation_set.clear();
 	}
 

@@ -48,8 +48,11 @@
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
 #include "core/os/os.h"
+#include "core/os/shutdown_progress.h"
+#include "core/os/thread.h"
 #include "core/string/string_name.h"
 #include "core/variant/variant_parser.h"
+#include "servers/rendering/rendering_server.h"
 
 #ifdef TOOLS_ENABLED
 #include "editor/file_system/editor_file_system.h"
@@ -59,34 +62,185 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <thread>
 
-namespace {
-constexpr uint32_t TEARDOWN_SHUTDOWN_BIT = 0x80000000u;
-std::atomic<uint32_t> g_interop_gate{ 0 };
-std::atomic<uint64_t> g_late_finalizer_count{ 0 };
+#if defined(WINDOWS_ENABLED)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#endif
 
+namespace {
+// Guards the calls that C# makes into the engine. At quit, the engine first closes the gate for calls and waits until every other
+// thread has left. Then C# releases its objects, and after that the gate for releases closes too. Each thread counts its own
+// calls, so that a call writes nothing that threads share.
+std::atomic<bool> calls_closed{ false };
+std::atomic<bool> releases_closed{ false };
+std::atomic<int64_t> longest_step_usec{ 5000000 };
+std::atomic<int> quit_code{ 0 };
+std::atomic<uint64_t> quit_frame{ 0 };
+std::atomic<uint64_t> late_finalizer_count{ 0 };
+std::atomic<uint64_t> held_thread_count{ 0 };
+
+struct CallingThread;
+std::mutex calling_threads_mutex;
+CallingThread *calling_threads = nullptr;
+
+struct CallingThread {
+	std::atomic<uint32_t> depth{ 0 }; // The engine may call C# again, which may call the engine.
+	CallingThread *previous = nullptr;
+	CallingThread *next = nullptr;
+
+	CallingThread() {
+		std::lock_guard<std::mutex> lock(calling_threads_mutex);
+		next = calling_threads;
+		if (next) {
+			next->previous = this;
+		}
+		calling_threads = this;
+	}
+
+	~CallingThread() {
+		std::lock_guard<std::mutex> lock(calling_threads_mutex);
+		(previous ? previous->next : calling_threads) = next;
+		if (next) {
+			next->previous = previous;
+		}
+	}
+
+	// Returns whether that gate is open. This counts first and then looks, while the closing thread closes first and then counts.
+	_FORCE_INLINE_ bool enter(const std::atomic<bool> &p_closed) {
+		depth.store(depth.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+		std::atomic_signal_fence(std::memory_order_seq_cst); // Only for the compiler, see fence_all_threads().
+		return !p_closed.load(std::memory_order_acquire);
+	}
+
+	_FORCE_INLINE_ void leave() {
+		depth.store(depth.load(std::memory_order_relaxed) - 1, std::memory_order_release);
+	}
+};
+
+thread_local CallingThread calling_thread;
+
+// Makes every running thread pass a memory fence, so that calls don't need one of their own.
+void fence_all_threads() {
+#if defined(WINDOWS_ENABLED)
+	FlushProcessWriteBuffers();
+#else
+#if defined(__linux__) && defined(SYS_membarrier)
+	constexpr int GLOBAL = 1; // MEMBARRIER_CMD_GLOBAL, which older kernel headers don't have.
+	if (syscall(SYS_membarrier, GLOBAL, 0, 0) == 0) {
+		return;
+	}
+#endif
+	std::this_thread::sleep_for(std::chrono::milliseconds(10)); // Far longer than a processor holds back a write.
+#endif
+}
+
+bool is_another_thread_inside() {
+	const CallingThread *self = &calling_thread;
+	std::lock_guard<std::mutex> lock(calling_threads_mutex);
+	for (const CallingThread *thread = calling_threads; thread; thread = thread->next) {
+		if (thread != self && thread->depth.load(std::memory_order_acquire) != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// A thread that is held may own a lock that the main thread needs to finish. Then nothing would ever end this process, so it does.
+[[noreturn]] void wait_for_the_end() {
+	while (ShutdownProgress::idle_usec() < longest_step_usec.load(std::memory_order_relaxed)) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	fputs("WARNING: The game could not close by itself, probably because a C# thread held a lock when the game quit. Stop background tasks before quitting.\n", stderr);
+	fflush(stdout);
+	// Ordinary cleanup may never reach _apply_fail_on_error(). Don't use OS
+	// or engine singletons here. They may already be gone.
+	const int code = quit_code.load(std::memory_order_relaxed);
+	const int status = code == EXIT_SUCCESS && ErrorPipe::errors_requiring_failure() ? EXIT_FAILURE : code;
+	ErrorPipe::request_watchdog_summary(status, quit_frame.load(std::memory_order_relaxed));
+	std::_Exit(status);
+}
+
+// Whether .NET runs finalizers on this thread. Native code can only tell by the name.
+bool is_finalizer_thread() {
+	char name[64] = {};
+#if defined(WINDOWS_ENABLED)
+	using GetThreadDescriptionPtr = HRESULT(WINAPI *)(HANDLE, PWSTR *); // Not in the headers for older versions of Windows.
+	const HMODULE kernel = GetModuleHandleW(L"kernelbase.dll");
+	const GetThreadDescriptionPtr get_description = kernel ? reinterpret_cast<GetThreadDescriptionPtr>(reinterpret_cast<void *>(GetProcAddress(kernel, "GetThreadDescription"))) : nullptr;
+	PWSTR description = nullptr;
+	if (get_description && SUCCEEDED(get_description(GetCurrentThread(), &description))) {
+		WideCharToMultiByte(CP_UTF8, 0, description, -1, name, sizeof(name) - 1, nullptr, nullptr);
+		LocalFree(description);
+	}
+#elif defined(__linux__)
+	prctl(PR_GET_NAME, name);
+#elif defined(__APPLE__)
+	pthread_getname_np(pthread_self(), name, sizeof(name));
+#endif
+	return strstr(name, "Finalizer") != nullptr;
+}
+
+// For calls that use the engine. Once the gate is closed, a thread of .NET that calls the engine waits here until the process ends.
+class EngineCallScope {
+	CallingThread &thread = calling_thread;
+
+	void hold_late_caller() {
+		// The main thread is the one that quits. The engine's own threads, such as the one for audio, end later, and the main thread
+		// waits for them. A nested call belongs to a call that the main thread already waits for.
+		if (Thread::is_main_thread() || Thread::is_started_by_engine() || thread.depth.load(std::memory_order_relaxed) > 1) {
+			return;
+		}
+		// While C# releases what it holds, it waits for its finalizers, and they may use the engine.
+		if (!releases_closed.load(std::memory_order_acquire) && is_finalizer_thread()) {
+			return;
+		}
+		thread.leave();
+		held_thread_count.fetch_add(1, std::memory_order_relaxed);
+		wait_for_the_end();
+	}
+
+public:
+	_FORCE_INLINE_ EngineCallScope() {
+		if (unlikely(!thread.enter(calls_closed))) {
+			hold_late_caller();
+		}
+	}
+	_FORCE_INLINE_ ~EngineCallScope() { thread.leave(); }
+};
+
+// For calls that release something. Once the gate is closed they do nothing, because finalizers must not be held.
 class TeardownGateScope {
+	CallingThread &thread = calling_thread;
 	bool admitted = false;
 
 public:
 	TeardownGateScope() {
-		uint32_t cur = g_interop_gate.load(std::memory_order_acquire);
-		while (true) {
-			if ((cur & TEARDOWN_SHUTDOWN_BIT) != 0) {
-				g_late_finalizer_count.fetch_add(1, std::memory_order_relaxed);
-				return;
-			}
-			if (g_interop_gate.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-				admitted = true;
-				return;
-			}
+		admitted = thread.enter(releases_closed);
+		if (!admitted) {
+			thread.leave();
+			late_finalizer_count.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
 
 	~TeardownGateScope() {
 		if (admitted) {
-			g_interop_gate.fetch_sub(1, std::memory_order_release);
+			thread.leave();
 		}
 	}
 
@@ -97,31 +251,50 @@ public:
 namespace godotsharp {
 void set_runtime_shutting_down(bool p_shutting_down) {
 	if (!p_shutting_down) {
-		g_late_finalizer_count.store(0, std::memory_order_relaxed);
-		g_interop_gate.fetch_and(~TEARDOWN_SHUTDOWN_BIT, std::memory_order_release);
-	} else {
-		g_interop_gate.fetch_or(TEARDOWN_SHUTDOWN_BIT, std::memory_order_seq_cst);
+		late_finalizer_count.store(0, std::memory_order_relaxed);
+		held_thread_count.store(0, std::memory_order_relaxed);
 	}
+	calls_closed.store(p_shutting_down, std::memory_order_seq_cst);
+	releases_closed.store(p_shutting_down, std::memory_order_seq_cst);
 }
 
-bool begin_shutdown_and_wait(uint32_t p_timeout_ms) {
-	g_interop_gate.fetch_or(TEARDOWN_SHUTDOWN_BIT, std::memory_order_seq_cst);
+static bool close_and_wait(std::atomic<bool> &r_gate, uint32_t p_timeout_ms) {
+	quit_code.store(OS::get_singleton()->get_exit_code(), std::memory_order_relaxed);
+	quit_frame.store(Engine::get_singleton() ? Engine::get_singleton()->get_process_frames() : 0, std::memory_order_relaxed);
+	ShutdownProgress::advance();
+	r_gate.store(true, std::memory_order_seq_cst);
+	fence_all_threads();
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(p_timeout_ms);
-	while ((g_interop_gate.load(std::memory_order_acquire) & ~TEARDOWN_SHUTDOWN_BIT) != 0) {
+	while (is_another_thread_inside()) {
 		if (std::chrono::steady_clock::now() >= deadline) {
 			return false;
 		}
+		RenderingServer *rendering_server = RenderingServer::get_singleton();
+		if (rendering_server && rendering_server->is_on_render_thread()) {
+			rendering_server->sync(); // A thread may be waiting for an answer that only this thread can give.
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
+	ShutdownProgress::advance();
 	return true;
 }
 
-bool is_runtime_shutting_down() {
-	return (g_interop_gate.load(std::memory_order_acquire) & TEARDOWN_SHUTDOWN_BIT) != 0;
+bool stop_calls_and_wait(uint32_t p_timeout_ms) {
+	// C# may take this long to release what it holds, see DisposablesTracker.
+	longest_step_usec.store(5000000 + 1000 * CLAMP(OS::get_singleton()->get_environment("FLINTWAKE_DRAIN_BUDGET_MS").to_int(), 0, 10000), std::memory_order_relaxed);
+	return close_and_wait(calls_closed, p_timeout_ms);
+}
+
+bool stop_releases_and_wait(uint32_t p_timeout_ms) {
+	return close_and_wait(releases_closed, p_timeout_ms);
 }
 
 uint64_t get_late_finalizer_count() {
-	return g_late_finalizer_count.load(std::memory_order_relaxed);
+	return late_finalizer_count.load(std::memory_order_relaxed);
+}
+
+uint64_t get_held_thread_count() {
+	return held_thread_count.load(std::memory_order_relaxed);
 }
 } // namespace godotsharp
 
@@ -135,18 +308,21 @@ static_assert(sizeof(SafeRefCount) == sizeof(uint32_t));
 typedef Object *(*godotsharp_class_creation_func)(bool);
 
 bool godotsharp_dotnet_module_is_initialized() {
-	return GDMono::get_singleton()->is_initialized();
+	return GDMono::get_singleton() && GDMono::get_singleton()->is_initialized();
 }
 
 const MethodBind *godotsharp_method_bind_get_method(const StringName *p_classname, const StringName *p_methodname) {
+	EngineCallScope scope;
 	return ClassDB::get_method(*p_classname, *p_methodname);
 }
 
 const MethodBind *godotsharp_method_bind_get_method_with_compatibility(const StringName *p_classname, const StringName *p_methodname, uint64_t p_hash) {
+	EngineCallScope scope;
 	return ClassDB::get_method_with_compatibility(*p_classname, *p_methodname, p_hash);
 }
 
 godotsharp_class_creation_func godotsharp_get_class_constructor(const StringName *p_classname) {
+	EngineCallScope scope;
 	ClassDB::ClassInfo *class_info = ClassDB::classes.getptr(*p_classname);
 	if (class_info) {
 		return class_info->creation_func;
@@ -155,6 +331,7 @@ godotsharp_class_creation_func godotsharp_get_class_constructor(const StringName
 }
 
 Object *godotsharp_engine_get_singleton(const String *p_name) {
+	EngineCallScope scope;
 	return Engine::get_singleton()->get_singleton_object(*p_name);
 }
 
@@ -175,6 +352,7 @@ void godotsharp_stack_info_vector_destroy(
 void godotsharp_internal_script_debugger_send_error(const String *p_func,
 		const String *p_file, int32_t p_line, const String *p_err, const String *p_descr,
 		ErrorHandlerType p_type, const Vector<ScriptLanguage::StackInfo> *p_stack_info_vector) {
+	EngineCallScope scope;
 	const String file = ProjectSettings::get_singleton()->localize_path(p_file->simplify_path());
 	EngineDebugger::get_script_debugger()->send_error(*p_func, file, p_line, *p_err, *p_descr,
 			true, p_type, *p_stack_info_vector);
@@ -248,10 +426,11 @@ void godotsharp_internal_object_disposed(Object *p_ptr, GCHandleIntPtr p_gchandl
 	}
 }
 
-void godotsharp_internal_refcounted_disposed(Object *p_ptr, GCHandleIntPtr p_gchandle_to_free, bool p_is_finalizer) {
+// Returns false if the engine may still use the handle.
+bool godotsharp_internal_refcounted_disposed(Object *p_ptr, GCHandleIntPtr p_own_gchandle, bool p_is_finalizer) {
 	TeardownGateScope gate;
 	if (!gate.is_admitted()) {
-		return;
+		return false;
 	}
 #ifdef DEBUG_ENABLED
 	CRASH_COND(p_ptr == nullptr);
@@ -264,21 +443,31 @@ void godotsharp_internal_refcounted_disposed(Object *p_ptr, GCHandleIntPtr p_gch
 	if (rc->get_script_instance()) {
 		CSharpInstance *cs_instance = CAST_CSHARP_INSTANCE(rc->get_script_instance());
 		if (cs_instance) {
-			if (!cs_instance->is_destructing_script_instance()) {
+			if (cs_instance->is_destructing_script_instance()) {
+				if (cs_instance->disposed_while_destructing(p_own_gchandle)) {
+					// The destructor takes care of the reference and the handle. It called us, except if we are the finalizer.
+					return !p_is_finalizer;
+				}
+			} else if (cs_instance->let_go_of_managed(p_own_gchandle)) {
 				bool delete_owner;
 				bool remove_script_instance;
+				cs_instance->mono_object_disposed_baseref(p_is_finalizer, delete_owner, remove_script_instance);
 
-				cs_instance->mono_object_disposed_baseref(p_gchandle_to_free, p_is_finalizer,
-						delete_owner, remove_script_instance);
-
-				if (delete_owner) {
-					memdelete(rc);
-				} else if (remove_script_instance) {
+				if (remove_script_instance) {
 					rc->set_script_instance(nullptr);
 				}
+				if (delete_owner || rc->unreference()) {
+					memdelete(rc);
+				}
+				return true;
 			}
-			return;
 		}
+	}
+
+	// Let go of the handle while we still hold a reference. Another thread may delete the object as soon as we have dropped ours.
+	void *data = CSharpLanguage::get_existing_instance_binding(rc);
+	if (data) {
+		CSharpLanguage::let_go_of_managed(p_own_gchandle, ((RBMap<Object *, CSharpScriptBinding>::Element *)data)->get());
 	}
 
 	// Unsafe refcount decrement. The managed instance also counts as a reference.
@@ -286,31 +475,18 @@ void godotsharp_internal_refcounted_disposed(Object *p_ptr, GCHandleIntPtr p_gch
 	CSharpLanguage::get_singleton()->pre_unsafe_unreference(rc);
 	if (rc->unreference()) {
 		memdelete(rc);
-	} else {
-		void *data = CSharpLanguage::get_existing_instance_binding(rc);
-
-		if (data) {
-			CSharpScriptBinding &script_binding = ((RBMap<Object *, CSharpScriptBinding>::Element *)data)->get();
-			if (script_binding.inited) {
-				if (!script_binding.gchandle.is_released()) {
-					if (rc->get_reference_count() == 1 && script_binding.gchandle.is_weak()) {
-						// The GCHandle is just swapped, so get the swapped handle to release
-						// See: CSharpLanguage::_instance_binding_reference_callback(void *p_token, void *p_binding, GDExtensionBool p_reference)
-						p_gchandle_to_free = script_binding.gchandle.get_intptr();
-					}
-					CSharpLanguage::release_binding_gchandle_thread_safe(p_gchandle_to_free, script_binding);
-				}
-			}
-		}
 	}
+	return true;
 }
 
 int64_t godotsharp_internal_signal_awaiter_connect(Object *p_source, StringName *p_signal, Object *p_target, GCHandleIntPtr p_awaiter_handle_ptr) {
+	EngineCallScope scope;
 	StringName signal = p_signal ? *p_signal : StringName();
 	return (int64_t)gd_mono_connect_signal_awaiter(p_source, signal, p_target, p_awaiter_handle_ptr);
 }
 
 GCHandleIntPtr godotsharp_internal_unmanaged_get_script_instance_managed(Object *p_unmanaged, bool *r_has_cs_script_instance) {
+	EngineCallScope scope;
 #ifdef DEBUG_ENABLED
 	CRASH_COND(!p_unmanaged);
 	CRASH_COND(!r_has_cs_script_instance);
@@ -330,87 +506,59 @@ GCHandleIntPtr godotsharp_internal_unmanaged_get_script_instance_managed(Object 
 }
 
 GCHandleIntPtr godotsharp_internal_unmanaged_get_instance_binding_managed(Object *p_unmanaged) {
+	EngineCallScope scope;
 #ifdef DEBUG_ENABLED
 	CRASH_COND(!p_unmanaged);
 #endif
 
-	void *data = CSharpLanguage::get_instance_binding_with_setup(p_unmanaged);
-	ERR_FAIL_NULL_V(data, { nullptr });
-	CSharpScriptBinding &script_binding = ((RBMap<Object *, CSharpScriptBinding>::Element *)data)->value();
-	ERR_FAIL_COND_V(!script_binding.inited, { nullptr });
-
-	return script_binding.gchandle.get_intptr();
+	return CSharpLanguage::get_instance_binding_gchandle(p_unmanaged);
 }
 
-GCHandleIntPtr godotsharp_internal_unmanaged_instance_binding_create_managed(Object *p_unmanaged, GCHandleIntPtr p_old_gchandle) {
+// Returns false if it isn't a RefCounted. The managed object of any other class stays for as long as the native one.
+bool godotsharp_internal_unmanaged_instance_binding_let_go_of_managed(Object *p_unmanaged, GCHandleIntPtr p_gchandle) {
+	EngineCallScope scope;
 #ifdef DEBUG_ENABLED
 	CRASH_COND(!p_unmanaged);
 #endif
 
-	void *data = CSharpLanguage::get_instance_binding_with_setup(p_unmanaged);
-	ERR_FAIL_NULL_V(data, { nullptr });
-	CSharpScriptBinding &script_binding = ((RBMap<Object *, CSharpScriptBinding>::Element *)data)->value();
-	ERR_FAIL_COND_V(!script_binding.inited, { nullptr });
-
-	MonoGCHandleData &gchandle = script_binding.gchandle;
-
-	// TODO: Possible data race?
-	CRASH_COND(gchandle.get_intptr().value != p_old_gchandle.value);
-
-	CSharpLanguage::get_singleton()->release_script_gchandle(gchandle);
-	script_binding.inited = false;
-
-	// Create a new one
-
-#ifdef DEBUG_ENABLED
-	CRASH_COND(script_binding.type_name == StringName());
-#endif
-
-	bool parent_is_object_class = p_unmanaged->is_class(script_binding.type_name);
-	ERR_FAIL_COND_V_MSG(!parent_is_object_class, { nullptr },
-			"Type inherits from native type '" + script_binding.type_name + "', so it can't be instantiated in object of type: '" + p_unmanaged->get_class() + "'.");
-
-	GCHandleIntPtr strong_gchandle =
-			GDMonoCache::managed_callbacks.ScriptManagerBridge_CreateManagedForGodotObjectBinding(
-					&script_binding.type_name, p_unmanaged);
-
-	ERR_FAIL_NULL_V(strong_gchandle.value, { nullptr });
-
-	gchandle = MonoGCHandleData(strong_gchandle, gdmono::GCHandleType::STRONG_HANDLE);
-	script_binding.inited = true;
-
-	// Tie managed to unmanaged
-	RefCounted *rc = Object::cast_to<RefCounted>(p_unmanaged);
-
-	if (rc) {
-		// Unsafe refcount increment. The managed instance also counts as a reference.
-		// This way if the unmanaged world has no references to our owner
-		// but the managed instance is alive, the refcount will be 1 instead of 0.
-		// See: godot_icall_RefCounted_Dtor(MonoObject *p_obj, Object *p_ptr)
-		rc->reference();
-		CSharpLanguage::get_singleton()->post_unsafe_reference(rc);
+	if (!Object::cast_to<RefCounted>(p_unmanaged)) {
+		return false;
 	}
 
-	return gchandle.get_intptr();
+	void *data = CSharpLanguage::get_existing_instance_binding(p_unmanaged);
+	if (data) {
+		CSharpLanguage::let_go_of_lost_managed(p_gchandle, ((RBMap<Object *, CSharpScriptBinding>::Element *)data)->get());
+	}
+	return true;
+}
+
+Object *godotsharp_internal_construct(godotsharp_class_creation_func p_constructor) {
+	EngineCallScope scope;
+	return p_constructor(true);
 }
 
 void godotsharp_internal_tie_native_managed_to_unmanaged(GCHandleIntPtr p_gchandle_intptr, Object *p_unmanaged, const StringName *p_native_name, bool p_ref_counted) {
+	EngineCallScope scope;
 	CSharpLanguage::tie_native_managed_to_unmanaged(p_gchandle_intptr, p_unmanaged, p_native_name, p_ref_counted);
 }
 
 void godotsharp_internal_tie_user_managed_to_unmanaged(GCHandleIntPtr p_gchandle_intptr, Object *p_unmanaged, Ref<CSharpScript> *p_script, bool p_ref_counted) {
+	EngineCallScope scope;
 	CSharpLanguage::tie_user_managed_to_unmanaged(p_gchandle_intptr, p_unmanaged, p_script, p_ref_counted);
 }
 
 void godotsharp_internal_tie_managed_to_unmanaged_with_pre_setup(GCHandleIntPtr p_gchandle_intptr, Object *p_unmanaged) {
+	EngineCallScope scope;
 	CSharpLanguage::tie_managed_to_unmanaged_with_pre_setup(p_gchandle_intptr, p_unmanaged);
 }
 
 void godotsharp_internal_new_csharp_script(Ref<CSharpScript> *r_dest) {
+	EngineCallScope scope;
 	memnew_placement(r_dest, Ref<CSharpScript>(memnew(CSharpScript)));
 }
 
 void godotsharp_internal_editor_file_system_update_files(const PackedStringArray &p_script_paths) {
+	EngineCallScope scope;
 #ifdef TOOLS_ENABLED
 	// If the EditorFileSystem singleton is available, update the file;
 	// otherwise, the file will be updated when the singleton becomes available.
@@ -425,6 +573,7 @@ void godotsharp_internal_editor_file_system_update_files(const PackedStringArray
 }
 
 bool godotsharp_internal_script_load(const String *p_path, Ref<CSharpScript> *r_dest) {
+	EngineCallScope scope;
 	Ref<Resource> res = ResourceLoader::load(*p_path);
 	if (res.is_valid()) {
 		memnew_placement(r_dest, Ref<CSharpScript>(res));
@@ -436,11 +585,13 @@ bool godotsharp_internal_script_load(const String *p_path, Ref<CSharpScript> *r_
 }
 
 void godotsharp_internal_reload_registered_script(CSharpScript *p_script) {
+	EngineCallScope scope;
 	CRASH_COND(!p_script);
 	CSharpScript::reload_registered_script(Ref<CSharpScript>(p_script));
 }
 
 void godotsharp_array_filter_godot_objects_by_native(StringName *p_native_name, const Array *p_input, Array *r_output) {
+	EngineCallScope scope;
 	memnew_placement(r_output, Array);
 
 	for (int i = 0; i < p_input->size(); ++i) {
@@ -451,6 +602,7 @@ void godotsharp_array_filter_godot_objects_by_native(StringName *p_native_name, 
 }
 
 void godotsharp_array_filter_godot_objects_by_non_native(const Array *p_input, Array *r_output) {
+	EngineCallScope scope;
 	memnew_placement(r_output, Array);
 
 	for (int i = 0; i < p_input->size(); ++i) {
@@ -463,6 +615,7 @@ void godotsharp_array_filter_godot_objects_by_non_native(const Array *p_input, A
 }
 
 void godotsharp_ref_new_from_ref_counted_ptr(Ref<RefCounted> *r_dest, RefCounted *p_ref_counted_ptr) {
+	EngineCallScope scope;
 	memnew_placement(r_dest, Ref<RefCounted>(p_ref_counted_ptr));
 }
 
@@ -475,18 +628,22 @@ void godotsharp_ref_destroy(Ref<RefCounted> *p_instance) {
 }
 
 void godotsharp_string_name_new_from_string(StringName *r_dest, const String *p_name) {
+	EngineCallScope scope;
 	memnew_placement(r_dest, StringName(*p_name));
 }
 
 void godotsharp_node_path_new_from_string(NodePath *r_dest, const String *p_name) {
+	EngineCallScope scope;
 	memnew_placement(r_dest, NodePath(*p_name));
 }
 
 void godotsharp_string_name_as_string(String *r_dest, const StringName *p_name) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, String(p_name->string()));
 }
 
 void godotsharp_node_path_as_string(String *r_dest, const NodePath *p_np) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, String(p_np->operator String()));
 }
 
@@ -581,11 +738,13 @@ godot_packed_array godotsharp_packed_color_array_new_mem_copy(const Color *p_src
 }
 
 void godotsharp_packed_string_array_add(PackedStringArray *r_dest, const String *p_element) {
+	EngineCallScope engine_call;
 	r_dest->append(*p_element);
 }
 
 void godotsharp_callable_new_with_delegate(GCHandleIntPtr p_delegate_handle, void *p_trampoline,
 		const Object *p_object, Callable *r_callable) {
+	EngineCallScope scope;
 	// TODO: Use pooling for ManagedCallable instances.
 	ObjectID objid = p_object ? p_object->get_instance_id() : ObjectID();
 	CallableCustom *managed_callable = memnew(ManagedCallable(p_delegate_handle, p_trampoline, objid));
@@ -594,6 +753,7 @@ void godotsharp_callable_new_with_delegate(GCHandleIntPtr p_delegate_handle, voi
 
 bool godotsharp_callable_get_data_for_marshalling(const Callable *p_callable,
 		GCHandleIntPtr *r_delegate_handle, void **r_trampoline, Object **r_object, StringName *r_name) {
+	EngineCallScope scope;
 	if (p_callable->is_custom()) {
 		CallableCustom *custom = p_callable->get_custom();
 		CallableCustom::CompareEqualFunc compare_equal_func = custom->get_compare_equal_func();
@@ -637,6 +797,7 @@ bool godotsharp_callable_get_data_for_marshalling(const Callable *p_callable,
 }
 
 godot_variant godotsharp_callable_call(Callable *p_callable, const Variant **p_args, const int32_t p_arg_count, Callable::CallError *p_call_error) {
+	EngineCallScope scope;
 	godot_variant ret;
 	memnew_placement(&ret, Variant);
 
@@ -648,6 +809,7 @@ godot_variant godotsharp_callable_call(Callable *p_callable, const Variant **p_a
 }
 
 void godotsharp_callable_call_deferred(Callable *p_callable, const Variant **p_args, const int32_t p_arg_count) {
+	EngineCallScope scope;
 	p_callable->call_deferredp(p_args, p_arg_count);
 }
 
@@ -675,10 +837,12 @@ float godotsharp_color_get_ok_hsl_l(const Color *p_self) {
 // gdnative.h
 
 void godotsharp_method_bind_ptrcall(MethodBind *p_method_bind, Object *p_instance, const void **p_args, void *p_ret) {
+	EngineCallScope scope;
 	p_method_bind->ptrcall(p_instance, p_args, p_ret);
 }
 
 godot_variant godotsharp_method_bind_call(MethodBind *p_method_bind, Object *p_instance, const godot_variant **p_args, const int32_t p_arg_count, Callable::CallError *p_call_error) {
+	EngineCallScope scope;
 	godot_variant ret;
 	memnew_placement(&ret, Variant());
 
@@ -692,18 +856,22 @@ godot_variant godotsharp_method_bind_call(MethodBind *p_method_bind, Object *p_i
 // variant.h
 
 void godotsharp_variant_new_copy(godot_variant *r_dest, const Variant *p_src) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_src));
 }
 
 void godotsharp_variant_new_string_name(godot_variant *r_dest, const StringName *p_s) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_s));
 }
 
 void godotsharp_variant_new_node_path(godot_variant *r_dest, const NodePath *p_np) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_np));
 }
 
 void godotsharp_variant_new_object(godot_variant *r_dest, const Object *p_obj) {
+	EngineCallScope scope;
 	memnew_placement(r_dest, Variant(p_obj));
 }
 
@@ -728,50 +896,62 @@ void godotsharp_variant_new_aabb(godot_variant *r_dest, const AABB *p_aabb) {
 }
 
 void godotsharp_variant_new_dictionary(godot_variant *r_dest, const Dictionary *p_dict) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_dict));
 }
 
 void godotsharp_variant_new_array(godot_variant *r_dest, const Array *p_arr) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_arr));
 }
 
 void godotsharp_variant_new_packed_byte_array(godot_variant *r_dest, const PackedByteArray *p_pba) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pba));
 }
 
 void godotsharp_variant_new_packed_int32_array(godot_variant *r_dest, const PackedInt32Array *p_pia) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pia));
 }
 
 void godotsharp_variant_new_packed_int64_array(godot_variant *r_dest, const PackedInt64Array *p_pia) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pia));
 }
 
 void godotsharp_variant_new_packed_float32_array(godot_variant *r_dest, const PackedFloat32Array *p_pra) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pra));
 }
 
 void godotsharp_variant_new_packed_float64_array(godot_variant *r_dest, const PackedFloat64Array *p_pra) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pra));
 }
 
 void godotsharp_variant_new_packed_string_array(godot_variant *r_dest, const PackedStringArray *p_psa) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_psa));
 }
 
 void godotsharp_variant_new_packed_vector2_array(godot_variant *r_dest, const PackedVector2Array *p_pv2a) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pv2a));
 }
 
 void godotsharp_variant_new_packed_vector3_array(godot_variant *r_dest, const PackedVector3Array *p_pv3a) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pv3a));
 }
 
 void godotsharp_variant_new_packed_vector4_array(godot_variant *r_dest, const PackedVector4Array *p_pv4a) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pv4a));
 }
 
 void godotsharp_variant_new_packed_color_array(godot_variant *r_dest, const PackedColorArray *p_pca) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(*p_pca));
 }
 
@@ -788,6 +968,7 @@ double godotsharp_variant_as_float(const Variant *p_self) {
 }
 
 godot_string godotsharp_variant_as_string(const Variant *p_self) {
+	EngineCallScope scope;
 	godot_string raw_dest;
 	String *dest = (String *)&raw_dest;
 	memnew_placement(dest, String(p_self->operator String()));
@@ -907,6 +1088,7 @@ godot_color godotsharp_variant_as_color(const Variant *p_self) {
 }
 
 godot_string_name godotsharp_variant_as_string_name(const Variant *p_self) {
+	EngineCallScope scope;
 	godot_string_name raw_dest;
 	StringName *dest = (StringName *)&raw_dest;
 	memnew_placement(dest, StringName(p_self->operator StringName()));
@@ -1026,6 +1208,7 @@ godot_packed_array godotsharp_variant_as_packed_color_array(const Variant *p_sel
 }
 
 bool godotsharp_variant_equals(const godot_variant *p_a, const godot_variant *p_b) {
+	EngineCallScope engine_call;
 	return *reinterpret_cast<const Variant *>(p_a) == *reinterpret_cast<const Variant *>(p_b);
 }
 
@@ -1039,12 +1222,14 @@ void godotsharp_string_new_with_utf16_chars(String *r_dest, const char16_t *p_co
 // string_name.h
 
 void godotsharp_string_name_new_copy(StringName *r_dest, const StringName *p_src) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, StringName(*p_src));
 }
 
 // node_path.h
 
 void godotsharp_node_path_new_copy(NodePath *r_dest, const NodePath *p_src) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, NodePath(*p_src));
 }
 
@@ -1055,10 +1240,12 @@ void godotsharp_array_new(Array *r_dest) {
 }
 
 void godotsharp_array_new_copy(Array *r_dest, const Array *p_src) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Array(*p_src));
 }
 
 godot_variant *godotsharp_array_ptrw(godot_array *p_self) {
+	EngineCallScope engine_call;
 	return reinterpret_cast<godot_variant *>(&reinterpret_cast<Array *>(p_self)->operator[](0));
 }
 
@@ -1069,6 +1256,7 @@ void godotsharp_dictionary_new(Dictionary *r_dest) {
 }
 
 void godotsharp_dictionary_new_copy(Dictionary *r_dest, const Dictionary *p_src) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Dictionary(*p_src));
 }
 
@@ -1221,16 +1409,19 @@ void godotsharp_dictionary_destroy(Dictionary *p_self) {
 // Array
 
 int32_t godotsharp_array_add(Array *p_self, const Variant *p_item) {
+	EngineCallScope scope;
 	p_self->append(*p_item);
 	return p_self->size();
 }
 
 int32_t godotsharp_array_add_range(Array *p_self, const Array *p_collection) {
+	EngineCallScope scope;
 	p_self->append_array(*p_collection);
 	return p_self->size();
 }
 
 int32_t godotsharp_array_binary_search(const Array *p_self, int32_t p_index, int32_t p_length, const Variant *p_value) {
+	EngineCallScope engine_call;
 	ERR_FAIL_COND_V(p_index < 0, -1);
 	ERR_FAIL_COND_V(p_length < 0, -1);
 	ERR_FAIL_COND_V(p_self->size() - p_index < p_length, -1);
@@ -1258,30 +1449,37 @@ int32_t godotsharp_array_binary_search(const Array *p_self, int32_t p_index, int
 }
 
 void godotsharp_array_duplicate(const Array *p_self, bool p_deep, Array *r_dest) {
+	EngineCallScope scope;
 	memnew_placement(r_dest, Array(p_self->duplicate(p_deep)));
 }
 
 void godotsharp_array_fill(Array *p_self, const Variant *p_value) {
+	EngineCallScope scope;
 	p_self->fill(*p_value);
 }
 
 int32_t godotsharp_array_index_of(const Array *p_self, const Variant *p_item, int32_t p_index = 0) {
+	EngineCallScope engine_call;
 	return p_self->find(*p_item, p_index);
 }
 
 void godotsharp_array_insert(Array *p_self, int32_t p_index, const Variant *p_item) {
+	EngineCallScope scope;
 	p_self->insert(p_index, *p_item);
 }
 
 int32_t godotsharp_array_last_index_of(const Array *p_self, const Variant *p_item, int32_t p_index) {
+	EngineCallScope engine_call;
 	return p_self->rfind(*p_item, p_index);
 }
 
 void godotsharp_array_make_read_only(Array *p_self) {
+	EngineCallScope engine_call;
 	p_self->make_read_only();
 }
 
 void godotsharp_array_set_typed(Array *p_self, uint32_t p_elem_type, const StringName *p_elem_class_name, const Ref<CSharpScript> *p_elem_script) {
+	EngineCallScope scope;
 	StringName elem_class_name = *p_elem_class_name;
 	if (p_elem_script && p_elem_script->is_valid()) {
 		elem_class_name = p_elem_script->ptr()->get_instance_base_type();
@@ -1290,54 +1488,67 @@ void godotsharp_array_set_typed(Array *p_self, uint32_t p_elem_type, const Strin
 }
 
 bool godotsharp_array_is_typed(const Array *p_self) {
+	EngineCallScope engine_call;
 	return p_self->is_typed();
 }
 
 void godotsharp_array_max(const Array *p_self, Variant *r_value) {
+	EngineCallScope engine_call;
 	*r_value = p_self->max();
 }
 
 void godotsharp_array_min(const Array *p_self, Variant *r_value) {
+	EngineCallScope engine_call;
 	*r_value = p_self->min();
 }
 
 void godotsharp_array_pick_random(const Array *p_self, Variant *r_value) {
+	EngineCallScope engine_call;
 	*r_value = p_self->pick_random();
 }
 
 bool godotsharp_array_recursive_equal(const Array *p_self, const Array *p_other) {
+	EngineCallScope engine_call;
 	return p_self->recursive_equal(*p_other, 0);
 }
 
 void godotsharp_array_remove_at(Array *p_self, int32_t p_index) {
+	EngineCallScope scope;
 	p_self->remove_at(p_index);
 }
 
 int64_t godotsharp_array_resize(Array *p_self, int32_t p_new_size) {
+	EngineCallScope scope;
 	return (int64_t)p_self->resize(p_new_size);
 }
 
 void godotsharp_array_reverse(Array *p_self) {
+	EngineCallScope engine_call;
 	p_self->reverse();
 }
 
 void godotsharp_array_shuffle(Array *p_self) {
+	EngineCallScope engine_call;
 	p_self->shuffle();
 }
 
 void godotsharp_array_slice(Array *p_self, int32_t p_start, int32_t p_end, int32_t p_step, bool p_deep, Array *r_dest) {
+	EngineCallScope scope;
 	memnew_placement(r_dest, Array(p_self->slice(p_start, p_end, p_step, p_deep)));
 }
 
 void godotsharp_array_sort(Array *p_self) {
+	EngineCallScope engine_call;
 	p_self->sort();
 }
 
 void godotsharp_array_to_string(const Array *p_self, String *r_str) {
+	EngineCallScope scope;
 	*r_str = Variant(*p_self).operator String();
 }
 
 void godotsharp_packed_byte_array_compress(const PackedByteArray *p_src, int p_mode, PackedByteArray *r_dst) {
+	EngineCallScope engine_call;
 	if (p_src->size() > 0) {
 		Compression::Mode mode = (Compression::Mode)(p_mode);
 		r_dst->resize(Compression::get_max_compressed_buffer_size(p_src->size(), mode));
@@ -1349,6 +1560,7 @@ void godotsharp_packed_byte_array_compress(const PackedByteArray *p_src, int p_m
 }
 
 void godotsharp_packed_byte_array_decompress(const PackedByteArray *p_src, int64_t p_buffer_size, int p_mode, PackedByteArray *r_dst) {
+	EngineCallScope engine_call;
 	int64_t buffer_size = p_buffer_size;
 	Compression::Mode mode = (Compression::Mode)(p_mode);
 
@@ -1367,6 +1579,7 @@ void godotsharp_packed_byte_array_decompress(const PackedByteArray *p_src, int64
 }
 
 void godotsharp_packed_byte_array_decompress_dynamic(const PackedByteArray *p_src, int64_t p_max_output_size, int p_mode, PackedByteArray *r_dst) {
+	EngineCallScope engine_call;
 	int64_t max_output_size = p_max_output_size;
 	Compression::Mode mode = (Compression::Mode)(p_mode);
 
@@ -1381,6 +1594,7 @@ void godotsharp_packed_byte_array_decompress_dynamic(const PackedByteArray *p_sr
 // Dictionary
 
 bool godotsharp_dictionary_try_get_value(const Dictionary *p_self, const Variant *p_key, Variant *r_value) {
+	EngineCallScope engine_call;
 	const Variant *ret = p_self->getptr(*p_key);
 	if (ret == nullptr) {
 		memnew_placement(r_value, Variant());
@@ -1391,59 +1605,73 @@ bool godotsharp_dictionary_try_get_value(const Dictionary *p_self, const Variant
 }
 
 void godotsharp_dictionary_set_value(Dictionary *p_self, const Variant *p_key, const Variant *p_value) {
+	EngineCallScope scope;
 	p_self->operator[](*p_key) = *p_value;
 }
 
 void godotsharp_dictionary_keys(const Dictionary *p_self, Array *r_dest) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Array(p_self->keys()));
 }
 
 void godotsharp_dictionary_values(const Dictionary *p_self, Array *r_dest) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Array(p_self->values()));
 }
 
 int32_t godotsharp_dictionary_count(const Dictionary *p_self) {
+	EngineCallScope engine_call;
 	return p_self->size();
 }
 
 void godotsharp_dictionary_key_value_pair_at(const Dictionary *p_self, int32_t p_index, Variant *r_key, Variant *r_value) {
+	EngineCallScope engine_call;
 	memnew_placement(r_key, Variant(p_self->get_key_at_index(p_index)));
 	memnew_placement(r_value, Variant(p_self->get_value_at_index(p_index)));
 }
 
 void godotsharp_dictionary_add(Dictionary *p_self, const Variant *p_key, const Variant *p_value) {
+	EngineCallScope scope;
 	p_self->operator[](*p_key) = *p_value;
 }
 
 void godotsharp_dictionary_clear(Dictionary *p_self) {
+	EngineCallScope scope;
 	p_self->clear();
 }
 
 bool godotsharp_dictionary_contains_key(const Dictionary *p_self, const Variant *p_key) {
+	EngineCallScope engine_call;
 	return p_self->has(*p_key);
 }
 
 void godotsharp_dictionary_duplicate(const Dictionary *p_self, bool p_deep, Dictionary *r_dest) {
+	EngineCallScope scope;
 	memnew_placement(r_dest, Dictionary(p_self->duplicate(p_deep)));
 }
 
 void godotsharp_dictionary_merge(Dictionary *p_self, const Dictionary *p_dictionary, bool p_overwrite) {
+	EngineCallScope scope;
 	p_self->merge(*p_dictionary, p_overwrite);
 }
 
 bool godotsharp_dictionary_recursive_equal(const Dictionary *p_self, const Dictionary *p_other) {
+	EngineCallScope engine_call;
 	return p_self->recursive_equal(*p_other, 0);
 }
 
 bool godotsharp_dictionary_remove_key(Dictionary *p_self, const Variant *p_key) {
+	EngineCallScope scope;
 	return p_self->erase(*p_key);
 }
 
 void godotsharp_dictionary_make_read_only(Dictionary *p_self) {
+	EngineCallScope engine_call;
 	p_self->make_read_only();
 }
 
 void godotsharp_dictionary_set_typed(Dictionary *p_self, uint32_t p_key_type, const StringName *p_key_class_name, const Ref<CSharpScript> *p_key_script, uint32_t p_value_type, const StringName *p_value_class_name, const Ref<CSharpScript> *p_value_script) {
+	EngineCallScope scope;
 	StringName key_class_name = *p_key_class_name;
 	if (p_key_script && p_key_script->is_valid()) {
 		key_class_name = p_key_script->ptr()->get_instance_base_type();
@@ -1456,38 +1684,47 @@ void godotsharp_dictionary_set_typed(Dictionary *p_self, uint32_t p_key_type, co
 }
 
 bool godotsharp_dictionary_is_typed_key(const Dictionary *p_self) {
+	EngineCallScope engine_call;
 	return p_self->is_typed_key();
 }
 
 bool godotsharp_dictionary_is_typed_value(const Dictionary *p_self) {
+	EngineCallScope engine_call;
 	return p_self->is_typed_value();
 }
 
 uint32_t godotsharp_dictionary_get_typed_key_builtin(const Dictionary *p_self) {
+	EngineCallScope engine_call;
 	return p_self->get_typed_key_builtin();
 }
 
 uint32_t godotsharp_dictionary_get_typed_value_builtin(const Dictionary *p_self) {
+	EngineCallScope engine_call;
 	return p_self->get_typed_value_builtin();
 }
 
 void godotsharp_dictionary_get_typed_key_class_name(const Dictionary *p_self, StringName *r_dest) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, StringName(p_self->get_typed_key_class_name()));
 }
 
 void godotsharp_dictionary_get_typed_value_class_name(const Dictionary *p_self, StringName *r_dest) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, StringName(p_self->get_typed_value_class_name()));
 }
 
 void godotsharp_dictionary_get_typed_key_script(const Dictionary *p_self, Variant *r_dest) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(p_self->get_typed_key_script()));
 }
 
 void godotsharp_dictionary_get_typed_value_script(const Dictionary *p_self, Variant *r_dest) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, Variant(p_self->get_typed_value_script()));
 }
 
 void godotsharp_dictionary_to_string(const Dictionary *p_self, String *r_str) {
+	EngineCallScope scope;
 	*r_str = Variant(*p_self).operator String();
 }
 
@@ -1516,42 +1753,52 @@ void godotsharp_string_to_kebab_case(const String *p_self, String *r_kebab_case)
 }
 
 void godotsharp_node_path_get_as_property_path(const NodePath *p_ptr, NodePath *r_dest) {
+	EngineCallScope engine_call;
 	memnew_placement(r_dest, NodePath(p_ptr->get_as_property_path()));
 }
 
 void godotsharp_node_path_get_concatenated_names(const NodePath *p_self, String *r_subnames) {
+	EngineCallScope engine_call;
 	memnew_placement(r_subnames, String(p_self->get_concatenated_names()));
 }
 
 void godotsharp_node_path_get_concatenated_subnames(const NodePath *p_self, String *r_subnames) {
+	EngineCallScope engine_call;
 	memnew_placement(r_subnames, String(p_self->get_concatenated_subnames()));
 }
 
 void godotsharp_node_path_get_name(const NodePath *p_self, uint32_t p_idx, String *r_name) {
+	EngineCallScope engine_call;
 	memnew_placement(r_name, String(p_self->get_name(p_idx)));
 }
 
 int32_t godotsharp_node_path_get_name_count(const NodePath *p_self) {
+	EngineCallScope engine_call;
 	return p_self->get_name_count();
 }
 
 void godotsharp_node_path_get_subname(const NodePath *p_self, uint32_t p_idx, String *r_subname) {
+	EngineCallScope engine_call;
 	memnew_placement(r_subname, String(p_self->get_subname(p_idx)));
 }
 
 int32_t godotsharp_node_path_get_subname_count(const NodePath *p_self) {
+	EngineCallScope engine_call;
 	return p_self->get_subname_count();
 }
 
 bool godotsharp_node_path_is_absolute(const NodePath *p_self) {
+	EngineCallScope engine_call;
 	return p_self->is_absolute();
 }
 
 bool godotsharp_node_path_equals(const NodePath *p_self, const NodePath *p_other) {
+	EngineCallScope engine_call;
 	return *p_self == *p_other;
 }
 
 int godotsharp_node_path_hash(const NodePath *p_self) {
+	EngineCallScope engine_call;
 	return p_self->hash();
 }
 
@@ -1590,6 +1837,7 @@ uint32_t godotsharp_rand_from_seed(uint64_t p_seed, uint64_t *r_new_seed) {
 }
 
 void godotsharp_weakref(Object *p_ptr, Ref<RefCounted> *r_weak_ref) {
+	EngineCallScope scope;
 	if (!p_ptr) {
 		return;
 	}
@@ -1614,30 +1862,37 @@ void godotsharp_weakref(Object *p_ptr, Ref<RefCounted> *r_weak_ref) {
 }
 
 void godotsharp_print(const godot_string *p_what) {
+	EngineCallScope scope;
 	print_line(*reinterpret_cast<const String *>(p_what));
 }
 
 void godotsharp_print_rich(const godot_string *p_what) {
+	EngineCallScope scope;
 	print_line_rich(*reinterpret_cast<const String *>(p_what));
 }
 
 void godotsharp_printerr(const godot_string *p_what) {
+	EngineCallScope scope;
 	print_error(*reinterpret_cast<const String *>(p_what));
 }
 
 void godotsharp_printt(const godot_string *p_what) {
+	EngineCallScope scope;
 	print_line(*reinterpret_cast<const String *>(p_what));
 }
 
 void godotsharp_prints(const godot_string *p_what) {
+	EngineCallScope scope;
 	print_line(*reinterpret_cast<const String *>(p_what));
 }
 
 void godotsharp_printraw(const godot_string *p_what) {
+	EngineCallScope scope;
 	OS::get_singleton()->print("%s", reinterpret_cast<const String *>(p_what)->utf8().get_data());
 }
 
 void godotsharp_err_print_error(const godot_string *p_function, const godot_string *p_file, int32_t p_line, const godot_string *p_error, const godot_string *p_message, bool p_editor_notify, ErrorHandlerType p_type) {
+	EngineCallScope scope;
 	_err_print_error(
 			reinterpret_cast<const String *>(p_function)->utf8().get_data(),
 			reinterpret_cast<const String *>(p_file)->utf8().get_data(),
@@ -1648,12 +1903,14 @@ void godotsharp_err_print_error(const godot_string *p_function, const godot_stri
 }
 
 void godotsharp_var_to_str(const godot_variant *p_var, godot_string *r_ret) {
+	EngineCallScope scope;
 	const Variant &var = *reinterpret_cast<const Variant *>(p_var);
 	String &vars = *memnew_placement(r_ret, String);
 	VariantWriter::write_to_string(var, vars);
 }
 
 void godotsharp_str_to_var(const godot_string *p_str, godot_variant *r_ret) {
+	EngineCallScope scope;
 	Variant ret;
 
 	VariantParser::StreamString ss;
@@ -1671,6 +1928,7 @@ void godotsharp_str_to_var(const godot_string *p_str, godot_variant *r_ret) {
 }
 
 void godotsharp_var_to_bytes(const godot_variant *p_var, bool p_full_objects, godot_packed_array *r_bytes) {
+	EngineCallScope scope;
 	const Variant &var = *reinterpret_cast<const Variant *>(p_var);
 	PackedByteArray &bytes = *memnew_placement(r_bytes, PackedByteArray);
 
@@ -1683,6 +1941,7 @@ void godotsharp_var_to_bytes(const godot_variant *p_var, bool p_full_objects, go
 }
 
 void godotsharp_bytes_to_var(const godot_packed_array *p_bytes, bool p_allow_objects, godot_variant *r_ret) {
+	EngineCallScope scope;
 	const PackedByteArray *bytes = reinterpret_cast<const PackedByteArray *>(p_bytes);
 	Variant ret;
 	Error err = decode_variant(ret, bytes->ptr(), bytes->size(), nullptr, p_allow_objects);
@@ -1693,10 +1952,12 @@ void godotsharp_bytes_to_var(const godot_packed_array *p_bytes, bool p_allow_obj
 }
 
 int godotsharp_hash(const godot_variant *p_var) {
+	EngineCallScope engine_call;
 	return reinterpret_cast<const Variant *>(p_var)->hash();
 }
 
 void godotsharp_convert(const godot_variant *p_what, int32_t p_type, godot_variant *r_ret) {
+	EngineCallScope scope;
 	const Variant *args[1] = { reinterpret_cast<const Variant *>(p_what) };
 	Callable::CallError ce;
 	Variant ret;
@@ -1711,10 +1972,12 @@ void godotsharp_convert(const godot_variant *p_what, int32_t p_type, godot_varia
 }
 
 Object *godotsharp_instance_from_id(uint64_t p_instance_id) {
+	EngineCallScope scope;
 	return ObjectDB::get_instance(ObjectID(p_instance_id));
 }
 
 void godotsharp_object_to_string(Object *p_ptr, godot_string *r_str) {
+	EngineCallScope scope;
 #ifdef DEBUG_ENABLED
 	// Cannot happen in C#; would get an ObjectDisposedException instead.
 	CRASH_COND(p_ptr == nullptr);
@@ -1762,12 +2025,13 @@ static const void *unmanaged_callbacks[]{
 	(void *)godotsharp_internal_object_disposed,
 	(void *)godotsharp_internal_refcounted_disposed,
 	(void *)godotsharp_internal_signal_awaiter_connect,
+	(void *)godotsharp_internal_construct,
 	(void *)godotsharp_internal_tie_native_managed_to_unmanaged,
 	(void *)godotsharp_internal_tie_user_managed_to_unmanaged,
 	(void *)godotsharp_internal_tie_managed_to_unmanaged_with_pre_setup,
 	(void *)godotsharp_internal_unmanaged_get_script_instance_managed,
 	(void *)godotsharp_internal_unmanaged_get_instance_binding_managed,
-	(void *)godotsharp_internal_unmanaged_instance_binding_create_managed,
+	(void *)godotsharp_internal_unmanaged_instance_binding_let_go_of_managed,
 	(void *)godotsharp_internal_new_csharp_script,
 	(void *)godotsharp_internal_script_load,
 	(void *)godotsharp_internal_reload_registered_script,

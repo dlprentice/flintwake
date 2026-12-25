@@ -712,6 +712,8 @@ Error GLTFDocument::_encode_buffer_glb(Ref<GLTFState> p_state) {
 		}
 		file->create(FileAccess::ACCESS_RESOURCES);
 		file->store_buffer(buffer_data.ptr(), buffer_data.size());
+		err = file->finish_writing();
+		ERR_FAIL_COND_V(err != OK, err);
 		gltf_buffer["uri"] = bin_filename;
 		gltf_buffer["byteLength"] = buffer_data.size();
 		buffers.push_back(gltf_buffer);
@@ -750,6 +752,8 @@ Error GLTFDocument::_encode_buffer_bins(Ref<GLTFState> p_state) {
 			return err;
 		}
 		file->store_buffer(buffer_data.ptr(), buffer_data.size());
+		err = file->finish_writing();
+		ERR_FAIL_COND_V(err != OK, err);
 		gltf_buffer["uri"] = bin_filename;
 		gltf_buffer["byteLength"] = buffer_data.size();
 		buffers.push_back(gltf_buffer);
@@ -6874,6 +6878,7 @@ Error GLTFDocument::_serialize_file(Ref<GLTFState> p_state) {
 				file->store_8(0);
 			}
 		}
+		err = file->finish_writing();
 	} else {
 		err = _encode_buffer_bins(p_state);
 		ERR_FAIL_COND_V(err != OK, err);
@@ -6883,6 +6888,7 @@ Error GLTFDocument::_serialize_file(Ref<GLTFState> p_state) {
 
 		String json = JSON::stringify(p_state->json, "", true, true);
 		file->store_string(json);
+		err = file->finish_writing();
 	}
 	return err;
 }

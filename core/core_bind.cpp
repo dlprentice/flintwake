@@ -1467,6 +1467,7 @@ void Thread::_start_func(void *p_ud) {
 	Ref<Thread> *tud = (Ref<Thread> *)p_ud;
 	Ref<Thread> t = *tud;
 	memdelete(tud);
+	::Thread::mark_as_script_thread(); // Nothing in the engine waits for it.
 
 	if (!t->target_callable.is_valid()) {
 		t->running.clear();

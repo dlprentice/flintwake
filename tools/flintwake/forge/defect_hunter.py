@@ -536,6 +536,7 @@ def hunt_defects(
             }
 
         orig_cam_fov: float | None = None
+        probe_viewport: dict[str, str] = {}
         probe_supports_cam_override = False
         probe_supports_cam_fov = False
         if client is not None:
@@ -560,8 +561,13 @@ def hunt_defects(
                 dv_resp, dv_err, _ = client.call_tool("diag_viewports", {})
                 dv = dv_resp if not dv_err else {}
             vp_list = dv.get("viewports", []) if isinstance(dv, dict) else []
-            if vp_list and isinstance(vp_list[0], dict):
-                cand_cam = vp_list[0].get("active_camera_3d")
+            # A sweep of a SubViewport is probed there, with its own camera: only the root viewport takes a camera for one probe.
+            swept = str(manifest.get("viewport") or "/root")
+            probe_viewport = {} if swept == "/root" else {"viewport": swept}
+            probe_supports_cam_override = probe_supports_cam_override and not probe_viewport
+            entry = next((v for v in vp_list if isinstance(v, dict) and v.get("path", "/root") == swept), None)
+            if entry is not None:
+                cand_cam = entry.get("active_camera_3d")
                 if isinstance(cand_cam, str) and cand_cam.strip():
                     orig_cam_path = cand_cam.strip()
                     insp, i_err, _ = client.call_tool("node_inspect", {"path": orig_cam_path, "include_defaults": True})
@@ -728,7 +734,7 @@ def hunt_defects(
                                 )
                             if meta_ok:
                                 probe_camera_matched = True
-                                hits = probe.get("hits") or []
+                                hits = [] if probe.get("truncated") else probe.get("hits") or []  # Truncated: a nearer mesh may be missing.
                                 if hits:
                                     top = hits[0]
                                     world_pos = top.get("world_pos") or top.get("position")
@@ -757,7 +763,7 @@ def hunt_defects(
                             )
                             if pose_ok and fov_ok:
                                 probe, p_err, _ = client.call_tool(
-                                    "render_pixel_probe", {"x": px, "y": py, "radius": 2, "step": 1}
+                                    "render_pixel_probe", {"x": px, "y": py, "radius": 2, "step": 1, **probe_viewport}
                                 )
                                 if not p_err and isinstance(probe, dict) and probe.get("render_valid") is True:
                                     vp_sz = probe.get("viewport_size")
@@ -797,7 +803,7 @@ def hunt_defects(
                                         )
                                     if meta_ok:
                                         probe_camera_matched = True
-                                        hits = probe.get("hits") or []
+                                        hits = [] if probe.get("truncated") else probe.get("hits") or []  # Truncated: a nearer mesh may be missing.
                                         if hits:
                                             top = hits[0]
                                             world_pos = top.get("world_pos") or top.get("position")

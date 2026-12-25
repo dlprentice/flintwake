@@ -72,6 +72,11 @@ class AudioStreamPlaybackPolyphonic : public AudioStreamPlayback {
 		float volume_db = 0;
 		uint32_t id = 0;
 
+		// Audio-thread-only state for fading out after the end of a stream, as AudioServer does for the streams it plays.
+		AudioFrame last_frame = AudioFrame(0, 0);
+		bool ended = false;
+		int end_fade_position = 0;
+
 		Stream() :
 				active(false), pending_play(false), finish_request(false) {}
 	};

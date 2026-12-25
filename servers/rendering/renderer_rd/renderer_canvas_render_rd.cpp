@@ -1671,7 +1671,7 @@ bool RendererCanvasRenderRD::CanvasShaderData::is_valid() const {
 	if (version.is_valid()) {
 		RendererCanvasRenderRD *canvas_singleton = static_cast<RendererCanvasRenderRD *>(RendererCanvasRender::singleton);
 		MutexLock lock(canvas_singleton->shader.mutex);
-		return canvas_singleton->shader.canvas_shader.version_is_valid(version);
+		return check_compiled(canvas_singleton->shader.canvas_shader.version_is_valid(version));
 	} else {
 		return false;
 	}
@@ -3006,6 +3006,10 @@ void RendererCanvasRenderRD::_canvas_texture_invalidation_callback(bool p_delete
 }
 
 void RendererCanvasRenderRD::_render_batch(RD::DrawListID p_draw_list, CanvasShaderData *p_shader_data, RenderingDevice::FramebufferFormatID p_framebuffer_format, Light *p_lights, const Batch *p_batch, RenderingServerTypes::RenderInfo *r_render_info) {
+	if (unlikely(p_batch->instance_buffer.is_null())) {
+		return; // The card's memory is full. The next frame tries again.
+	}
+
 	{
 		RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton();
 
@@ -3293,7 +3297,9 @@ void RendererCanvasRenderRD::_add_to_batch(bool &r_batch_broken, Batch *&r_curre
 			r_current_batch->command_type == Item::Command::TYPE_NINEPATCH ||
 			r_current_batch->command_type == Item::Command::TYPE_PRIMITIVE);
 	r_current_batch->instance_count++;
-	memcpy(&state.instance_data[state.instance_data_index], &state.intermediary_instance_data, sizeof(InstanceData));
+	if (likely(state.instance_data)) { // Null when the card's memory is full.
+		memcpy(&state.instance_data[state.instance_data_index], &state.intermediary_instance_data, sizeof(InstanceData));
+	}
 	state.instance_data_index++;
 	if (state.instance_data_index >= state.max_instances_per_buffer) {
 		RD::get_singleton()->buffer_flush(r_current_batch->instance_buffer);

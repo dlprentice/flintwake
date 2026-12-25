@@ -48,6 +48,7 @@ class AudioBusLayout;
 
 class AudioServer : public Object {
 	GDCLASS(AudioServer, Object);
+	friend class TestAudioServerInternalsAccessor;
 
 public:
 	typedef void (*AudioCallback)(void *p_userdata);
@@ -61,6 +62,7 @@ private:
 	uint32_t buffer_size = 0;
 	uint64_t mix_count = 0;
 	uint64_t mix_frames = 0;
+	SafeFlag mixing_stopped;
 #ifdef DEBUG_ENABLED
 	SafeNumeric<uint64_t> prof_time;
 #endif
@@ -157,24 +159,37 @@ private:
 		AudioStreamPlaybackBusDetails *prev_bus_details = nullptr;
 		// The next few samples are stored here so we have some time to fade audio out if it ends abruptly at the beginning of the next mix.
 		AudioFrame lookahead[AuSC::LOOKAHEAD_BUFFER_SIZE];
-		// Audio-thread-only EOF lookahead drain state so trailing samples in [buffer_size..buffer_size+63] are never dropped.
-		uint32_t eof_drain_frames = 0;
+		// Audio-thread-only state for a stream that has ended but still has something left to play in the next mix step.
 		bool eof_reached = false;
+		uint32_t eof_drain_frames = 0; // Valid frames left in `lookahead`.
+		uint32_t eof_fade_position = 0; // Frames of the end fade already played.
+		AudioFrame eof_last_frame = AudioFrame(0, 0); // The level that the end fade starts from.
 	};
 
 	SafeList<AudioStreamPlaybackListNode *> playback_list;
 	SafeNumeric<int32_t> playback_stream_count;
-	SafeList<AudioStreamPlaybackBusDetails *> bus_details_graveyard;
+
+	// Bus details replaced on the main thread. A mix step that was already running may still be copying them.
+	struct RetiredBusDetails {
+		AudioStreamPlaybackBusDetails *bus_details = nullptr;
+		uint64_t mix_step = 0; // The last mix step that can have seen `bus_details`.
+
+		~RetiredBusDetails() { delete bus_details; }
+	};
+	SafeList<RetiredBusDetails *> bus_details_graveyard;
+	// Mix steps never overlap, because every driver holds its lock while mixing.
+	// Sequentially consistent on purpose: see `_retire_bus_details()`.
+	std::atomic<uint64_t> mix_steps_started = 0;
+	std::atomic<uint64_t> mix_steps_finished = 0;
+
 	uint64_t playback_stream_idle_since_msec = 0;
 	bool output_driver_sleeping = false;
 	void _delete_stream_playback(Ref<AudioStreamPlayback> p_playback);
 	void _delete_stream_playback_list_node(AudioStreamPlaybackListNode *p_node);
 	void _set_output_driver_sleep(bool p_enable);
 
+	void _retire_bus_details(AudioStreamPlaybackBusDetails *p_bus_details);
 	void _cleanup_lists();
-
-	// TODO document if this is necessary.
-	SafeList<AudioStreamPlaybackBusDetails *> bus_details_graveyard_frame_old;
 
 	Vector<Vector<AudioFrame>> temp_buffer; //temp_buffer for each level
 	Vector<AudioFrame> mix_buffer;
@@ -188,6 +203,7 @@ private:
 	void init_channels_and_buffers();
 
 	void _mix_step();
+	uint32_t _mix_end_fade(AudioFrame *p_buf, uint32_t p_from, AudioFrame p_last_frame, uint32_t p_position) const;
 	void _mix_step_for_channel(AudioFrame *p_out_buf, AudioFrame *p_source_buf, AudioFrame p_vol_start, AudioFrame p_vol_final, float p_attenuation_filter_cutoff_hz, float p_highshelf_gain, AudioFilterSW::Processor *p_processor_l, AudioFilterSW::Processor *p_processor_r);
 
 	// Should only be called on the main thread.
@@ -381,6 +397,7 @@ public:
 	void update_sample_playback_pitch_scale(const Ref<AudioSamplePlayback> &p_playback, float p_pitch_scale = 0.0f);
 
 	void fw_flush_stopped_playbacks(bool p_discard_mix_buffer = false);
+	void fw_stop_mixing();
 
 	AudioServer();
 	virtual ~AudioServer();

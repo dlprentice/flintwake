@@ -345,7 +345,7 @@ Error MovieWriterOGV::write_frame(const Ref<Image> &p_image, const int32_t *p_au
 	push_audio(p_audio_data);
 	push_video(p_image);
 
-	return OK;
+	return check_written(f);
 }
 
 void MovieWriterOGV::save_page(ogg_page page) {
@@ -441,6 +441,7 @@ void MovieWriterOGV::write_end() {
 	}
 
 	if (f.is_valid()) {
+		end_failed = check_written(f) != OK;
 		f.unref();
 	}
 }

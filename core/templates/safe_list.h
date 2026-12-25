@@ -80,6 +80,13 @@ public:
 			list->active_iterator_count++;
 		}
 
+		// Starts at the head. Count first: a node loaded before that could be freed before it's used.
+		explicit Iterator(SafeList *p_list) :
+				list(p_list) {
+			list->active_iterator_count++;
+			cursor = list->head.load();
+		}
+
 	public:
 		Iterator(const Iterator &p_other) :
 				cursor(p_other.cursor), list(p_other.list) {
@@ -192,7 +199,7 @@ public:
 	}
 
 	Iterator begin() {
-		return Iterator(head.load(), this);
+		return Iterator(this);
 	}
 
 	Iterator end() {

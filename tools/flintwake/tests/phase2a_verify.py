@@ -2,7 +2,7 @@
 """Automated Milestone 2A verification suite for Flintwake Engine.
 
 Verifies:
-  1. Stock Godot 4.8 API hashes (CORE=3328341454, EDITOR=4127424438) & zero Ffx/FSR3 dynamic exports.
+  1. Flintwake .5 API hashes & zero Ffx/FSR3 dynamic exports.
   2. ErrorPipe fd-only telemetry lane (zero errors_tail eviction), authoritative run_summary,
      and broken-shader certification (capture_frame.render_valid == False on broken shader).
   3. Live VK_EXT_memory_budget adaptive residency on RTX 4060, single-discount VMA fallback
@@ -11,11 +11,11 @@ Verifies:
      SYNC-HAZARD-READ-AFTER-WRITE, clean Forward+ render + --pso-telemetry + scene_info.pso.
   5. RenderingServer.force_draw() pre-draw SceneTree transform flush.
   6. MIT AMD FSR 3.1.4 native GLSL + FWUpscalerV1 Tier-1 loader (live compute plugin, mid-stream
-     fallback, symlink rejection) on BOTH RTX 4060 and Intel Mesa ANV under --gpu-validation=sync.
+     fallback, symlink rejection) on the RTX 4060, and on Intel Mesa ANV where intel_chip.py allows it, under
+     --gpu-validation=sync.
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import pathlib
@@ -25,6 +25,10 @@ import subprocess
 import sys
 import tempfile
 
+import intel_chip
+
+from gpu_queue import exclusive_card
+from test_api_compatibility import EXPECTED_CORE_HASH, EXPECTED_EDITOR_HASH
 from phase1b_verify import (
     FlintwakeMcpClient,
     GPU_LOCK,
@@ -38,8 +42,6 @@ from phase1b_verify import (
 
 QA_DIR = pathlib.Path("/var/tmp/flintwake-qa/verify-phase2a")
 LAYERS = pathlib.Path("/var/tmp/flintwake-vk-layers/usr")
-EXPECTED_CORE_HASH = "3328341454"
-EXPECTED_EDITOR_HASH = "4127424438"
 
 
 def call_ok(cli: FlintwakeMcpClient, name: str, arguments: dict | None = None) -> dict:
@@ -57,7 +59,7 @@ def layers_env(base: dict[str, str]) -> dict[str, str]:
 
 
 def test_api_hashes_and_symbols(editor: pathlib.Path) -> None:
-    print("[2A-1] Checking stock Godot 4.8 API hashes and dynamic symbol hygiene...", flush=True)
+    print("[2A-1] Checking Flintwake .5 API hashes and dynamic symbol hygiene...", flush=True)
     work = QA_DIR / "api-hashes"
     if work.exists():
         shutil.rmtree(work)
@@ -128,8 +130,7 @@ def test_error_pipe_shader_cert_and_vram(editor: pathlib.Path) -> None:
         "\t\t\t_textures.append(ImageTexture.create_from_image(img))\n"
     )
 
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
 
         # 1) Clean RTX 4060 run with VK_EXT_memory_budget + --gpu-validation=sync + --pso-telemetry
         sock1 = sock_dir / "clean.sock"
@@ -317,8 +318,7 @@ def test_syncval_gates_and_force_draw(editor: pathlib.Path) -> None:
         "\tget_tree().quit(0 if (c.g > 0.5 and c.r < 0.2 and c.b < 0.2) else 7)\n"
     )
 
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
 
         # 1) Fail-closed when validation layers unavailable
         env_no_layers = clean_env()
@@ -391,11 +391,15 @@ def test_syncval_gates_and_force_draw(editor: pathlib.Path) -> None:
         print(f"  PASS force_draw transform flush ({pix_line.strip()})", flush=True)
 
 
-def test_temporal_upscalers() -> None:
-    print("[2A-4] Running dual-GPU MIT FSR 3.1.4 + FWUpscalerV1 suite (RTX 4060 + Intel ANV)...", flush=True)
+def test_temporal_upscalers() -> bool:
+    """Returns whether the Intel chip was tested too."""
+    print("[2A-4] Running MIT FSR 3.1.4 + FWUpscalerV1 suite (RTX 4060, then Intel ANV)...", flush=True)
     script = ROOT / "tools/flintwake/tests/temporal_upscaler_verify.py"
     subprocess.run([sys.executable, str(script), "--require-device", "RTX 4060"], check=True)
-    subprocess.run([sys.executable, str(script), "--gpu-index", "0", "--require-device", "Intel"], check=True)
+    if intel_chip.skipped("2A-4 on Intel ANV"):
+        return False
+    subprocess.run([sys.executable, str(script), "--require-device", "Intel"], env={**os.environ, "VK_DRIVER_FILES": str(intel_chip.DRIVER)}, check=True)
+    return True
 
 
 def main() -> int:
@@ -404,8 +408,8 @@ def main() -> int:
     test_api_hashes_and_symbols(editor)
     test_error_pipe_shader_cert_and_vram(editor)
     test_syncval_gates_and_force_draw(editor)
-    test_temporal_upscalers()
-    print("PHASE2A_ALL_PASS", flush=True)
+    intel = test_temporal_upscalers()
+    print("PHASE2A_ALL_PASS" + ("" if intel else " (Intel chip SKIPPED, not tested)"), flush=True)
     return 0
 
 

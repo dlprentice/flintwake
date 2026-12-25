@@ -44,7 +44,8 @@ void main() {
 	if (any(lessThan(pos, params.source_size))) {
 #ifdef READ_TEXTURE
 		vec3 v = texelFetch(source_texture, pos, 0).rgb;
-		tmp_data[t] = max(v.r, max(v.g, v.b));
+		// One invalid pixel would make the average of the whole picture invalid.
+		tmp_data[t] = any(isnan(v)) ? 0.0 : clamp(max(v.r, max(v.g, v.b)), 0.0, 65504.0);
 #else
 		tmp_data[t] = imageLoad(source_luminance, pos).r;
 #endif

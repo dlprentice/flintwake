@@ -107,11 +107,11 @@ void _err_print_error(const char *p_function, const char *p_file, int p_line, co
 }
 
 // Main error printing function.
-void _err_print_error(const char *p_function, const char *p_file, int p_line, const char *p_error, const char *p_message, bool p_editor_notify, ErrorHandlerType p_type) {
+static void _err_print_error_impl(const char *p_function, const char *p_file, int p_line, const char *p_error, const char *p_message, bool p_editor_notify, ErrorHandlerType p_type, bool p_live_shader) {
 	if (!CoreGlobals::print_ready) {
 		const char *err_details = (p_message && *p_message) ? p_message : p_error;
 		_err_print_fallback(p_function, p_file, p_line, err_details, p_type, false);
-		ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, Vector<Ref<ScriptBacktrace>>());
+		ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, Vector<Ref<ScriptBacktrace>>(), p_live_shader);
 		return;
 	}
 
@@ -119,7 +119,7 @@ void _err_print_error(const char *p_function, const char *p_file, int p_line, co
 		// Fallback if we're already printing an error, to prevent infinite recursion.
 		const char *err_details = (p_message && *p_message) ? p_message : p_error;
 		_err_print_fallback(p_function, p_file, p_line, err_details, p_type, true);
-		ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, Vector<Ref<ScriptBacktrace>>());
+		ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, Vector<Ref<ScriptBacktrace>>(), p_live_shader);
 		return;
 	}
 
@@ -135,7 +135,7 @@ void _err_print_error(const char *p_function, const char *p_file, int p_line, co
 		_err_print_fallback(p_function, p_file, p_line, err_details, p_type, false);
 	}
 
-	ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, backtraces);
+	ErrorPipe::emit_error(p_function, p_file, p_line, p_error, p_message, p_type, backtraces, p_live_shader);
 
 	_global_lock();
 
@@ -148,6 +148,14 @@ void _err_print_error(const char *p_function, const char *p_file, int p_line, co
 	_global_unlock();
 
 	is_printing_error = false;
+}
+
+void _err_print_error(const char *p_function, const char *p_file, int p_line, const char *p_error, const char *p_message, bool p_editor_notify, ErrorHandlerType p_type) {
+	_err_print_error_impl(p_function, p_file, p_line, p_error, p_message, p_editor_notify, p_type, false);
+}
+
+void ErrorPipe::report_shader_rejection(const String &p_path, const String &p_message) {
+	_err_print_error_impl("check_compiled", p_path.utf8().get_data(), 0, p_message.utf8().get_data(), "", false, ERR_HANDLER_SHADER, true);
 }
 
 // For printing errors when we may crash at any point, so we must flush ASAP a lot of lines

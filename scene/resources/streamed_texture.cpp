@@ -40,7 +40,9 @@
 #include "core/string/print_string.h"
 #include "scene/resources/bit_map.h"
 #include "scene/resources/compressed_texture.h"
+#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/rendering_server.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include "modules/modules_enabled.gen.h"
 
@@ -107,7 +109,10 @@ bool StreamedTexture2D::texture_reload(uint8_t p_mip_level) {
 	}
 	// RenderingServer::texture_2d_create() allocates a server RID before RD creation;
 	// verify the underlying RD texture actually initialized before replacing or advancing _current_mip.
-	if (RS::get_singleton()->texture_get_rd_texture(new_texture).is_null()) {
+	// Read it from the storage directly. RenderingServer::texture_get_rd_texture() waits for the render thread, which can
+	// be waiting for this one in TextureStreaming::texture_remove(). RD renderers create the texture on this thread, so
+	// the result is already there. Others have no RD texture to check.
+	if (RSG::rasterizer->can_create_resources_async() && RSG::texture_storage->texture_get_rd_texture(new_texture).is_null()) {
 		RS::get_singleton()->free_rid(new_texture);
 		ERR_PRINT(vformat("Failed to initialize RD texture for %s at mip %d; preserving resident mip %d.", path_to_file, int(new_mip), int(current_mip)));
 		return false;

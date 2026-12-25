@@ -128,7 +128,7 @@ Error CryptoKeyMbedTLS::save(const String &p_path, bool p_public_only) {
 	size_t len = strlen((char *)w);
 	f->store_buffer(w, len);
 	mbedtls_platform_zeroize(w, sizeof(w)); // Zeroize temporary buffer.
-	return OK;
+	return f->finish_writing();
 }
 
 Error CryptoKeyMbedTLS::load_from_string(const String &p_string_key, bool p_public_only) {
@@ -295,7 +295,7 @@ Error X509CertificateMbedTLS::save(const String &p_path) {
 		f->store_buffer(w, wrote - 1); // don't write the string terminator
 		crt = crt->next;
 	}
-	return OK;
+	return f->finish_writing();
 }
 
 String X509CertificateMbedTLS::save_to_string() {

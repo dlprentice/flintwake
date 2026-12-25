@@ -1763,7 +1763,7 @@ void TextureStorage::texture_drawable_blit_rect(const TypedArray<RID> &p_texture
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
 	RendererRD::MaterialStorage::TexBlitMaterialData *m = static_cast<RendererRD::MaterialStorage::TexBlitMaterialData *>(material_storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_TEXTURE_BLIT));
-	if (!m) {
+	if (!m || !m->shader_data->valid) { // A shader that was rejected has no pipeline.
 		m = static_cast<RendererRD::MaterialStorage::TexBlitMaterialData *>(material_storage->material_get_data(tex_blit_shader.default_material, RendererRD::MaterialStorage::SHADER_TYPE_TEXTURE_BLIT));
 	}
 	// GUARDRAIL:: p_material MUST BE ShaderType TextureBlit
@@ -4920,6 +4920,20 @@ bool TextureStorage::render_target_is_raw_display_bypass(RID p_render_target) co
 	ERR_FAIL_NULL_V(rt, false);
 
 	return rt->raw_display_bypass;
+}
+
+void TextureStorage::render_target_set_color_8bit(RID p_render_target, bool p_enabled) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL(rt);
+
+	rt->color_8bit = p_enabled;
+}
+
+bool TextureStorage::render_target_is_color_8bit(RID p_render_target) const {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL_V(rt, false);
+
+	return rt->color_8bit;
 }
 
 void TextureStorage::render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) {

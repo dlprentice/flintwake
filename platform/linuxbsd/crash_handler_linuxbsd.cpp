@@ -48,6 +48,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <link.h>
+#include <unistd.h>
 
 #include <csignal>
 #include <cstdio>
@@ -211,6 +212,13 @@ static String find_debugsymbols(const String &p_exec_path) {
 	return p_exec_path;
 }
 
+// Allocates nothing and uses almost no stack.
+static void write_raw(const char *p_text) {
+	if (write(STDERR_FILENO, p_text, strlen(p_text)) < 0) {
+		return; // Nothing more can be done from here.
+	}
+}
+
 static void handle_crash(int sig) {
 	signal(SIGSEGV, SIG_DFL);
 	signal(SIGFPE, SIG_DFL);
@@ -226,6 +234,16 @@ static void handle_crash(int sig) {
 
 	void *bt_buffer[256];
 	size_t size = backtrace(bt_buffer, 256);
+
+	// Print the raw addresses before doing anything else. .NET can run this handler on a 16 KiB alternate
+	// signal stack, which the rest of this function can overflow. That would lose the original crash.
+	signal(SIGPIPE, SIG_IGN); // A closed stderr must not end the process before NOTIFICATION_CRASH.
+	write_raw(sig == SIGSEGV ? "\nCrashed with SIGSEGV in " : (sig == SIGFPE ? "\nCrashed with SIGFPE in " : "\nCrashed with SIGILL in "));
+	write_raw(GODOT_VERSION_FULL_NAME " (");
+	write_raw(GODOT_VERSION_HASH);
+	write_raw("). Raw backtrace, in case the full report below fails:\n");
+	backtrace_symbols_fd(bt_buffer, size, STDERR_FILENO);
+
 	String exec_path = find_debugsymbols(OS::get_singleton()->get_executable_path());
 
 	String msg;

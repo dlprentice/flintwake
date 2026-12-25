@@ -52,6 +52,9 @@ _BLENDER_ENV_ALLOWLIST = (
     "TERM",
     "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR",
+    "VK_LOADER_DRIVERS_DISABLE",  # These three keep programs away from a card that this machine doesn't want used.
+    "LIBGL_ALWAYS_SOFTWARE",
+    "GBM_ALWAYS_SOFTWARE",
     "LD_LIBRARY_PATH",
 )
 

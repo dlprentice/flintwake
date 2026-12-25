@@ -149,9 +149,11 @@ namespace Godot
             public readonly Dictionary<string, int> LeakedByType = new(StringComparer.Ordinal);
         }
 
-        private static StrictAuditSnapshot CapturePreDrainStrictAudit()
+        private static StrictAuditSnapshot CaptureStrictAudit()
         {
             var snap = new StrictAuditSnapshot();
+            // The editor keeps wrappers of its own until the end, and nothing tells them apart from the project's.
+            bool countRefCounted = !Engine.IsEditorHint();
             foreach (WeakReference<GodotObject> item in GodotObjectInstances.Keys)
             {
                 if (!item.TryGetTarget(out GodotObject? obj))
@@ -160,7 +162,7 @@ namespace Godot
                     continue;
                 }
 
-                if (obj is RefCounted)
+                if (countRefCounted && obj is RefCounted)
                 {
                     snap.AliveRefCounted++;
                     string name = obj.GetType().Name;
@@ -290,8 +292,6 @@ namespace Godot
             if (isStdoutVerbose)
                 GD.Print("Unloading: Draining finalizers and disposing tracked instances...");
 
-            StrictAuditSnapshot? strictSnap = strictLifetime ? CapturePreDrainStrictAudit() : null;
-
             int budgetMs = GetDrainBudgetMs();
             var sw = Stopwatch.StartNew();
             bool timedOut = false;
@@ -300,9 +300,10 @@ namespace Godot
             // ObjectDB, StringName) are still alive so late .NET finalizers never run after teardown.
             DrainFinalizersBounded(maxPasses: 4, sw, budgetMs, ref timedOut);
 
-            if (strictSnap != null)
+            // Count only now: anything that nobody holds on to has just been collected, so what's left is still referenced.
+            if (strictLifetime)
             {
-                EmitStrictAuditIfNeeded(strictSnap, timedOut, budgetMs);
+                EmitStrictAuditIfNeeded(CaptureStrictAudit(), timedOut, budgetMs);
             }
 
             // Phase 2: Close registration before the terminal disposal sweep so worker threads

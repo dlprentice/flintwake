@@ -14,7 +14,7 @@ Proves:
                     .import/.uid/.provenance.json/.godot/symlink protection, strict Tier-0 allowlist
                     (MIT/Apache-2.0/BSD-3 only), NFKC/alnum Tier-3 normalization (blocks separator/zero-width
                     evasion), strict GPL-3.0 `forma` validated-GLB boundary, collision-resistant asset_id,
-                    and directory verification fail-closed on missing dirs & untracked binaries.
+                    and directory verification fail-closed on missing dirs.
   3. [3-VALIDATORS] Deterministic pure-Python visual/3D/audio generators + strict negative catches:
                     corrupt PNG CRC / missing IEND, periodic normal/depth aliasing (exact streaming),
                     fake 2D checkerboard vs vertical stripes (no false positive!), grayscale normal reject,
@@ -44,12 +44,13 @@ Proves:
                     to manual `snapshot_create`, and exception-triggered `finally` rollback FLIP == 0.0 ->
                     Baku rollback FLIP == 0.0 -> clean terminal `run_summary`!
   8. [3-CLI]        End-to-end `python3 -m tools.flintwake.forge` CLI tests (`--json` vs human, dry-run
-                    preserving explicit `--provider`, `provenance check`, `memory query`, `forge asset`,
+                    preserving explicit `--provider`, `provenance check`, `forge asset`,
                     `semantic-lint --stdin`).
 """
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
@@ -57,6 +58,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import struct
@@ -66,6 +68,8 @@ import tempfile
 import threading
 import time
 import zlib
+
+import verification_build
 
 if sys.flags.optimize:
     raise RuntimeError("phase3_verify.py must NOT be run with Python optimization (-O/-OO), which disables assertions")
@@ -109,7 +113,6 @@ from tools.flintwake.forge.orchestrator import (  # noqa: E402
     AntigravitySDKAdapter,
     FlintwakeSession,
     ForgeOrchestrator,
-    find_editor_binary,
 )
 from tools.flintwake.forge.provenance import (  # noqa: E402
     ProvenanceError,
@@ -282,48 +285,70 @@ def test_3_hygiene_budget_and_offline_walls(base_work: pathlib.Path) -> None:
     for secret in ("sk_elevenlabs_1234567890abcdef", "sk-openai-1234567890abcdef", "AIzaSyAbCdEfGhIjKlMnOpQrStUvWx", "ya29.a0AfB_byC12345678901234567890"):
         red = redact_secrets(f"Authorization: Bearer {secret}")
         assert secret not in red and "[REDACTED]" in red, red
+        # On its own as well: behind `Bearer` the whole header is hidden, whatever follows.
+        alone = redact_secrets(f"failed for {secret} today")
+        assert alone == "failed for [REDACTED] today", alone
     san = sanitize_structured({"api_key": "rawval", "nested": [{"x-goog-api-key": "xyz", "ok": "hello"}]})
     assert san["api_key"] == "[REDACTED]" and san["nested"][0]["x-goog-api-key"] == "[REDACTED]" and san["nested"][0]["ok"] == "hello"
 
     # Minimal external env strips API keys cleanly.
     os.environ["OPENAI_API_KEY"] = "sk-should-never-leak-123456789"
+    os.environ["GEMINI_API_KEY"] = "gemini-should-never-leak-123456789"
     try:
         ext_env = minimal_external_env()
         assert "OPENAI_API_KEY" not in ext_env and "GEMINI_API_KEY" not in ext_env
     finally:
         os.environ.pop("OPENAI_API_KEY", None)
+        os.environ.pop("GEMINI_API_KEY", None)
 
     # 3. Fail-closed offline walls on EVERY online & external CLI adapter (including hosts without `gemini-api`!).
+    #    FLINTWAKE_FORGE_OFFLINE and BudgetConfig.offline_only each have to stop every one of them without the other.
+    #    Both budgets refuse paid and CLI calls anyway, so a lost wall still sends nothing.
     offline_budget = BudgetLedger(BudgetConfig(offline_only=True))
-    el = ElevenLabsAudioProvider(budget=offline_budget)
-    ly = Lyria4AudioProvider(budget=offline_budget)
-    gt = GeminiFlashTTSProvider(budget=offline_budget)
-    nb = NanoBanana3VisualProvider(budget=offline_budget)
-    ax = AstraMaxVisualProvider(budget=offline_budget)
-    ge = GeminiEmbedding2Provider(budget=offline_budget)
-    gd = GeminiDecision2Adapter(budget=offline_budget)
-    ag = AntigravitySDKAdapter(budget=offline_budget)
-    dl = GeminiLiveDuplexTransport(model="gemini-live-duplex-1", budget=offline_budget)
-    fm = FormaExternalGlbAdapter(budget=offline_budget)
+    wall_key_file = work / "wall_el_key"
+    wall_key_file.write_text("sk_mock_wall_key_1234567890\n", encoding="utf-8")
+    os.environ["FLINTWAKE_ELEVENLABS_KEY_FILE"] = str(wall_key_file)
+    os.environ["GEMINI_API_KEY"] = "mock-wall-gemini-key-1234567890"
+    try:
+        for budget_only in (False, True):
+            os.environ["FLINTWAKE_FORGE_OFFLINE"] = "0" if budget_only else "1"
+            wall_budget = BudgetLedger(BudgetConfig(offline_only=budget_only))
+            el = ElevenLabsAudioProvider(budget=wall_budget)
+            ly = Lyria4AudioProvider(budget=wall_budget)
+            gt = GeminiFlashTTSProvider(budget=wall_budget)
+            nb = NanoBanana3VisualProvider(budget=wall_budget)
+            ax = AstraMaxVisualProvider(budget=wall_budget)
+            ge = GeminiEmbedding2Provider(budget=wall_budget)
+            gd = GeminiDecision2Adapter(budget=wall_budget)
+            ag = AntigravitySDKAdapter(budget=wall_budget)
+            dl = GeminiLiveDuplexTransport(model="gemini-live-duplex-1", budget=wall_budget)
+            fm = FormaExternalGlbAdapter(budget=wall_budget)
 
-    for label, fn in (
-        ("elevenlabs", lambda: el.generate_sfx("boom", work / "el.wav")),
-        ("lyria4", lambda: ly.generate_music("ambient", work / "ly.wav")),
-        ("gemini_tts", lambda: gt.generate_voice("hello", work / "gt.wav")),
-        ("nb3_agy", lambda: nb.generate("texture", "stone", work / "nb1.png")),
-        ("nb3_api", lambda: nb.generate("texture", "stone", work / "nb2.png", width=2048, height=2048)),
-        ("astra", lambda: ax.generate("shader", "water", work / "s.gdshader")),
-        ("embedding2", lambda: ge.embed("granite rock")),
-        ("decision2", lambda: gd.evaluate(text_input="diff", questions=[{"id": "q", "instructions": "ok?"}])),
-        ("antigravity_sdk", lambda: ag.dispatch({"assets": []})),
-        ("live_duplex", lambda: dl.connect()),
-        ("forma_offline", lambda: fm.generate("mesh", "pillar", work / "p.glb")),
-    ):
-        try:
-            fn()
-            raise AssertionError(f"{label} did not fail closed in offline mode!")
-        except OfflineOnlyError:
-            pass
+            for label, fn in (
+                ("elevenlabs", lambda: el.generate_sfx("boom", work / "el.wav")),
+                ("lyria4", lambda: ly.generate_music("ambient", work / "ly.wav")),
+                ("gemini_tts", lambda: gt.generate_voice("hello", work / "gt.wav")),
+                ("nb3_agy", lambda: nb.generate("texture", "stone", work / "nb1.png")),
+                ("nb3_api", lambda: nb.generate("texture", "stone", work / "nb2.png", width=2048, height=2048)),
+                ("astra", lambda: ax.generate("shader", "water", work / "s.gdshader")),
+                ("embedding2", lambda: ge.embed("granite rock")),
+                ("decision2", lambda: gd.evaluate(text_input="diff", questions=[{"id": "q", "instructions": "ok?"}])),
+                ("antigravity_sdk", lambda: ag.dispatch({"assets": []})),
+                ("live_duplex", lambda: dl.connect()),
+                ("forma_offline", lambda: fm.generate("mesh", "pillar", work / "p.glb")),
+            ):
+                # Adapter and ledger name the wall that stopped them; two adapters name the mode for both.
+                wall = "offline_only mode" if budget_only or label in ("antigravity_sdk", "live_duplex") else "FLINTWAKE_FORGE_OFFLINE"
+                try:
+                    fn()
+                    raise AssertionError(f"{label} did not fail closed in offline mode (budget_only={budget_only})!")
+                except OfflineOnlyError as exc:
+                    assert wall in str(exc), (label, budget_only, str(exc))
+    finally:
+        os.environ["FLINTWAKE_FORGE_OFFLINE"] = "1"
+        os.environ.pop("FLINTWAKE_ELEVENLABS_KEY_FILE", None)
+        os.environ.pop("GEMINI_API_KEY", None)
+    ax = AstraMaxVisualProvider(budget=offline_budget)
 
     # 4. Opus Adversarial security wall: Astra rejects danger-full-access, workspace-write (without opt-in), & path escapes!
     for bad_sb in ("danger-full-access", "workspace-write"):
@@ -500,7 +525,7 @@ def test_3_provenance_and_quarantine(base_work: pathlib.Path) -> None:
     finally:
         _prov_mod.os.replace = orig_replace  # type: ignore[assignment]
     surviving_baks = list(asset.parent.glob(".bak_fw_a_*"))
-    assert len(surviving_baks) >= 1, "Failed rollback destroyed original asset recovery backup!"
+    assert len(surviving_baks) == 1, f"Failed rollback should leave one asset recovery backup: {surviving_baks}"
     assert sha256_file(surviving_baks[0]) == good_sha_before, "Recovery backup bytes did not match original!"
     # Restore original asset from preserved recovery backup and clean up test backups.
     orig_replace(surviving_baks[0], asset)
@@ -656,13 +681,15 @@ def test_3_provenance_and_quarantine(base_work: pathlib.Path) -> None:
     other_sc.write_text(sc.read_text(encoding="utf-8"), encoding="utf-8")
     ok_ren, errs_ren, _ = verify_asset_provenance(other_asset, project_root=None)
     assert not ok_ren and any("mismatch" in e.lower() for e in errs_ren), errs_ren
-    stripped_id = json.loads(other_sc.read_text(encoding="utf-8"))
-    stripped_id.pop("asset_id", None)
-    other_sc.write_text(json.dumps(stripped_id), encoding="utf-8")
-    ok_noid, errs_noid, _ = verify_asset_provenance(other_asset, project_root=None)
-    assert not ok_noid, errs_noid
     other_asset.unlink()
     other_sc.unlink()
+    complete = sc.read_text(encoding="utf-8")
+    assert verify_asset_provenance(asset, project_root=None)[0]
+    for missing in ("asset_id", "revision"):
+        sc.write_text(json.dumps({k: v for k, v in json.loads(complete).items() if k != missing}), encoding="utf-8")
+        ok_noid, errs_noid, _ = verify_asset_provenance(asset, project_root=None)
+        assert not ok_noid, (missing, errs_noid)
+    sc.write_text(complete, encoding="utf-8")
 
     # Escaped `\nsk_...` & `\tAIza...` inside JSON sidecar AND secrets in revision/sha256 MUST be caught & redacted!
     for escaped_val in ("prefix\nsk_elevenlabs_escapedsecret99999", "prefix\tAIzaSyEscapedGoogleKey1234567890"):
@@ -670,7 +697,12 @@ def test_3_provenance_and_quarantine(base_work: pathlib.Path) -> None:
         raw_sidecar["prompt"] = escaped_val
         sc.write_text(json.dumps(raw_sidecar), encoding="utf-8")
         ok_sec, errs_sec, _ = verify_asset_provenance(asset, project_root=work)
-        assert not ok_sec and any("secret" in e.lower() for e in errs_sec), (escaped_val, errs_sec)
+        assert not ok_sec and errs_sec == [
+            "Raw unredacted secret pattern found on disk in rock_albedo.png.provenance.json",
+            "Unredacted secret pattern found in decoded fields of rock_albedo.png.provenance.json",
+            "prompt_sha256 mismatch against prompt",
+            "Provenance record contains an unredacted secret or credential pattern",
+        ], (escaped_val, errs_sec)
         assert all("escapedsecret99999" not in e and "EscapedGoogleKey" not in e for e in errs_sec), errs_sec
 
     # Nonexistent directory fails closed in verify_directory_provenance!
@@ -731,7 +763,8 @@ def test_3_validators_hardened(base_work: pathlib.Path) -> None:
     cb_p, st_p = work / "cb10.png", work / "stripes16.png"
     cb_p.write_bytes(encode_png_rgba(64, 64, bytes(cb)))
     st_p.write_bytes(encode_png_rgba(64, 64, bytes(stripes)))
-    assert not validate_png_texture(cb_p, require_alpha=True).ok
+    r_cb = validate_png_texture(cb_p, require_alpha=True)
+    assert not r_cb.ok and any(f.code == "fake_checkerboard_alpha" for f in r_cb.findings), r_cb.to_dict()
     r_st = validate_png_texture(st_p)
     assert r_st.ok and not any(f.code == "fake_checkerboard_alpha" for f in r_st.findings), r_st.to_dict()
 
@@ -783,7 +816,8 @@ def test_3_validators_hardened(base_work: pathlib.Path) -> None:
     glb_b = struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(bad_gltf) + 8 + len(bin_pad)) + struct.pack("<I4s", len(bad_gltf), b"JSON") + bad_gltf + struct.pack("<I4s", len(bin_pad), b"BIN\x00") + bin_pad
     bad_glb = work / "bad_nested.glb"
     bad_glb.write_bytes(glb_b)
-    assert not validate_glb(bad_glb).ok
+    short_rep = validate_glb(bad_glb)
+    assert not short_rep.ok and any(f.code == "glb_bufferview_oob" for f in short_rep.findings), short_rep.findings
 
     # Regression 6b: GLB with invalid primitive mode (99), null buffer byteLength, & non-finite TEXCOORD_0 UV rejected!
     def _pack_glb(doc: dict, bin_bytes: bytes) -> bytes:
@@ -792,6 +826,22 @@ def test_3_validators_hardened(base_work: pathlib.Path) -> None:
             jb += b" "
         bb = bin_bytes + (b"\x00" * ((4 - (len(bin_bytes) % 4)) % 4))
         return struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bb)) + struct.pack("<I4s", len(jb), b"JSON") + jb + struct.pack("<I4s", len(bb), b"BIN\x00") + bb
+
+    # The buffer above ends the reading early, so type and component type get files of their own.
+    for pos_name, pos_component, pos_type, pos_code in (
+        ("scalar_position.glb", 5126, "SCALAR", "glb_accessor_wrong_type"),
+        ("short_position.glb", 5123, "VEC3", "glb_accessor_wrong_component"),
+    ):
+        pos_glb = work / pos_name
+        pos_glb.write_bytes(_pack_glb({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 48}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48}],
+            "accessors": [{"bufferView": 0, "componentType": pos_component, "count": 3, "type": pos_type}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        }, bin_pad))
+        pos_rep = validate_glb(pos_glb)
+        assert not pos_rep.ok and any(f.code == pos_code for f in pos_rep.findings), (pos_name, pos_rep.findings)
 
     pos_3 = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     nan_uv = struct.pack("<6f", 0.0, 0.0, float("nan"), 0.5, 1.0, 1.0)
@@ -934,7 +984,7 @@ def test_3_validators_hardened(base_work: pathlib.Path) -> None:
         "bufferViews": [
             {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)},
             {"buffer": 0, "byteOffset": len(pos_3), "byteLength": len(j_zero)},
-            {"bufferView": 0, "byteOffset": len(pos_3) + len(j_zero), "byteLength": len(w_ok)},
+            {"buffer": 0, "byteOffset": len(pos_3) + len(j_zero), "byteLength": len(w_ok)},
         ],
         "accessors": [
             {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
@@ -943,7 +993,8 @@ def test_3_validators_hardened(base_work: pathlib.Path) -> None:
         ],
         "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}]}],
     }, ms_bin))
-    assert not validate_glb(sparse_j_glb, require_skin=True).ok, "Sparse JOINTS_0 override accepted!"
+    sparse_report = validate_glb(sparse_j_glb, require_skin=True)
+    assert not sparse_report.ok and "glb_unsupported_sparse_accessor" in str(sparse_report), f"Sparse JOINTS_0 override accepted: {sparse_report}"
 
     for unreach_name, unreach_scenes in (
         ("rig_unreachable_skin.glb", [{"nodes": [2]}]),
@@ -1706,21 +1757,27 @@ def test_3_validators_hardened(base_work: pathlib.Path) -> None:
         }, bm))
         rm = validate_glb(pm, require_skin=True)
         assert rm.ok is exp_ok, (m_lbl, rm.ok, rm.findings)
-    for bad_glb_name, bad_doc in (
-        ("bad_scene.glb", {"asset": {"version": "2.0"}, "scene": 5, "scenes": [{"nodes": [99]}], "nodes": [{"mesh": 0}], "buffers": [{"byteLength": len(pos_3)}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}),
-        ("bad_skin.glb", {"asset": {"version": "2.0"}, "nodes": [{"mesh": 0, "skin": 0}], "skins": [{"joints": [99]}], "buffers": [{"byteLength": len(pos_3)}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}),
-        ("bad_strip.glb", {"asset": {"version": "2.0"}, "buffers": [{"byteLength": len(pos_3)}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}], "meshes": [{"primitives": [{"mode": 5, "indices": 99, "attributes": {"POSITION": 0}}]}]}),
-        ("bad_zero_idx.glb", {"asset": {"version": "2.0"}, "buffers": [{"byteLength": len(pos_3) + 4}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}, {"buffer": 0, "byteOffset": len(pos_3), "byteLength": 4}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}, {"bufferView": 1, "componentType": 5123, "count": 0, "type": "SCALAR"}], "meshes": [{"primitives": [{"mode": 4, "indices": 1, "attributes": {"POSITION": 0}}]}]}),
-        ("bad_ext_type.glb", {"asset": {"version": "2.0"}, "extensionsRequired": "not-a-list", "buffers": [{"byteLength": len(pos_3)}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}),
+    for bad_glb_name, bad_doc, bad_codes in (
+        ("bad_scene.glb", {"asset": {"version": "2.0"}, "scene": 5, "scenes": [{"nodes": [99]}], "nodes": [{"mesh": 0}], "buffers": [{"byteLength": len(pos_3)}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}, {"glb_invalid_scene_root", "glb_invalid_default_scene"}),
+        ("bad_skin.glb", {"asset": {"version": "2.0"}, "nodes": [{"mesh": 0, "skin": 0}], "skins": [{"joints": [99]}], "buffers": [{"byteLength": len(pos_3)}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}, {"glb_invalid_joint_ref", "glb_skinned_mesh_unskinned_primitive"}),
+        ("bad_strip.glb", {"asset": {"version": "2.0"}, "buffers": [{"byteLength": len(pos_3)}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}], "meshes": [{"primitives": [{"mode": 5, "indices": 99, "attributes": {"POSITION": 0}}]}]}, {"glb_bad_accessor_idx"}),
+        ("bad_zero_idx.glb", {"asset": {"version": "2.0"}, "buffers": [{"byteLength": len(pos_3) + 4}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}, {"buffer": 0, "byteOffset": len(pos_3), "byteLength": 4}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}, {"bufferView": 1, "componentType": 5123, "count": 0, "type": "SCALAR"}], "meshes": [{"primitives": [{"mode": 4, "indices": 1, "attributes": {"POSITION": 0}}]}]}, {"glb_empty_indices"}),
+        ("bad_ext_type.glb", {"asset": {"version": "2.0"}, "extensionsRequired": "not-a-list", "buffers": [{"byteLength": len(pos_3)}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos_3)}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}, {"glb_bad_extensions_required"}),
     ):
         bp = work / bad_glb_name
         bp.write_bytes(_pack_glb(bad_doc, pos_3 + b"\x00\x00\x00\x00"))
-        assert not validate_glb(bp).ok, bad_glb_name
+        bad_rep = validate_glb(bp)
+        assert not bad_rep.ok and {f.code for f in bad_rep.findings if f.severity == "error"} == bad_codes, (bad_glb_name, bad_rep.findings)
 
     # Regression 7: 44B empty WAV, odd PCM, 4ch WAV, header-only OGG, truncated FLAC, & 64B truncated MP3 rejected!
     empty_wav = work / "empty44.wav"
     empty_wav.write_bytes(b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 48000, 96000, 2, 16) + b"data" + struct.pack("<I", 1600))
-    assert not validate_audio_file(empty_wav).ok
+    cut_rep = validate_audio_file(empty_wav)
+    assert not cut_rep.ok and [f.code for f in cut_rep.findings] == ["wav_corrupt"], cut_rep.findings
+    no_data_wav = work / "nodata44.wav"
+    no_data_wav.write_bytes(b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 48000, 96000, 2, 16) + b"data" + struct.pack("<I", 0))
+    no_data_rep = validate_audio_file(no_data_wav)
+    assert not no_data_rep.ok and [f.code for f in no_data_rep.findings] == ["wav_payload_alignment_error"], no_data_rep.findings
     odd_wav = work / "odd.wav"
     odd_wav.write_bytes(b"RIFF" + struct.pack("<I", 39) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 48000, 96000, 2, 16) + b"data" + struct.pack("<I", 3) + b"\x01\x02\x03")
     assert not validate_audio_file(odd_wav).ok
@@ -1767,17 +1824,22 @@ def test_3_validators_hardened(base_work: pathlib.Path) -> None:
             tf = work / f"trunc_frame_{keep_n}.flac"
             tf.write_bytes(raw_flac[: fpos + keep_n])
             assert not validate_audio_file(tf).ok, f"Truncated real FLAC (+{keep_n}B) passed validation!"
+    else:
+        print("  SKIP truncated real FLAC: ffmpeg is not installed", flush=True)
 
     # Regression 8: Empty motion pose, sub-1 FPS, explicit null pos_xyz/rot_xyzw, and overflow vector rejected!
-    for bad_mot_doc in (
-        {"fps": 0.5, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [{}]}},
-        {"fps": 30.0, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [{"pos_xyz": None, "rot_xyzw": [0, 0, 0, 1]}]}},
-        {"fps": 30.0, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [{"pos_xyz": [0, 0, 0], "rot_xyzw": None}]}},
-        {"fps": 30.0, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [{"pos_xyz": [0, 0, 0], "rot_xyzw": [1e200, 0, 0, 1]}]}},
+    good_key = {"pos_xyz": [0, 0, 0], "rot_xyzw": [0, 0, 0, 1]}
+    for bad_mot_doc, mot_code in (
+        ({"fps": 0.5, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [good_key]}}, "motion_bad_fps"),
+        ({"fps": 30.0, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [{}]}}, "motion_empty_or_invalid_pose"),
+        ({"fps": 30.0, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [{**good_key, "pos_xyz": None}]}}, "motion_bad_pos"),
+        ({"fps": 30.0, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [{**good_key, "rot_xyzw": None}]}}, "motion_bad_quat"),
+        ({"fps": 30.0, "frame_count": 1, "skeleton": "s", "tracks": {"Hips": [{**good_key, "rot_xyzw": [1e200, 0, 0, 1]}]}}, "motion_bad_quat"),
     ):
         bad_mot = work / "bad.motion.json"
         bad_mot.write_text(json.dumps(bad_mot_doc), encoding="utf-8")
-        assert not validate_motion_clip(bad_mot).ok, bad_mot_doc
+        mot_rep = validate_motion_clip(bad_mot)
+        assert not mot_rep.ok and [f.code for f in mot_rep.findings] == [mot_code], (bad_mot_doc, mot_rep.findings)
     print("  PASS 3-VALIDATORS (all 10 visual + 3 audio kinds verified; all 8 council validator regressions caught)", flush=True)
 
 
@@ -1788,6 +1850,7 @@ def test_3_provider_contracts_and_mock_http(base_work: pathlib.Path) -> None:
 
     # 1. Local mock HTTP server testing ElevenLabs contract end-to-end with ZERO external network!
     captured: list[dict] = []
+    followed: list[tuple[str, str | None]] = []
     # 0.2s of 440 Hz 44.1 kHz signed 16-bit LE mono PCM:
     n_samp = 8820
     pcm_payload = b"".join(struct.pack("<h", int(12000 * math.sin(2.0 * math.pi * 440.0 * i / 44100.0))) for i in range(n_samp))
@@ -1796,14 +1859,22 @@ def test_3_provider_contracts_and_mock_http(base_work: pathlib.Path) -> None:
         def log_message(self, *_args):
             return
 
+        def do_GET(self):
+            # Only a followed redirect sends a GET: urllib turns the redirected POST into one.
+            followed.append((self.path, self.headers.get("xi-api-key")))
+            self.send_response(404)
+            self.end_headers()
+
         def do_POST(self):
+            if self.path == "/v1/redirected_to":
+                followed.append((self.path, self.headers.get("xi-api-key")))
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             captured.append({"path": self.path, "xi_api_key": self.headers.get("xi-api-key"), "body": body})
             req_path = self.path.split("?", 1)[0]
             if req_path == "/v1/redirect":
                 self.send_response(302)
-                self.send_header("Location", "https://evil.example/steal")
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/v1/redirected_to")
                 self.end_headers()
                 return
             if req_path == "/v1/json_err":
@@ -1892,7 +1963,7 @@ def test_3_provider_contracts_and_mock_http(base_work: pathlib.Path) -> None:
         res = el.generate_sfx("anvil clink", work / "sfx.wav", project_root=work, duration_sec=0.5)
         assert res.validation.ok and res.dims["format"] == "wav" and res.dims["sample_rate"] == 44100 and res.dims["channels"] == 2
         assert len(captured) == 1
-        assert "output_format=pcm_44100" in captured[0]["path"]
+        assert captured[0]["path"] == "/v1/sound-generation?output_format=pcm_44100", captured[0]["path"]
         assert captured[0]["xi_api_key"] == "sk_mock_elevenlabs_test_key_12345678"
         assert captured[0]["body"]["model_id"] == el.sfx_model
 
@@ -1904,15 +1975,16 @@ def test_3_provider_contracts_and_mock_http(base_work: pathlib.Path) -> None:
         # Music with stems MUST send `composition_plan` ONLY (never both `prompt` + `composition_plan`)!
         res_m = el.generate_music("unused prompt", work / "song.wav", project_root=work, stems={"sections": ["intro"]})
         assert res_m.validation.ok and res_m.dims["channels"] == 2
-        assert "composition_plan" in captured[2]["body"] and "prompt" not in captured[2]["body"]
-        assert captured[2]["body"]["model_id"] == el.music_model
+        assert captured[2]["body"] == {"model_id": el.music_model, "composition_plan": {"sections": ["intro"]}}, captured[2]["body"]
 
-        # Redirect blocked (xi-api-key never forwarded to third-party Location)!
+        # Redirect blocked: nothing is asked of the Location, with or without xi-api-key!
+        refusal = "no error"
         try:
             el._post_json("/redirect", {"text": "hi"}, output_format="pcm_44100", accept="application/octet-stream", operation="redirect_test")
-            raise AssertionError("HTTP redirect on credential-bearing ElevenLabs request was not blocked!")
-        except ProviderUnavailableError:
-            pass
+        except ProviderUnavailableError as exc:
+            refusal = str(exc)
+        assert followed == [], f"HTTP redirect on credential-bearing ElevenLabs request was followed: {followed}"
+        assert refusal == "Blocked HTTP 302 redirect on authenticated audio API request", refusal
 
         # Non-audio JSON (objects, BOM, strings, numbers, bool, null), image/png, AND offset-0 3-frame MP3 rejected!
         for bad_ep in (
@@ -1935,6 +2007,7 @@ def test_3_provider_contracts_and_mock_http(base_work: pathlib.Path) -> None:
             raise AssertionError("Malformed CRLF key was not rejected!")
         except ProviderUnavailableError as exc:
             assert "sk_bad" not in str(exc) and "X-Injected" not in str(exc), str(exc)
+            assert str(exc) == "Malformed API key format for ElevenLabs (must be 16-256 safe ASCII token chars without whitespace)", str(exc)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1978,8 +2051,9 @@ def test_3_provider_contracts_and_mock_http(base_work: pathlib.Path) -> None:
     assert nb.select_route("texture", {"inputs": ["ref.png"]}, width=1024, height=1024) == "gemini_api"
     assert nb._estimate_usd(8192, 8192, {}) >= 0.40 and nb._estimate_usd(1024, 1024, {"image_size": "4096x4096"}) >= 0.24
     nb_dry = nb.generate("texture", "granite", work / "hi.png", project_root=work, width=2048, height=2048, options={"lossless": True}, dry_run=True)
-    assert nb_dry.command_preview and "--auto-continue=false" in nb_dry.command_preview and "2048x2048" in nb_dry.command_preview
-    assert "--output-mime-type" in nb_dry.command_preview and "image/png" in nb_dry.command_preview
+    nb_cmd = nb_dry.command_preview
+    assert "--auto-continue=false" in nb_cmd and nb_cmd[nb_cmd.index("--image-size") + 1] == "2048x2048", nb_cmd
+    assert nb_cmd[nb_cmd.index("--output-mime-type") + 1] == "image/png", nb_cmd
     try:
         nb.generate("texture", "granite", work / "bad_lossless.png", project_root=work, width=1024, height=1024, options={"lossless": True, "output_mime_type": "image/jpeg"}, dry_run=True)
         raise AssertionError("lossless=True allowed image/jpeg override!")
@@ -2010,13 +2084,15 @@ def test_3_provider_contracts_and_mock_http(base_work: pathlib.Path) -> None:
     assert len(parsed_scores) == 1 and abs(parsed_scores[0].p_yes - 0.99) < 1e-6 and abs(parsed_scores[0].risk - 0.99) < 1e-6
 
     # Live offline dry-run against installed `gemini-api` binary (if installed on host)!
+    dry_run_note = "SKIPPED, not installed"
     if shutil.which("gemini-api") or os.path.isfile(os.path.expanduser("~/.local/bin/gemini-api")):
         ok_v, out_v = dec.validate_with_cli_dry_run(text_input="Inspect frame", image_paths=[dummy_png], questions=DEFAULT_VISUAL_RUBRIC)
         assert ok_v, f"Installed gemini-api rejected visual rubric dry-run:\n{out_v}"
         ok_d, out_d = dec.validate_with_cli_dry_run(text_input="diff --git a/x b/x", questions=DEFAULT_DIFF_RUBRIC)
         assert ok_d, f"Installed gemini-api rejected diff rubric dry-run:\n{out_d}"
+        dry_run_note = "accepted"
 
-    print("  PASS 3-PROVIDERS (ElevenLabs mock HTTP + NB3 routing + live gemini-api decide --dry-run + answers parser)", flush=True)
+    print(f"  PASS 3-PROVIDERS (ElevenLabs mock HTTP + NB3 routing + answers parser; gemini-api decide --dry-run {dry_run_note})", flush=True)
 
 
 def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
@@ -2094,7 +2170,8 @@ def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
         mem.index_asset(r1.asset_path, rec1, provenance_path=r1.provenance_path, embedder=emb256)
         mem.index_asset(r2.asset_path, rec2, provenance_path=r2.provenance_path, embedder=emb256)
         old_uri = rec1.flintwake_source
-        assert mem.lookup_by_source(old_uri) is not None
+        old_row = mem.lookup_by_source(old_uri)
+        assert (old_row["rel_path"], old_row["revision"]) == ("granite.png", rec1.revision), old_row
 
         r1_new = vp.generate("texture", "blue ice crystal", work / "granite.png", project_root=work, width=64, height=64, seed=99)
         rec1_new = read_provenance(r1_new.provenance_path)
@@ -2103,10 +2180,11 @@ def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
 
         # Old revision URI must NOT resolve to new revision!
         assert mem.lookup_by_source(old_uri) is None
-        assert mem.lookup_by_source(rec1_new.flintwake_source) is not None
+        new_row = mem.lookup_by_source(rec1_new.flintwake_source)
+        assert (new_row["rel_path"], new_row["revision"]) == ("granite.png", rec1_new.revision), new_row
         # 256d search must NOT return stale vector for updated granite.png!
         old_256 = mem.search_similar("pink granite boulder", asset_kind="texture", embedder=emb256, top_k=5)
-        assert all(m.rel_path != "granite.png" for m in old_256), old_256
+        assert [m.rel_path for m in old_256] == ["bark.png"], old_256
         assert mem.search_similar("anything", top_k=0) == []
 
         # 3. Sync prunes deleted assets AND fails closed on nonexistent directory!
@@ -2125,7 +2203,8 @@ def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
         rec1_retagged = read_provenance(r1_new.provenance_path)
         rec1_retagged.tags = ["changed_tag_only"]
         mem.index_asset(r1_new.asset_path, rec1_retagged, provenance_path=r1_new.provenance_path, embedder=emb128)
-        assert all(m.rel_path != "granite.png" for m in mem.search_similar("blue ice crystal", asset_kind="texture", embedder=emb256, top_k=5))
+        retagged_256 = mem.search_similar("blue ice crystal", asset_kind="texture", embedder=emb256, top_k=5)
+        assert retagged_256 == [], retagged_256
 
         # Syncing another empty directory against shared DB MUST NOT prune rows owned by `work`!
         other_empty = work / "other_empty_proj"
@@ -2134,10 +2213,15 @@ def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
         assert sync_other["pruned_count"] == 0 and mem.stats()["total_assets"] == 1, sync_other
 
         # `--no-verify` (`verify_hashes=False`) MUST NOT index a sidecar whose asset file is missing!
-        orphan_sc = other_empty / "ghost.png.provenance.json"
-        orphan_sc.write_text(r1_new.provenance_path.read_text(encoding="utf-8"), encoding="utf-8")
+        ghost = other_empty / "ghost.png"
+        ghost.write_bytes(r1_new.asset_path.read_bytes())
+        write_provenance(ghost, ProvenanceRecord(
+            asset_path="ghost.png", asset_kind="texture", sha256=sha256_file(ghost), size_bytes=ghost.stat().st_size,
+            tier=2, license="MIT", provider="offline_mock_visual", model="v1", prompt="ghost",
+        ), project_root=other_empty)
+        ghost.unlink()
         sync_nv = mem.sync_from_provenance(other_empty, verify_hashes=False)
-        assert sync_nv["indexed"] == 0 and sync_nv["skipped_count"] == 1, sync_nv
+        assert sync_nv["indexed"] == 0 and [e["errors"] for e in sync_nv["skipped"]] == [["missing or symlink asset file: ghost.png"]], sync_nv
 
         # Semantic reuse fails closed on incompatible extension, dims, seed, cutout, OR duration!
         assert mem.find_dedup_hit(
@@ -2180,11 +2264,13 @@ def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
         ap_short = OfflineMockAudioProvider()
         r_short = ap_short.generate_sfx("tiny tick", work / "short.wav", project_root=work, duration_sec=0.1, seed=3)
         mem.index_asset(r_short.asset_path, read_provenance(r_short.provenance_path), provenance_path=r_short.provenance_path, project_root=work, embedder=emb128)
-        assert mem.find_dedup_hit(
-            "tiny tick", "audio_sfx", provider="offline_mock_audio", model="deterministic-synth-v1",
-            project_root=work, embedder=emb128, allow_semantic_reuse=True, min_similarity=0.5,
-            expected_ext=".wav", expected_duration_sec=0.35, expected_seed=3,
-        ) is None, "0.1s WAV accepted for 0.35s audio semantic hit!"
+        for seconds in (0.1, 0.35):
+            hit = mem.find_dedup_hit(
+                "tiny tick", "audio_sfx", provider="offline_mock_audio", model=read_provenance(r_short.provenance_path).model,
+                project_root=work, embedder=emb128, allow_semantic_reuse=True, min_similarity=0.5,
+                expected_ext=".wav", expected_duration_sec=seconds, expected_seed=3,
+            )
+            assert (hit is not None) == (seconds == 0.1), f"0.1s WAV asked for as {seconds}s audio: {hit}"
 
     # Cross-project SQLite isolation: identical bytes + identical rel_path across proj_a & proj_b MUST return own project's row!
     shared_parent = work / "shared_projects"
@@ -2828,7 +2914,10 @@ def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
     forged_sc = sidecar_path_for(forged_png)
     forged_sc.write_text(json.dumps(forged_rec.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
     ok_fd, errs_fd, _ = verify_asset_provenance(forged_png, project_root=dim_proj)
-    assert not ok_fd and any("width mismatch" in e for e in errs_fd), errs_fd
+    assert not ok_fd and errs_fd == [
+        "PNG width mismatch for forged_dims.png: sidecar=2048 disk=32",
+        "PNG height mismatch for forged_dims.png: sidecar=2048 disk=32",
+    ], errs_fd
     with AssetMemoryIndex(dim_proj / ".forge_memory.sqlite", embedder=LocalHashEmbeddingProvider()) as fmem:
         fmem.index_asset(forged_png, forged_rec, provenance_path=forged_sc, project_root=dim_proj)
         assert fmem.find_dedup_hit(
@@ -2974,9 +3063,9 @@ def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
     # First verify hit preserves process_boundary & weights_license when cloned under offline mock provider match:
     src_rec2 = ProvenanceRecord(
         asset_path="assets/src.glb", asset_kind="mesh", sha256=sha256_file(src_glb), size_bytes=src_glb.stat().st_size,
-        tier=2, license="MIT", provider="offline_mock_visual", model="deterministic-procedural-v1",
+        tier=2, license=src_rec.license, provider="offline_mock_visual", model="deterministic-procedural-v1",
         weights_license="NVIDIA-Open-Model-License", attribution="KeepMe", output_rights="custom-rights",
-        prompt="forma prop", seed=5, generation_fingerprint=fp_forma,
+        process_boundary=src_rec.process_boundary, prompt="forma prop", seed=5, generation_fingerprint=fp_forma,
     )
     sc_src2 = write_provenance(src_glb, src_rec2, project_root=clone_proj)
     with AssetMemoryIndex(clone_proj / ".forge_memory.sqlite", embedder=emb256) as cmem:
@@ -2990,6 +3079,7 @@ def test_3_sqlite_memory_hardened(base_work: pathlib.Path) -> None:
     assert res_c["dedup_hits"] == 1 and res_c["provenance_report"]["ok"]
     dst_rec = read_provenance(clone_proj / "assets" / "dst.glb")
     assert dst_rec.weights_license == "NVIDIA-Open-Model-License" and dst_rec.attribution == "KeepMe" and dst_rec.output_rights == "custom-rights"
+    assert dst_rec.license == "GPL-3.0" and dst_rec.process_boundary == src_rec.process_boundary
     assert len(dst_rec.source_inputs) == 1 and dst_rec.source_inputs[0]["rel_path"] == "assets/src.glb"
     print("  PASS 3-MEMORY (atomic rollback, cross-space revision invalidation, sync prune, exact URI & lossless fingerprint dedup)", flush=True)
 
@@ -3011,7 +3101,7 @@ def test_3_qa_gate_and_semantic_diff_linter(base_work: pathlib.Path) -> None:
         + "".join("+++i;\n" for _ in range(16))
     )
     parsed_inc = parse_unified_diff(inc_diff)
-    assert parsed_inc.substantive_changed_lines == 17 and "docs/flintwake/fake.md" not in parsed_inc.files, parsed_inc
+    assert parsed_inc.substantive_changed_lines == 17 and list(parsed_inc.files) == ["core/math/demo.cpp"], parsed_inc
 
     # 2. Deleted .cpp file removing ClassDB::bind_method + binary .dll addition + single-quote version.py caught!
     t3_sample = get_tier3_markers()[0]
@@ -3088,15 +3178,19 @@ def test_3_qa_gate_and_semantic_diff_linter(base_work: pathlib.Path) -> None:
         '+    "synthetic_multiline_secret_999"\n'
     )
     r_q = linter.lint_diff(quoted_diff)
-    q_rules = {f["rule_id"] for f in r_q["findings"]}
-    assert {
-        "tier3_banned_extension",
-        "tier3_cleanroom_quarantine",
-        "copyleft_header_in_core",
-        "version_py_stability",
-        "secret_hygiene_violation",
-    } <= q_rules, (q_rules, r_q)
-    assert "thirdparty/libevil.so.1" in r_q["files_touched"] and "thirdparty/libnum.so.3.7.10" in r_q["files_touched"], r_q["files_touched"]
+    q_rules = {(f["file_path"], f["rule_id"]) for f in r_q["findings"]}
+    assert q_rules == {
+        ("assets/caf\u00e9.dll", "tier3_banned_extension"),
+        ("thirdparty/libevil.so.1", "tier3_banned_extension"),
+        ("thirdparty/libnum.so.3.7.10", "tier3_banned_extension"),
+        ("version.py", "version_py_stability"),
+        ("tools/flintwake/forge/extra_bad.py", "tier3_cleanroom_quarantine"),
+        ("tools/flintwake/forge/extra_bad.py", "copyleft_header_in_core"),
+        ("tools/flintwake/forge/extra_bad.py", "secret_hygiene_violation"),
+    }, (q_rules, r_q)
+    assert sorted(r_q["files_touched"]) == [
+        "assets/caf\u00e9.dll", "thirdparty/libevil.so.1", "thirdparty/libnum.so.3.7.10", "tools/flintwake/forge/extra_bad.py", "version.py",
+    ], r_q["files_touched"]
 
     # 2b2. Unchanged context JSON key (`refresh_token`, `password`, `secret`) + added apostrophe/escaped value MUST
     #      trigger `secret_hygiene_violation` AND block mocked online Decision dispatch (0 calls)!
@@ -3431,52 +3525,36 @@ def test_3_qa_gate_and_semantic_diff_linter(base_work: pathlib.Path) -> None:
     assert router_adv.evaluate(clean_ev, mock_advisory_scores=glowing)["route"] == "AUTO_ACCEPT"
     assert router_rej.evaluate(clean_ev, mock_advisory_scores=[DecisionScore("visual_material", "defect", 0.96, 0.96)])["route"] == "AUTO_REJECT"
 
+    # Each sample below is the clean evidence with one thing changed, and the router has to name that thing.
+    edit_flip = {**clean_ev.flip_diff, "identical": False}
+
     # NaN FLIP -> AUTO_REJECT even with glowing advisory score!
-    nan_ev = LocalEvidenceBundle(
-        capture_path=dummy_png,
-        flip_diff={"identical": False, "mean_flip": float("nan"), "max_flip": float("nan")},
-        is_rollback_check=False,
-        scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True},
-        error_fd_summary=good_summary,
-        provenance_report={"ok": True, "errors": []},
-    )
-    assert router_adv.evaluate(nan_ev, mock_advisory_scores=glowing)["route"] == "AUTO_REJECT"
+    for nan_key in ("mean_flip", "max_flip", "p99_flip"):
+        nan_flip = {**edit_flip, nan_key: float("nan")}
+        v_nan = router_adv.evaluate(dataclasses.replace(clean_ev, flip_diff=nan_flip, is_rollback_check=False), mock_advisory_scores=glowing)
+        assert v_nan["route"] == "AUTO_REJECT", (nan_key, v_nan)
+        assert v_nan["local_hard_vetoes"] == ["flip_non_finite_flip:mean={mean_flip!r},max={max_flip!r},p99={p99_flip!r}".format(**nan_flip)], (nan_key, v_nan)
 
     # `budget_truncated=True` -> HUMAN_REVIEW_QUEUE (blocks promotion)!
-    trunc_ev = LocalEvidenceBundle(
-        capture_path=dummy_png,
-        flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0, "p99_flip": 0.0},
-        is_rollback_check=True,
-        scene_lint={"findings": [], "budget_truncated": True, "geometry_lint_enabled": True},
-        error_fd_summary=good_summary,
-        provenance_report={"ok": True, "errors": []},
-    )
-    assert router_off.evaluate(trunc_ev)["route"] == "HUMAN_REVIEW_QUEUE"
+    v_trunc = router_off.evaluate(dataclasses.replace(clean_ev, scene_lint={**clean_ev.scene_lint, "budget_truncated": True}))
+    assert v_trunc["route"] == "HUMAN_REVIEW_QUEUE" and v_trunc["local_hard_vetoes"] == [], v_trunc
+    assert v_trunc["incomplete_evidence"] == ["scene_lint_truncated"], v_trunc
 
-    # Missing terminal `run_summary` OR nonzero exit -> AUTO_REJECT!
-    crash_ev = LocalEvidenceBundle(
-        capture_path=dummy_png,
-        flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0, "p99_flip": 0.0},
-        is_rollback_check=True,
-        scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True},
-        error_fd_summary={"type": "missing_run_summary", "clean_shutdown": False, "errors": 0, "shader_errors": 0},
-        provenance_report={"ok": True, "errors": []},
-        process_exit_code=-9,
-    )
-    assert router_adv.evaluate(crash_ev, mock_advisory_scores=glowing)["route"] == "AUTO_REJECT"
+    # Wrong terminal record, unclean shutdown, nonzero exit: each alone -> AUTO_REJECT!
+    for crash_changes, crash_vetoes in (
+        ({"error_fd_summary": {**good_summary, "type": "missing_run_summary"}}, ["error_fd_missing_terminal_run_summary:type='missing_run_summary'"]),
+        ({"error_fd_summary": {**good_summary, "clean_shutdown": False}}, ["error_fd_unclean_shutdown:False"]),
+        ({"error_fd_summary": {**good_summary, "exit_code": -9}, "process_exit_code": -9}, ["engine_nonzero_exit:-9", "error_fd_nonzero_exit:-9"]),
+    ):
+        v_crash = router_adv.evaluate(dataclasses.replace(clean_ev, **crash_changes), mock_advisory_scores=glowing)
+        assert v_crash["route"] == "AUTO_REJECT" and v_crash["local_hard_vetoes"] == crash_vetoes, (crash_changes, v_crash)
     # Negative FLIP, invalid_triangles, missing geometry/completeness flags, intentional edit w/o protected diff,
     # missing/non-int drop counters, contradictory exit codes, duplicate summaries, & trailing_errors!
-    assert router_off.evaluate(LocalEvidenceBundle(
-        capture_path=dummy_png, flip_diff={"identical": False, "mean_flip": -0.01, "max_flip": 0.0},
-        scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True},
-        error_fd_summary=good_summary, provenance_report={"ok": True, "errors": []}, process_exit_code=0,
-    ))["route"] == "AUTO_REJECT"
+    v_neg = router_off.evaluate(dataclasses.replace(clean_ev, flip_diff={**edit_flip, "mean_flip": -0.01}, is_rollback_check=False))
+    assert v_neg["route"] == "AUTO_REJECT" and v_neg["local_hard_vetoes"] == ["flip_negative_flip:mean=-0.01,max=0.0,p99=0.0"], v_neg
 
-    assert router_off.evaluate(LocalEvidenceBundle(
-        capture_path=dummy_png, flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0}, is_rollback_check=True,
-        scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True, "invalid_triangles": 1},
-        error_fd_summary=good_summary, provenance_report={"ok": True, "errors": []}, process_exit_code=0,
-    ))["route"] == "AUTO_REJECT"
+    v_tri = router_off.evaluate(dataclasses.replace(clean_ev, scene_lint={**clean_ev.scene_lint, "invalid_triangles": 1}))
+    assert v_tri["route"] == "AUTO_REJECT" and v_tri["local_hard_vetoes"] == ["scene_lint_invalid_triangles:1"], v_tri
 
     for inc_bundle in (
         LocalEvidenceBundle(capture_path=dummy_png, flip_diff={"identical": False, "mean_flip": 0.2, "max_flip": 0.4, "p99_flip": 0.3}, intentional_edit=True, protected_flip_diff=None, scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True}, error_fd_summary=good_summary, provenance_report={"ok": True, "errors": []}, process_exit_code=0),
@@ -3487,7 +3565,6 @@ def test_3_qa_gate_and_semantic_diff_linter(base_work: pathlib.Path) -> None:
         LocalEvidenceBundle(capture_path=dummy_png, flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0, "p99_flip": 0.0}, is_rollback_check=True, scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True}, error_fd_summary=good_summary, provenance_report={"ok": True, "errors": []}, process_exit_code=None),
         LocalEvidenceBundle(capture_path=dummy_png, flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0, "p99_flip": 0.0}, is_rollback_check=True, scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True}, error_fd_summary={k: v for k, v in good_summary.items() if k != "dropped_errors"}, provenance_report={"ok": True, "errors": []}, process_exit_code=0),
         LocalEvidenceBundle(capture_path=dummy_png, flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0, "p99_flip": 0.0}, is_rollback_check=True, scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True}, error_fd_summary={**good_summary, "dropped_errors": "oops"}, provenance_report={"ok": True, "errors": []}, process_exit_code=0),
-        LocalEvidenceBundle(capture_path=dummy_png, flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0, "p99_flip": 0.0}, is_rollback_check=True, scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True}, error_fd_summary={k: v for k, v in good_summary.items() if k != "exit_code"}, provenance_report={"ok": True, "errors": []}, process_exit_code=None),
         LocalEvidenceBundle(capture_path=dummy_png, flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0, "p99_flip": 0.0}, is_rollback_check=True, scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True}, error_fd_summary=good_summary, provenance_report={"ok": True, "errors": []}, process_exit_code=0, pixel_probe={"render_valid": True, "truncated": True}),
         LocalEvidenceBundle(capture_path=dummy_png, flip_diff={"identical": True, "mean_flip": 0.0, "max_flip": 0.0, "p99_flip": 0.0}, is_rollback_check=True, scene_lint={"findings": [], "budget_truncated": False, "geometry_lint_enabled": True}, error_fd_summary=good_summary, provenance_report={"ok": True, "errors": []}, process_exit_code=0, pixel_probe={"render_valid": True, "budget_truncated": True}),
     ):
@@ -3759,13 +3836,24 @@ def test_3_end_to_end_slice_offline_and_live(base_work: pathlib.Path, *, live_gp
         except AssetValidationError:
             pass
 
+    # A disallowed extension is refused before anything is built, the good asset in front of it included.
+    try:
+        orch.build_assets({"assets": [
+            {"id": "good", "kind": "texture", "path": "assets/good.png"},
+            {"id": "cfg", "kind": "texture", "path": "assets/x.cfg"},
+        ]}, work / "preflight_ext")
+        raise AssertionError("Preflight accepted assets/x.cfg as a texture!")
+    except AssetValidationError as exc:
+        assert str(exc).startswith("Disallowed file extension '.cfg'"), str(exc)
+    assert not (work / "preflight_ext" / "assets").exists(), sorted((work / "preflight_ext").rglob("*"))
+
     if not live_gpu:
         orch.materialize_scene(spec, dir_a, b1["assets"])
         print(f"  PASS 3-SLICE-OFFLINE (7 deterministic assets, 7/7 dedup hits, seed-change cache miss, foreign-dir protected)", flush=True)
         return dir_a
 
     # 4. Full LIVE RTX 4060 playable vertical slice!
-    editor_bin = find_editor_binary(ROOT)
+    editor_bin = verification_build.editor(ROOT)
     slice_res = orch.run_vertical_slice(
         spec,
         dir_a,
@@ -3875,7 +3963,8 @@ def test_3_end_to_end_slice_offline_and_live(base_work: pathlib.Path, *, live_gp
         ])
         mut_sidecar = DirectorSidecar(sess, crash_t, policy=DirectorPolicy(read_only=False, auto_checkpoint=True, enforce_rate_limits=False))
         run_res = mut_sidecar.run_session(rollback_on_exit=True)
-        assert [p.accepted for p in crash_t.sent[:2]] == [False, False], [p.to_dict() for p in crash_t.sent[:2]]
+        # Both are refused for the reserved name, not for something else that is wrong with them.
+        assert [p.accepted for p in crash_t.sent[:2]] == [False, False] and all("reserved_baseline" in p.denial_reason for p in crash_t.sent[:2]), [p.to_dict() for p in crash_t.sent[:2]]
         assert run_res["transport_error"] is not None and "ConnectionResetError" in run_res["transport_error"]
         assert len(mut_sidecar.user_snapshots) == 1 and mut_sidecar.checkpoint_snapshot_id != mut_sidecar.user_snapshots[0]
         assert run_res["rollback"]["verified_exact_rollback"] is True and run_res["rollback"]["exact_flip_zero"] is True, run_res["rollback"]
@@ -3905,7 +3994,7 @@ def test_3_cli_entrypoint(base_work: pathlib.Path, slice_dir: pathlib.Path) -> N
         [sys.executable, "-m", "tools.flintwake.forge", "provenance", "check", str(slice_dir), "--strict"],
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
     )
-    assert r1_hum.returncode == 0 and "provenance check: OK" in r1_hum.stdout and not r1_hum.stdout.strip().startswith("{")
+    assert r1_hum.returncode == 0 and r1_hum.stdout == "provenance check: OK (checked=7, missing=0, errors=0)\n", r1_hum.stdout
 
     # Explicit `--provider elevenlabs --dry-run` preserves ElevenLabs even under `--offline`!
     r_dry = subprocess.run(
@@ -3947,7 +4036,7 @@ def test_3_cli_entrypoint(base_work: pathlib.Path, slice_dir: pathlib.Path) -> N
         [sys.executable, "-m", "tools.flintwake.forge", "--json", "semantic-lint", "--staged", "--repo-root", str(mn_repo), "--offline"],
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
     )
-    assert r_mn.returncode != 0, (r_mn.stdout, r_mn.stderr)
+    assert r_mn.returncode == 1, (r_mn.returncode, r_mn.stdout, r_mn.stderr)
     mn_parsed = json.loads(r_mn.stdout)
     mn_rules = {f["rule_id"] for f in mn_parsed["findings"]}
     mn_ban_files = {f["file_path"] for f in mn_parsed["findings"] if f["rule_id"] == "tier3_banned_extension"}
@@ -3965,10 +4054,10 @@ def test_3_cli_entrypoint(base_work: pathlib.Path, slice_dir: pathlib.Path) -> N
         [sys.executable, "-m", "tools.flintwake.forge", "--json", "semantic-lint", "--staged", "--repo-root", str(cr_repo), "--offline"],
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
     )
-    assert r_cr.returncode != 0, (r_cr.stdout, r_cr.stderr)
+    assert r_cr.returncode == 1, (r_cr.returncode, r_cr.stdout, r_cr.stderr)
     cr_parsed = json.loads(r_cr.stdout)
     assert any(f["rule_id"] == "no_hardcoded_vram_ceiling" for f in cr_parsed["findings"]), cr_parsed
-    assert "docs/flintwake/fake.md" not in cr_parsed["files_touched"], cr_parsed
+    assert cr_parsed["files_touched"] == ["sample.py"], cr_parsed
 
     # CLI option validation error redacts secrets in stderr!
     r_opt_sec = subprocess.run(
@@ -3980,7 +4069,9 @@ def test_3_cli_entrypoint(base_work: pathlib.Path, slice_dir: pathlib.Path) -> N
         ],
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
     )
-    assert r_opt_sec.returncode != 0 and "sk_elevenlabs_secret_opt_99999" not in (r_opt_sec.stdout + r_opt_sec.stderr)
+    assert r_opt_sec.returncode == 1 and "sk_elevenlabs_secret_opt_99999" not in (r_opt_sec.stdout + r_opt_sec.stderr)
+    opt_err = json.loads(r_opt_sec.stderr)["error"]
+    assert opt_err == "Visual validation failed for bad_opt_nrm.png (normal_map): normal_unknown_y_convention: [REDACTED]", opt_err
 
     # Argparse type-conversion errors (--width / --seed) MUST ALSO redact secrets from stderr!
     for bad_flag, bad_val in (
@@ -3995,7 +4086,8 @@ def test_3_cli_entrypoint(base_work: pathlib.Path, slice_dir: pathlib.Path) -> N
             ],
             cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
         )
-        assert r_ap_sec.returncode != 0 and bad_val not in (r_ap_sec.stdout + r_ap_sec.stderr), (bad_flag, r_ap_sec.stderr)
+        assert r_ap_sec.returncode == 2 and bad_val not in (r_ap_sec.stdout + r_ap_sec.stderr), (bad_flag, r_ap_sec.stderr)
+        assert r_ap_sec.stderr.endswith(f"error: argument {bad_flag}: invalid int value: '[REDACTED]'\n"), (bad_flag, r_ap_sec.stderr)
 
     # provenance inspect MUST suppress leaked secrets on invalid sidecars (even inside revision/sha256 error strings!)
     leak_dir = base_work / "cli_leak_check"
@@ -4017,7 +4109,12 @@ def test_3_cli_entrypoint(base_work: pathlib.Path, slice_dir: pathlib.Path) -> N
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
     )
     combined_out = r_insp.stdout + r_insp.stderr
-    assert r_insp.returncode != 0 and "sk_elevenlabs_cli_must_suppress_999" not in combined_out and "sk_elevenlabs_rev_must_suppress_888" not in combined_out, combined_out
+    assert r_insp.returncode == 1 and "sk_elevenlabs_cli_must_suppress_999" not in combined_out and "sk_elevenlabs_rev_must_suppress_888" not in combined_out, combined_out
+    insp = json.loads(r_insp.stdout)
+    assert insp["record"] is None and insp["errors"][:2] == [
+        "Raw unredacted secret pattern found on disk in t.png.provenance.json",
+        "Unredacted secret pattern found in decoded fields of t.png.provenance.json",
+    ], insp
 
     # v10 Regression: Standalone CLI `forge asset --kind audio_voice` MUST honor `--option voice_id=...` (skipping blank `voice=   `)!
     cli_voice_out = base_work / "cli_voice_custom.wav"
@@ -4055,7 +4152,9 @@ def test_3_cli_entrypoint(base_work: pathlib.Path, slice_dir: pathlib.Path) -> N
         ],
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
     )
-    assert r_k2.returncode != 0 and sha256_file(cli_keep_png) == keep_cli_sha, (r_k2.returncode, r_k2.stdout, r_k2.stderr)
+    assert r_k2.returncode == 1 and sha256_file(cli_keep_png) == keep_cli_sha, (r_k2.returncode, r_k2.stdout, r_k2.stderr)
+    k2_err = json.loads(r_k2.stderr)["error"]
+    assert k2_err == "OfflineMockVisualProvider dimensions (32, 32) incompatible with image_size='1K' (1024..1408px)", k2_err
 
     print("  PASS 3-CLI (JSON + human summary, mnemonicPrefix git --staged, voice_id option, dry-run provider preserved, secret-suppressed inspect)", flush=True)
 
@@ -4198,7 +4297,7 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
         raise AssertionError("Inverted normal polarity (target=up) accepted by generate_pbr_set!")
     except AssetValidationError as exc:
         assert "inverted" in str(exc).lower(), str(exc)
-    assert not (proj / "mat_inverted_y_up").exists() or not list((proj / "mat_inverted_y_up").glob("*"))
+    assert not (proj / "mat_inverted_y_up").exists()
 
     bad_y_down_prov = OfflineMockPBRProvider(output_size=32, simulate_source_y="up")
     try:
@@ -4209,7 +4308,7 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
         raise AssertionError("Inverted normal polarity (target=down) accepted by generate_pbr_set!")
     except AssetValidationError as exc:
         assert "inverted" in str(exc).lower(), str(exc)
-    assert not (proj / "mat_inverted_y_down").exists() or not list((proj / "mat_inverted_y_down").glob("*"))
+    assert not (proj / "mat_inverted_y_down").exists()
 
     # Input/output path collision MUST be rejected upfront!
     collide_dir = proj / "collide_io"
@@ -4237,7 +4336,10 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
     # Neutral monochrome RGB8 AO/roughness accepted; colorful RGB8 AO rejected!
     mono_rgb = encode_png_rgb8(16, 16, bytes([180, 180, 180] * 256))
     orm_mono, _ = pack_godot_orm_png(mono_rgb, mono_rgb)
-    assert len(orm_mono) > 0
+    mono_tmp = work / "mono_orm.png"
+    mono_tmp.write_bytes(orm_mono)
+    mono_px = tuple(_dec_png(mono_tmp)["pixels"][:3])
+    assert mono_px == (180, 180, 0), mono_px
     color_rgb = encode_png_rgb8(16, 16, bytes([240, 40, 20] * 256))
     try:
         pack_godot_orm_png(color_rgb, rough_png)
@@ -4260,7 +4362,7 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
     assert not m1.cache_hit and m1.license == "MIT"
     m1_rec = read_provenance(m1.maps["normal"].asset_path)
     assert m1_rec.license == "MIT" and m1_rec.prompt.startswith("offline_mock_pbr:")
-    assert "Comfy-Tatami" not in m1_rec.attribution and "Qwen" not in m1_rec.attribution and "Marigold" not in m1_rec.attribution
+    assert m1_rec.attribution == "Flintwake Forge OfflineMockPBRProvider (deterministic stdlib synthesizer, MIT)", m1_rec.attribution
     assert "upstream_citations" not in m1_rec.parameters and m1_rec.parameters.get("synthetic_mock") is True
     # Changing ONLY output_size=64 MUST invalidate SQLite cache!
     mock64 = OfflineMockPBRProvider(output_size=64)
@@ -4383,7 +4485,7 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
             mock32.generate_pbr_set(img_a, proj / "mock_empty_lin", project_root=proj, memory_db_path=work / "empty_lin.sqlite")
             raise AssertionError("Empty source_lineage accepted!")
         except AssetValidationError as exc:
-            assert "toctou" in str(exc).lower() or "lineage" in str(exc).lower(), str(exc)
+            assert str(exc) == f"Input image vanished or failed quarantine lineage check (TOCTOU): {img_a}", str(exc)
     finally:
         pbr_mod._quarantine_and_collect_source_inputs = orig_q
 
@@ -4557,7 +4659,7 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
                 os.environ["http_proxy"] = prev_hpl
         assert not r1.cache_hit and r1.backend == "comfyui_http" and r1.normal_green_flipped is True
         assert server_state["prompt_calls"] == 1
-        assert server_state["upload_names"][0].startswith(f"fw_{img_a_sha[:16]}_") and server_state["upload_names"][0] != img_a.name
+        assert re.fullmatch(rf"fw_{img_a_sha[:16]}_[0-9a-f]{{8}}\.png", server_state["upload_names"][0]), server_state["upload_names"]
         assert server_state["overwrites"][0] == "false"
         wf0 = server_state["workflows"][0]
         assert wf0["52"]["inputs"]["unet_name"] == "qwen_image_edit_2509_int8_convrot.safetensors"
@@ -4568,7 +4670,10 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
         assert r1.maps["height"].validation.metrics["distinct_values"] > 256, r1.maps["height"].validation.metrics
         rec_nrm = read_provenance(r1.maps["normal"].asset_path)
         assert rec_nrm.license == "Apache-2.0" and rec_nrm.parameters["metalness"] is None
-        assert "Comfy-Org/Comfy-Tatami" in rec_nrm.attribution and "Qwen-Image-Edit-2509" in rec_nrm.attribution and "Marigold-V2" in rec_nrm.attribution
+        assert rec_nrm.attribution == (
+            "Comfy-Org/Comfy-Tatami (Rolland & Comfy Org, 2026, Apache-2.0); Qwen/Qwen-Image-Edit-2509 (Apache-2.0); "
+            "Marigold-V2 (Pavlovic et al., ACM TOG 2026, Apache-2.0); workflow template MIT"
+        ), rec_nrm.attribution
         assert rec_nrm.coordinate_contract["y"] == "up" and rec_nrm.coordinate_contract["green_flipped"] is True
         assert verify_directory_provenance(proj / "mat_a", project_root=proj, strict_missing=True)["ok"] is True
 
@@ -4605,7 +4710,6 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
         assert online_emb.calls == 0 and server_state["prompt_calls"] == 1
 
         # P1-B: If cached AO bytes change (same core fingerprint, new AO SHA), ORM lookup MUST miss stale ORM and re-pack from NEW AO!
-        old_orm_sha = r3_orm.maps["orm"].sha256
         ao_path = r3_orm.maps["ao"].asset_path
         ao_rec = read_provenance(ao_path)
         new_ao_bytes = encode_png_gray8(32, 32, bytes([210] * (32 * 32)))
@@ -4624,7 +4728,8 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
             tile_x=True, tile_y=True, pack_orm=True, normal_source_y="down", normal_target_y="up",
         )
         assert r3_repack.cache_hit is True and r3_repack.backend == "sqlite_cache_orm_pack" and server_state["prompt_calls"] == 1
-        assert r3_repack.maps["orm"].sha256 != old_orm_sha, "Stale ORM served after AO SHA changed!"
+        new_orm_bytes, _ = pack_godot_orm_png(new_ao_bytes, r3_repack.maps["roughness"].asset_path.read_bytes())
+        assert r3_repack.maps["orm"].sha256 == hashlib.sha256(new_orm_bytes).hexdigest(), "ORM is not packed from the new AO!"
         rec_repack_orm = read_provenance(r3_repack.maps["orm"].asset_path)
         assert rec_repack_orm.parameters["ao_sha256"] == new_ao_sha
         repack_src_shas = {s.get("role"): s.get("sha256") for s in rec_repack_orm.source_inputs if isinstance(s, dict) and "role" in s}
@@ -4636,7 +4741,7 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
             tile_x=True, tile_y=True, pack_orm=True, normal_source_y="down", normal_target_y="up",
         )
         assert r4_clone.cache_hit is True and server_state["prompt_calls"] == 1
-        assert "orm" in r4_clone.seamless_metrics
+        assert set(r4_clone.seamless_metrics) == {"basecolor", "normal", "height", "roughness", "ao", "orm"}, sorted(r4_clone.seamless_metrics)
         assert verify_directory_provenance(proj / "mat_a_copy", project_root=proj, strict_missing=True)["ok"] is True
 
         # Run 5 (SINGLE-VARIABLE toggle: tile_x=False only): MUST invalidate cache and run HTTP!
@@ -4688,6 +4793,8 @@ def test_3_pbr_tatami_adapter(base_work: pathlib.Path) -> None:
         # 5. Mock Colab CLI dispatch tests (new-fail cleanup, stop-fail orphan config warning, AND full success tar path)!
         prev_gem = os.environ.get("GEMINI_API_KEY")
         os.environ["GEMINI_API_KEY"] = "TEST_SENTINEL_KEY_MUST_NEVER_LEAK_TO_COLAB"
+        prev_oai = os.environ.get("OPENAI_API_KEY")
+        os.environ["OPENAI_API_KEY"] = "TEST_SENTINEL_OPENAI_KEY_MUST_NEVER_LEAK_TO_COLAB"
         try:
             # 5a. `colab new` failure STILL calls `colab stop`, leaks 0 API keys, and if stop also fails without sessions.json does NOT point into deleted temp dir!
             colab_log_newfail = work / "colab_newfail.jsonl"
@@ -4734,7 +4841,7 @@ sys.exit(0)
             fake_colab_stopfail.write_text(
                 f"""#!/usr/bin/env python3
 import json, os, pathlib, sys
-rec = {{"argv": sys.argv[1:], "has_gemini": "GEMINI_API_KEY" in os.environ}}
+rec = {{"argv": sys.argv[1:], "has_gemini": "GEMINI_API_KEY" in os.environ, "has_openai": "OPENAI_API_KEY" in os.environ}}
 with open({str(colab_log_stopfail)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(rec) + "\\n")
 cfg_p = pathlib.Path(sys.argv[2])
@@ -4769,6 +4876,7 @@ sys.exit(0)
             assert "CLEANUP_WARNING" in buf_sf.getvalue()
             sf_calls = [json.loads(line) for line in colab_log_stopfail.read_text(encoding="utf-8").splitlines() if line.strip()]
             assert [c["argv"][2] for c in sf_calls] == ["new", "upload", "exec", "stop", "stop"], sf_calls
+            assert all((not c["has_gemini"]) and (not c["has_openai"]) for c in sf_calls), sf_calls
             preserved_match = [tok for tok in stop_warn_msg.split() if tok.endswith(".sessions.json")]
             assert preserved_match, stop_warn_msg
             preserved_p = pathlib.Path(preserved_match[0])
@@ -4822,7 +4930,7 @@ sys.exit(0)
             fake_colab_ok.write_text(
                 f"""#!/usr/bin/env python3
 import json, os, pathlib, sys, tarfile
-rec = {{"argv": sys.argv[1:], "has_gemini": "GEMINI_API_KEY" in os.environ, "cfg_abs": os.path.isabs(sys.argv[2])}}
+rec = {{"argv": sys.argv[1:], "has_gemini": "GEMINI_API_KEY" in os.environ, "has_openai": "OPENAI_API_KEY" in os.environ, "cfg_abs": os.path.isabs(sys.argv[2])}}
 with open({str(colab_log_ok)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(rec) + "\\n")
 verb = sys.argv[3]
@@ -4850,7 +4958,7 @@ sys.exit(0)
                     colab_config=rel_cfg,
                     budget=budget,
                 )
-                assert c_ok.colab_config is not None and c_ok.colab_config.is_absolute()
+                assert c_ok.colab_config == work.resolve() / rel_cfg, c_ok.colab_config
                 rc_ok = c_ok.generate_pbr_set(
                     img_b, proj / "mat_colab_ok", project_root=proj, memory_db_path=proj / ".colab_ok.sqlite",
                     pack_orm=True, normal_source_y="up", normal_target_y="up",
@@ -4861,7 +4969,7 @@ sys.exit(0)
             assert verify_directory_provenance(proj / "mat_colab_ok", project_root=proj, strict_missing=True)["ok"] is True
             ok_calls = [json.loads(line) for line in colab_log_ok.read_text(encoding="utf-8").splitlines() if line.strip()]
             assert [c["argv"][2] for c in ok_calls] == ["new", "upload", "exec", "download", "stop"], ok_calls
-            assert all(c["cfg_abs"] and (not c["has_gemini"]) for c in ok_calls), ok_calls
+            assert all(c["cfg_abs"] and (not c["has_gemini"]) and (not c["has_openai"]) for c in ok_calls), ok_calls
 
             # 5d. Hostile tar archive (symlink member & ../ path traversal) MUST be rejected!
             for mode in ("symlink", "traversal"):
@@ -4905,6 +5013,10 @@ sys.exit(0)
                 os.environ.pop("GEMINI_API_KEY", None)
             else:
                 os.environ["GEMINI_API_KEY"] = prev_gem
+            if prev_oai is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = prev_oai
     finally:
         if prev_offline is None:
             os.environ.pop("FLINTWAKE_FORGE_OFFLINE", None)
@@ -4950,7 +5062,9 @@ sys.exit(0)
     )
     assert r_cdry.returncode == 0, (r_cdry.stdout, r_cdry.stderr)
     pdry = json.loads(r_cdry.stdout)
-    assert pdry["provider"] == "comfy_tatami_pbr" and pdry["workflow_preview"] is not None
+    assert pdry["provider"] == "comfy_tatami_pbr", pdry
+    preview = pdry["workflow_preview"]
+    assert preview["99"]["inputs"] == {"image": "granite_albedo.png"} and preview["82"]["inputs"]["format.bit_depth"] == "16-bit", preview
     # Explicit `--provider comfy_tatami --offline` (without `--dry-run`) MUST fail closed (never fall back to mock)!
     r_cblock = subprocess.run(
         [
@@ -4961,7 +5075,7 @@ sys.exit(0)
         ],
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
     )
-    assert r_cblock.returncode != 0 and "OfflineOnlyError" in r_cblock.stderr, (r_cblock.returncode, r_cblock.stdout, r_cblock.stderr)
+    assert r_cblock.returncode == 1 and json.loads(r_cblock.stderr)["error_type"] == "OfflineOnlyError", (r_cblock.returncode, r_cblock.stdout, r_cblock.stderr)
     # Unknown provider MUST exit non-zero!
     r_cbogus = subprocess.run(
         [
@@ -4971,7 +5085,9 @@ sys.exit(0)
         ],
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30,
     )
-    assert r_cbogus.returncode != 0 and "ValueError" in r_cbogus.stderr, (r_cbogus.returncode, r_cbogus.stdout, r_cbogus.stderr)
+    assert r_cbogus.returncode == 1 and json.loads(r_cbogus.stderr) == {
+        "error": "Unknown PBR provider: 'totally_unknown_pbr'", "error_type": "ValueError", "ok": False,
+    }, (r_cbogus.returncode, r_cbogus.stdout, r_cbogus.stderr)
     print("  PASS 3-PBR-TATAMI (offline walls, DX->GL normal flip, faux-16b reject, inverted-Y fail-closed, Godot ORM B=0, transactional rollback, mock HTTP+Colab tar/stop, single-var SQLite dedup, CLI)", flush=True)
 
 

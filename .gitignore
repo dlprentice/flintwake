@@ -402,6 +402,7 @@ $RECYCLE.BIN/
 #########################
 
 local-data/
+/release/
 .worktrees/
 .claude/worktrees/
 !tools/flintwake/tests/**/nuget.config

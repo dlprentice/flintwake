@@ -191,6 +191,7 @@ Error FileAccessUnix::open_internal(const String &p_path, int p_mode_flags) {
 	}
 
 	last_error = OK;
+	read_failed = false;
 	flags = p_mode_flags;
 	return OK;
 }
@@ -200,18 +201,31 @@ void FileAccessUnix::_close() {
 		return;
 	}
 
-	fclose(f);
+	// The last part is often still in the buffer, and only now fails to reach a full disk.
+	const bool had_error = ferror(f) && !read_failed;
+	const bool complete = fclose(f) == 0 && !had_error;
 	f = nullptr;
+	if (!complete && (flags & WRITE)) {
+		last_error = ERR_FILE_CANT_WRITE;
+		ERR_PRINT(vformat("Can't write all of '%s'. The disk may be full.", save_path.is_empty() ? path : save_path));
+	}
 
 	if (close_notification_func) {
 		close_notification_func(path, flags);
 	}
 
 	if (!save_path.is_empty()) {
-		int rename_error = rename(path.utf8().get_data(), save_path.utf8().get_data());
+		// Keep the old file if the new one is incomplete.
+		int rename_error = complete ? rename(path.utf8().get_data(), save_path.utf8().get_data()) : -1;
+		if (!complete) {
+			unlink(path.utf8().get_data());
+		}
 
-		if (rename_error && close_fail_notify) {
-			close_fail_notify(save_path);
+		if (rename_error) {
+			last_error = ERR_FILE_CANT_WRITE;
+			if (close_fail_notify) {
+				close_fail_notify(save_path);
+			}
 		}
 
 		save_path = "";
@@ -299,7 +313,9 @@ uint64_t FileAccessUnix::get_buffer(uint8_t *p_dst, uint64_t p_length) const {
 	ERR_FAIL_NULL_V_MSG(f, -1, "File must be opened before use.");
 	ERR_FAIL_COND_V(!p_dst && p_length > 0, -1);
 
+	const bool had_error = ferror(f);
 	uint64_t read = fread(p_dst, 1, p_length, f);
+	read_failed = read_failed || (!had_error && ferror(f));
 	check_errors();
 
 	return read;
@@ -328,7 +344,9 @@ Error FileAccessUnix::resize(int64_t p_length) {
 
 void FileAccessUnix::flush() {
 	ERR_FAIL_NULL_MSG(f, "File must be opened before use.");
-	fflush(f);
+	if (fflush(f) != 0) {
+		check_errors(true);
+	}
 }
 
 bool FileAccessUnix::store_buffer(const uint8_t *p_src, uint64_t p_length) {

@@ -80,6 +80,7 @@ Error MovieWriterPNGWAV::write_begin(const Size2i &p_movie_size, uint32_t p_fps,
 			if (d->remove(path) != OK) {
 				break;
 			}
+			idx++;
 		}
 	}
 
@@ -148,10 +149,15 @@ Error MovieWriterPNGWAV::write_frame(const Ref<Image> &p_image, const int32_t *p
 	Vector<uint8_t> png_buffer = p_image->_save_png_to_buffer(true);
 
 	Ref<FileAccess> fi = FileAccess::open(base_path + zeros_str(frame_count) + ".png", FileAccess::WRITE);
+	ERR_FAIL_COND_V_MSG(fi.is_null(), ERR_CANT_CREATE, vformat("Can't create frame %d.", frame_count));
 	fi->store_buffer(png_buffer.ptr(), png_buffer.size());
 	const uint64_t frame_audio_bytes = uint64_t(get_current_frame_audio_frames()) * uint64_t(audio_block_align);
 	f_wav->store_buffer((const uint8_t *)p_audio_data, frame_audio_bytes);
 
+	for (const Ref<FileAccess> &file : { fi, f_wav }) {
+		const Error err = check_written(file);
+		ERR_FAIL_COND_V(err != OK, err);
+	}
 	frame_count++;
 
 	return OK;
@@ -165,6 +171,7 @@ void MovieWriterPNGWAV::write_end() {
 		f_wav->store_32(total_size + datasize);
 		f_wav->seek(0x28);
 		f_wav->store_32(datasize);
+		end_failed = check_written(f_wav) != OK;
 	}
 }
 

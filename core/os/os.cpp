@@ -1115,8 +1115,9 @@ OS::OS() {
 }
 
 OS::~OS() {
-	memdelete(_logger);
-	_logger = nullptr;
+	CompositeLogger *logger = _logger;
+	_logger = nullptr; // Closing the log file can report an error.
+	memdelete(logger);
 	OS::target_ticks = 0;
 	singleton = nullptr;
 }

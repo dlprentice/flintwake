@@ -2,7 +2,6 @@
 """Validate Forward+ temporal histories, native FSR and FWUpscalerV1 with Vulkan sync validation."""
 
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -13,9 +12,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import intel_chip
+from gpu_queue import exclusive_card
 from phase1a_verify import GPU_LOCK, ROOT, clean_env, find_editor_bin
 
-IGPU_LOCK = Path("/var/tmp/godot-igpu.lock")
 LAYERS = Path("/var/tmp/flintwake-vk-layers/usr")
 WIDTH, HEIGHT = 480, 270
 SETTING = "flintwake/scaling_3d/temporal_backend"
@@ -542,14 +542,16 @@ def render(
         ]
         if gpu_index is not None:
             cmd.extend(["--gpu-index", str(gpu_index)])
-        result = subprocess.run(
-            cmd,
-            env=env,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            pass_fds=(events.fileno(),),
-            timeout=180,
-        )
+        lock_path = intel_chip.LOCK if "intel" in device.lower() else GPU_LOCK
+        with exclusive_card(lock_path):
+            result = subprocess.run(
+                cmd,
+                env=env,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                pass_fds=(events.fileno(),),
+                timeout=180,
+            )
     text = log.read_text()
     assert result.returncode == 0, f"{log}: exit {result.returncode}\n{text[-1800:]}"
     gpu = next((line for line in text.splitlines() if "Forward+ - Using Device" in line), "")
@@ -568,6 +570,8 @@ def render(
         r for r in records
         if r.get("type") == "warning"
         and "Failed to serialize pipeline cache object" not in str(r.get("error", ""))
+        # Some projects here switch to an orthographic camera on purpose.
+        and "FSR2 needs a perspective camera" not in str(r.get("error", "")) + str(r.get("message", ""))
     ]
     assert not non_driver_warnings, f"{telemetry}: unexpected warnings: {non_driver_warnings}"
     summary = next(r for r in records if r["type"] == "run_summary")
@@ -620,11 +624,14 @@ def render(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require-device", default="", help="Required Vulkan device substring, e.g. 'RTX 4060'")
-    parser.add_argument("--gpu-index", type=int, default=None, help="Optional Vulkan --gpu-index (e.g. 0 for Intel)")
+    parser.add_argument("--gpu-index", type=int, default=None, help="Optional Vulkan --gpu-index; the numbers change with the visible drivers")
     parser.add_argument("--skip-mock-plugin", action="store_true", help="Skip compiling/running the MIT mock .so plugin")
     args = parser.parse_args()
+    intel = "intel" in args.require_device.lower()
+    if intel and intel_chip.skipped("this suite"):
+        return
     editor = find_editor_bin().resolve()
-    qa = Path("/var/tmp/flintwake-qa")
+    qa = Path(os.environ.get("FLINTWAKE_TEST_QA", "/var/tmp/flintwake-qa"))
     if not os.access(qa if qa.exists() else qa.parent, os.W_OK):
         qa = ROOT / "local-data" / "qa"
         qa.mkdir(parents=True, exist_ok=True)
@@ -634,93 +641,90 @@ def main() -> None:
     work = Path(tempfile.mkdtemp(prefix="upscaler-", dir=qa))
     print(f"Captures and logs in {work}", flush=True)
     plugin_dir = None if args.skip_mock_plugin else build_mock_plugin(work)
-    lock_path = IGPU_LOCK if "intel" in args.require_device.lower() else GPU_LOCK
-    with lock_path.open("r" if lock_path.exists() else "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        stock = render(
-            editor, work, "fsr2", "fsr2", args.require_device,
-            gpu_index=args.gpu_index, expect_shader_prefix="Fsr2",
-        )
-        native = render(
-            editor, work, "fsr3_1", "fsr3_1", args.require_device,
-            gpu_index=args.gpu_index, expect_shader_prefix="Fsr3",
-        )
+    stock = render(
+        editor, work, "fsr2", "fsr2", args.require_device,
+        gpu_index=args.gpu_index, expect_shader_prefix="Fsr2",
+    )
+    native = render(
+        editor, work, "fsr3_1", "fsr3_1", args.require_device,
+        gpu_index=args.gpu_index, expect_shader_prefix="Fsr3",
+    )
+    render(
+        editor, work, "fsr3-1080p-exposure", "fsr3_1", args.require_device,
+        gpu_index=args.gpu_index, probe="exposure", expect_shader_prefix="Fsr3",
+    )
+    # The editor wrapper enables test-only allocation failure injection.
+    failed_fsr3 = [("warning", "fsr3_1", "fsr2", "fsr3_context")]
+    recovered = render(
+        editor, work, "fsr3-to-fsr2", "fsr3_1", args.require_device,
+        gpu_index=args.gpu_index, extra_env={"FLINTWAKE_TEST_FAIL_FSR3": "1"},
+        expect_fallback=failed_fsr3, expect_shader_prefix="Fsr2",
+    )
+    assert sum(abs(a - b) for a, b in zip(stock, recovered)) / len(stock) < 0.001
+    render(
+        editor, work, "fsr3-to-spatial", "fsr3_1", args.require_device,
+        gpu_index=args.gpu_index, extra_env={"FLINTWAKE_TEST_FAIL_FSR3": "1", "FLINTWAKE_TEST_FAIL_FSR2": "1"},
+        expect_fallback=failed_fsr3 + [("warning", "fsr2", "spatial", "fsr2_context")],
+    )
+    missing = render(
+        editor, work, "plugin-nonexistent", "plugin:nonexistent", args.require_device,
+        gpu_index=args.gpu_index,
+        expect_fallback=[("warning", "plugin:nonexistent", "fsr3_1", "plugin_unavailable")],
+        expect_shader_prefix="Fsr3",
+    )
+    for backend, prefix in (("fsr2", "Fsr2"), ("fsr3_1", "Fsr3")):
+        for probe in ("resize", "stereo"):
+            render(
+                editor, work, f"{backend}-{probe}", backend, args.require_device,
+                gpu_index=args.gpu_index, probe=probe, expect_shader_prefix=prefix,
+            )
+    if plugin_dir is not None:
+        mock = "plugin:libmock_upscaler.so"
+        mock_env = {"FLINTWAKE_UPSCALER_PATH": str(plugin_dir)}
+        for probe in ("resize", "stereo"):
+            render(
+                editor, work, f"mock-{probe}", mock, args.require_device,
+                gpu_index=args.gpu_index, probe=probe, expect_mock=True,
+                extra_env={"FLINTWAKE_UPSCALER_PATH": os.pathsep.join(["relative", str(work / "linked-parent/plugins")])},
+            )
+        for field, reason in (
+            ("api", "plugin_unavailable"),
+            ("extensions", "plugin_unavailable"),
+            ("jitter", "plugin_jitter"),
+            ("create", "plugin_dispatch"),
+            ("directory", "plugin_unavailable"),
+        ):
+            invalid_env = {**mock_env, "FLINTWAKE_MOCK_INVALID": field}
+            if field == "directory":
+                invalid_env["FLINTWAKE_UPSCALER_PATH"] = str(work / "linked-plugins")
+            render(
+                editor, work, f"mock-reject-{field}", mock, args.require_device,
+                gpu_index=args.gpu_index, extra_env=invalid_env, expect_shader_prefix="Fsr3",
+                expect_fallback=[("warning", mock, "fsr3_1", reason)],
+            )
         render(
-            editor, work, "fsr3-1080p-exposure", "fsr3_1", args.require_device,
-            gpu_index=args.gpu_index, probe="exposure", expect_shader_prefix="Fsr3",
-        )
-        # The editor wrapper enables test-only allocation failure injection.
-        failed_fsr3 = [("warning", "fsr3_1", "fsr2", "fsr3_context")]
-        recovered = render(
-            editor, work, "fsr3-to-fsr2", "fsr3_1", args.require_device,
-            gpu_index=args.gpu_index, extra_env={"FLINTWAKE_TEST_FAIL_FSR3": "1"},
-            expect_fallback=failed_fsr3, expect_shader_prefix="Fsr2",
-        )
-        assert sum(abs(a - b) for a, b in zip(stock, recovered)) / len(stock) < 0.001
-        render(
-            editor, work, "fsr3-to-spatial", "fsr3_1", args.require_device,
-            gpu_index=args.gpu_index, extra_env={"FLINTWAKE_TEST_FAIL_FSR3": "1", "FLINTWAKE_TEST_FAIL_FSR2": "1"},
-            expect_fallback=failed_fsr3 + [("warning", "fsr2", "spatial", "fsr2_context")],
-        )
-        missing = render(
-            editor, work, "plugin-nonexistent", "plugin:nonexistent", args.require_device,
+            editor, work, "plugin-mock-ok", "plugin:libmock_upscaler.so", args.require_device,
             gpu_index=args.gpu_index,
-            expect_fallback=[("warning", "plugin:nonexistent", "fsr3_1", "plugin_unavailable")],
+            extra_env={"FLINTWAKE_UPSCALER_PATH": str(plugin_dir)},
+            expect_fallback=[],
+            expect_mock=True,
+        )
+        mid_fail = render(
+            editor, work, "plugin-mock-midfail", "plugin:libmock_upscaler.so", args.require_device,
+            gpu_index=args.gpu_index,
+            extra_env={"FLINTWAKE_UPSCALER_PATH": str(plugin_dir), "FLINTWAKE_MOCK_FAIL_AT": "3"},
+            expect_fallback=[("warning", "plugin:libmock_upscaler.so", "fsr3_1", "plugin_dispatch")],
             expect_shader_prefix="Fsr3",
         )
-        for backend, prefix in (("fsr2", "Fsr2"), ("fsr3_1", "Fsr3")):
-            for probe in ("resize", "stereo"):
-                render(
-                    editor, work, f"{backend}-{probe}", backend, args.require_device,
-                    gpu_index=args.gpu_index, probe=probe, expect_shader_prefix=prefix,
-                )
-        if plugin_dir is not None:
-            mock = "plugin:libmock_upscaler.so"
-            mock_env = {"FLINTWAKE_UPSCALER_PATH": str(plugin_dir)}
-            for probe in ("resize", "stereo"):
-                render(
-                    editor, work, f"mock-{probe}", mock, args.require_device,
-                    gpu_index=args.gpu_index, probe=probe, expect_mock=True,
-                    extra_env={"FLINTWAKE_UPSCALER_PATH": os.pathsep.join(["relative", str(work / "linked-parent/plugins")])},
-                )
-            for field, reason in (
-                ("api", "plugin_unavailable"),
-                ("extensions", "plugin_unavailable"),
-                ("jitter", "plugin_jitter"),
-                ("create", "plugin_dispatch"),
-                ("directory", "plugin_unavailable"),
-            ):
-                invalid_env = {**mock_env, "FLINTWAKE_MOCK_INVALID": field}
-                if field == "directory":
-                    invalid_env["FLINTWAKE_UPSCALER_PATH"] = str(work / "linked-plugins")
-                render(
-                    editor, work, f"mock-reject-{field}", mock, args.require_device,
-                    gpu_index=args.gpu_index, extra_env=invalid_env, expect_shader_prefix="Fsr3",
-                    expect_fallback=[("warning", mock, "fsr3_1", reason)],
-                )
-            render(
-                editor, work, "plugin-mock-ok", "plugin:libmock_upscaler.so", args.require_device,
-                gpu_index=args.gpu_index,
-                extra_env={"FLINTWAKE_UPSCALER_PATH": str(plugin_dir)},
-                expect_fallback=[],
-                expect_mock=True,
-            )
-            mid_fail = render(
-                editor, work, "plugin-mock-midfail", "plugin:libmock_upscaler.so", args.require_device,
-                gpu_index=args.gpu_index,
-                extra_env={"FLINTWAKE_UPSCALER_PATH": str(plugin_dir), "FLINTWAKE_MOCK_FAIL_AT": "3"},
-                expect_fallback=[("warning", "plugin:libmock_upscaler.so", "fsr3_1", "plugin_dispatch")],
-                expect_shader_prefix="Fsr3",
-            )
-            symlink_rej = render(
-                editor, work, "plugin-symlink-reject", "plugin:libmock_link.so", args.require_device,
-                gpu_index=args.gpu_index,
-                extra_env={"FLINTWAKE_UPSCALER_PATH": str(plugin_dir)},
-                expect_fallback=[("warning", "plugin:libmock_link.so", "fsr3_1", "plugin_unavailable")],
-                expect_shader_prefix="Fsr3",
-            )
-            assert sum(abs(a - b) for a, b in zip(native, symlink_rej)) / len(native) < 0.001
-            assert sum(abs(a - b) for a, b in zip(native, mid_fail)) / len(native) < 0.05
+        symlink_rej = render(
+            editor, work, "plugin-symlink-reject", "plugin:libmock_link.so", args.require_device,
+            gpu_index=args.gpu_index,
+            extra_env={"FLINTWAKE_UPSCALER_PATH": str(plugin_dir)},
+            expect_fallback=[("warning", "plugin:libmock_link.so", "fsr3_1", "plugin_unavailable")],
+            expect_shader_prefix="Fsr3",
+        )
+        assert sum(abs(a - b) for a, b in zip(native, symlink_rej)) / len(native) < 0.001
+        assert sum(abs(a - b) for a, b in zip(native, mid_fail)) / len(native) < 0.05
     mae = sum(abs(a - b) for a, b in zip(stock, native)) / len(native)
     fallback_mae = sum(abs(a - b) for a, b in zip(native, missing)) / len(native)
     assert mae < 0.04 and fallback_mae < 0.001, (mae, fallback_mae)

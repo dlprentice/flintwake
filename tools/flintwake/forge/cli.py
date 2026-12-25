@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -12,10 +13,10 @@ from . import __version__
 from .director import DirectorPolicy, DirectorSidecar, OfflineScriptedDirectorTransport
 from .memory import AssetMemoryIndex, LocalHashEmbeddingProvider
 from .orchestrator import AUDIO_KINDS, ForgeOrchestrator, REPO_ROOT
-from .provenance import read_provenance, verify_asset_provenance, verify_directory_provenance
-from .providers import BudgetConfig, BudgetLedger, ForgeError, redact_secrets, sanitize_structured
+from .provenance import read_provenance, sha256_file, sidecar_path_for, verify_asset_provenance, verify_directory_provenance
+from .providers import BudgetConfig, BudgetLedger, ForgeError, OfflineOnlyError, is_offline_env, redact_secrets, sanitize_structured
 from .providers.audio import create_audio_provider
-from .providers.pbr import TATAMI_EMPIRICAL_SOURCE_Y, create_pbr_provider
+from .providers.pbr import MATERIAL_ROUGHNESS_PRESETS, PBR_CORE_MAPS, TATAMI_EMPIRICAL_SOURCE_Y, create_pbr_provider
 from .providers.visual import create_visual_provider
 from .qa_gate import DEFAULT_ACCEPT_MAX_RISK, DEFAULT_DIFF_TRIGGER_LINES, GeminiDecision2Adapter, SemanticDiffLinter
 
@@ -127,6 +128,13 @@ def _cmd_semantic_lint(args: argparse.Namespace) -> int:
             check=True,
         )
         diff_text = res.stdout.decode("utf-8", errors="surrogateescape")
+        # Git's diff doesn't know files that were never added. A name with "/" at the end is another repository.
+        others = subprocess.run(["git", "-C", str(args.repo_root), "ls-files", "--others", "--exclude-standard", "-z"], capture_output=True, check=True)
+        for name in (os.fsdecode(n) for n in others.stdout.split(b"\0") if n and not n.endswith(b"/")):
+            res = subprocess.run([*git_diff_base, "--no-index", "--", os.devnull, name], capture_output=True)
+            if res.returncode > 1:  # 1 only says that the two differ.
+                res.check_returncode()
+            diff_text += res.stdout.decode("utf-8", errors="surrogateescape")
 
     adapter = None
     if not args.offline:
@@ -191,9 +199,35 @@ def _cmd_memory_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _names_no_real_provider(args: argparse.Namespace) -> bool:
+    return args.provider.strip().lower().startswith(("auto", "default", "offline", "mock"))
+
+
+def _refuse_a_placeholder(args: argparse.Namespace) -> None:
+    """Offline runs only make placeholders. Whoever names a real provider must not get one with exit code 0."""
+    if not _names_no_real_provider(args) and not args.dry_run and (args.offline or is_offline_env()):
+        missing = "FLINTWAKE_FORGE_OFFLINE to be unset" if is_offline_env() else "--online"
+        raise OfflineOnlyError(f"--provider {args.provider} needs {missing}. For a placeholder, use --provider offline.")
+
+
+def _refuse_to_replace_other_work(args: argparse.Namespace, out_path: pathlib.Path) -> None:
+    """Only a placeholder that Forge made, and that nobody has changed since, may be replaced without asking. What a real provider made can't be made the same again."""
+    if args.dry_run or args.overwrite or out_path.is_symlink() or not out_path.is_file():
+        return
+    height_map = out_path.with_suffix(".png")  # It keeps the checksum of the EXR file beside it.
+    record = height_map if out_path.suffix == ".exr" else out_path
+    made = read_provenance(record) if sidecar_path_for(record).is_file() else None
+    if made is None or (made.sha256 if record == out_path else made.parameters.get("height_exr_sha256")) != sha256_file(out_path):
+        raise FileExistsError(f"{out_path} exists and wasn't made by Forge, or was changed since. Use --overwrite to replace it.")
+    if not made.provider.startswith("offline_mock"):
+        raise FileExistsError(f"{out_path} was made by {made.provider}, and a second run wouldn't make the same again. Use another name, or --overwrite to replace it.")
+
+
 def _cmd_forge_asset(args: argparse.Namespace) -> int:
     # Preserve unresolved path for symlink checking inside provider validation!
     out_path = pathlib.Path(args.out)
+    _refuse_a_placeholder(args)
+    _refuse_to_replace_other_work(args, out_path)
     proj_root = pathlib.Path(args.project_root) if args.project_root else None
     opts = _parse_kv_options(args.option or [])
     budget = BudgetLedger(
@@ -277,6 +311,9 @@ def _cmd_forge_asset(args: argparse.Namespace) -> int:
 def _cmd_forge_pbr(args: argparse.Namespace) -> int:
     in_path = pathlib.Path(args.input)
     out_dir = pathlib.Path(args.out_dir)
+    stem = (args.stem or in_path.stem).strip()
+    for name in (*(f"{role}.png" for role in PBR_CORE_MAPS), "height.exr", *(["orm.png"] if args.pack_orm else [])):
+        _refuse_to_replace_other_work(args, out_dir / f"{stem}_{name}")
     proj_root = pathlib.Path(args.project_root) if args.project_root else None
     db_path = pathlib.Path(args.db) if args.db else None
     colab_cfg = pathlib.Path(args.colab_config) if args.colab_config else None
@@ -312,6 +349,9 @@ def _cmd_forge_pbr(args: argparse.Namespace) -> int:
         pack_orm=args.pack_orm,
         normal_source_y=args.normal_source_y,
         normal_target_y=args.target_y,
+        material_class=args.material_class,
+        detrend_edges=False if args.keep_edges else None,
+        supersample_to_1k=args.supersample,
         tags=args.tag,
         timeout_sec=args.timeout_sec,
         dry_run=args.dry_run,
@@ -320,8 +360,8 @@ def _cmd_forge_pbr(args: argparse.Namespace) -> int:
         f"forge pbr ({res.stem}): {len(res.maps)} maps "
         f"provider={res.provider} backend={res.backend} cache_hit={res.cache_hit} flipped_y={res.normal_green_flipped}"
     )
-    _emit(res.to_dict(), args.json, summary=summary)
-    return 0
+    _emit(res.to_dict() | {"machine_left_running": prov.machine_left_running}, args.json, summary=summary)
+    return 1 if prov.machine_left_running else 0
 
 
 def _cmd_forge_slice(args: argparse.Namespace) -> int:
@@ -551,22 +591,16 @@ def _cmd_director_replay(args: argparse.Namespace) -> int:
     proxy = _DirectSessionProxy(args.socket)
     try:
         transport = OfflineScriptedDirectorTransport.from_jsonl(pathlib.Path(args.script))
-        policy = DirectorPolicy(read_only=not args.allow_mutations)
+        # A script arrives all at once and it ends. The rate limits and the budget hold back a live model, and would drop calls here.
+        policy = DirectorPolicy(read_only=not args.allow_mutations, enforce_rate_limits=False, max_mutations_per_session=sys.maxsize)
         sidecar = DirectorSidecar(proxy, transport, policy=policy)  # type: ignore[arg-type]
         run_res = sidecar.run_session(rollback_on_exit=not args.no_rollback_on_exit)
         packets = run_res["packets"]
         rb = run_res["rollback"]
-        denied = sum(1 for p in packets if not p.accepted)
-        exec_errors = sum(
-            1 for p in packets if not p.accepted and str(p.denial_reason or "").startswith("execution_error:")
-        )
+        reasons = [p.denial_reason for p in packets if not p.accepted]
+        denied = len(reasons)
         rollback_ok = True if rb is None else bool(rb.get("verified_exact_rollback", False))
-        ok = (
-            run_res["transport_error"] is None
-            and exec_errors == 0
-            and rollback_ok
-            and (not args.strict or denied == 0)
-        )
+        ok = run_res["transport_error"] is None and denied == 0 and rollback_ok
         payload = {
             "ok": ok,
             "turns": len(packets),
@@ -576,7 +610,7 @@ def _cmd_director_replay(args: argparse.Namespace) -> int:
             "packets": [p.to_dict() for p in packets],
             "rollback": rb,
         }
-        summary = f"director replay: {'OK' if ok else 'FAIL'} (turns={len(packets)}, denied={denied}, rollback_ok={rollback_ok})"
+        summary = f"director replay: {'OK' if ok else 'FAIL'} (turns={len(packets)}, denied={denied}, rollback_ok={rollback_ok})" + (f", first denial: {reasons[0]}" if reasons else "")
         _emit(payload, args.json, summary=summary)
         return 0 if ok else 1
     finally:
@@ -658,6 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
     fa.add_argument("--out", required=True, help="Output file path")
     fa.add_argument("--project-root", help="Optional project root")
     fa.add_argument("--provider", default="auto", help="Provider adapter name")
+    fa.add_argument("--overwrite", action="store_true", help="Also replace a file that a real provider made, that Forge didn't make, or that was changed since. Without it only placeholders are replaced")
     fa.add_argument("--width", type=int, default=128)
     fa.add_argument("--height", type=int, default=128)
     fa.add_argument("--duration", type=float, default=1.0)
@@ -681,14 +716,18 @@ def build_parser() -> argparse.ArgumentParser:
     fpbr.add_argument("--project-root", help="Optional project root for path confinement & relative provenance")
     fpbr.add_argument("--db", help="Optional SQLite asset memory DB path for SHA-256/tiling dedup")
     fpbr.add_argument("--provider", default="auto", help="PBR provider adapter (auto|comfy_tatami|offline)")
+    fpbr.add_argument("--overwrite", action="store_true", help="Also replace maps that a real provider made, that Forge didn't make, or that were changed since. Without it only placeholders are replaced")
     fpbr.add_argument("--endpoint", help="ComfyUI HTTP endpoint URL (e.g. http://127.0.0.1:8188)")
     fpbr.add_argument("--backend", default="auto", choices=("auto", "http", "colab"), help="Dispatch backend")
-    fpbr.add_argument("--colab-gpu", default="L4", help="Colab GPU variant when using --backend colab (L4|A100)")
+    fpbr.add_argument("--colab-gpu", default="L4", help="Colab GPU variant when using --backend colab (L4|A100|H100|G4|T4)")
     fpbr.add_argument("--colab-config", help="Optional isolated colab-cli session config JSON path")
     fpbr.add_argument("--tile-x", dest="tile_x", action="store_true", default=True, help="Enable X seamless tiling (default on)")
     fpbr.add_argument("--no-tile-x", dest="tile_x", action="store_false")
     fpbr.add_argument("--tile-y", dest="tile_y", action="store_true", default=True, help="Enable Y seamless tiling (default on)")
     fpbr.add_argument("--no-tile-y", dest="tile_y", action="store_false")
+    fpbr.add_argument("--keep-edges", action="store_true", help="Don't even out the colour and height near the border. Needed when a groove, a seam or trim lies there")
+    fpbr.add_argument("--material-class", default="raw", choices=sorted(MATERIAL_ROUGHNESS_PRESETS), help="Spread the roughness over the range of this material (default raw: as the model gives it)")
+    fpbr.add_argument("--supersample", action="store_true", help="Work at 2048 pixels and scale the maps down to 1024")
     fpbr.add_argument("--pack-orm", action="store_true", help="Also emit Godot ORM RGB PNG (R=AO, G=Roughness, B=0)")
     fpbr.add_argument("--normal-source-y", default=TATAMI_EMPIRICAL_SOURCE_Y, choices=("up", "down"))
     fpbr.add_argument("--target-y", default="up", choices=("up", "down"))
@@ -715,7 +754,7 @@ def build_parser() -> argparse.ArgumentParser:
     fs.add_argument("--max-usd", type=float, default=0.50)
     fs.add_argument("--max-requests", type=int, default=20)
     fs.add_argument("--ledger", help="Persistent budget ledger file path")
-    fs.add_argument("--overwrite-project", action="store_true")
+    fs.add_argument("--overwrite-project", action="store_true", help="Also write into a folder that Forge didn't make, and replace files that were changed since")
     fs.add_argument("--live-render", action="store_true", help="Launch offscreen Flintwake GPU render & QA checks")
     fs.add_argument("--verify-rollback", dest="verify_rollback", action="store_true", default=True, help="Verify edit -> visual_diff -> Baku rollback FLIP 0.0 (default on)")
     fs.add_argument("--no-verify-rollback", dest="verify_rollback", action="store_false", help="Skip rollback check (routes QA to HUMAN_REVIEW_QUEUE)")
@@ -783,7 +822,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--socket", required=True, help="Path to Flintwake --mcp-socket")
     dr.add_argument("--allow-mutations", action="store_true", help="Enable scoped transform/light mutations (default read-only)")
     dr.add_argument("--no-rollback-on-exit", action="store_true", help="Keep mutations instead of rolling back on exit")
-    dr.add_argument("--strict", action="store_true", help="Exit nonzero if any Director intent is denied")
+    dr.add_argument("--strict", action="store_true", help="No effect: a denied intent always exits nonzero")
     dr.set_defaults(func=_cmd_director_replay)
 
     return p

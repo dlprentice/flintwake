@@ -209,6 +209,13 @@ namespace GodotPlugins
             if (_projectAssembly != null &&
                 string.Equals(assemblyName, _projectAssembly.GetName().Name, StringComparison.OrdinalIgnoreCase))
             {
+                using var file = new System.Reflection.PortableExecutable.PEReader(File.OpenRead(assemblyPath));
+                var metadata = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(file);
+                if (metadata.GetGuid(metadata.GetModuleDefinition().Mvid) != _projectAssembly.ManifestModule.ModuleVersionId)
+                {
+                    throw new InvalidOperationException($"'{assemblyPath}' is another build of the project's own assembly, " +
+                        "and the project has already loaded its own. Test that one, or build the project again.");
+                }
                 return (_projectAssembly, null);
             }
 
@@ -247,6 +254,9 @@ namespace GodotPlugins
         {
             try
             {
+                // A reference to the assembly keeps its load context alive, so it could never unload.
+                _projectAssembly = null;
+
                 return UnloadPlugin(ref _projectLoadContext).ToGodotBool();
             }
             catch (Exception e)

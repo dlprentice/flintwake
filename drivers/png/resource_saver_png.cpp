@@ -58,7 +58,7 @@ Error ResourceSaverPNG::save_image(const String &p_path, const Ref<Image> &p_img
 	const uint8_t *reader = buffer.ptr();
 
 	file->store_buffer(reader, buffer.size());
-	if (file->get_error() != OK && file->get_error() != ERR_FILE_EOF) {
+	if (file->finish_writing() != OK) {
 		return ERR_CANT_CREATE;
 	}
 

@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
+using System.Xml;
 using System.Xml.Linq;
 using Godot;
 using Godot.NativeInterop;
@@ -31,6 +32,50 @@ namespace GodotPlugins
             "FlintwakeTestAttribute",
         };
 
+        // These also mark tests, but the runner doesn't know what they ask for.
+        private static readonly HashSet<string> UnsupportedTestAttributeNames = new(StringComparer.Ordinal)
+        {
+            "TestCaseAttribute",
+            "TestCaseSourceAttribute",
+            "MemberDataAttribute",
+            "ClassDataAttribute",
+            "DataRowAttribute",
+            "DynamicDataAttribute",
+        };
+
+        // The same on a parameter. Such a test would run once, with the default value.
+        private static readonly HashSet<string> UnsupportedParameterAttributeNames = new(StringComparer.Ordinal)
+        {
+            "ValuesAttribute",
+            "ValueSourceAttribute",
+            "RangeAttribute",
+            "RandomAttribute",
+        };
+
+        private static readonly HashSet<string> SetupAttributeNames = new(StringComparer.Ordinal)
+        {
+            "SetUpAttribute",
+            "TearDownAttribute",
+            "OneTimeSetUpAttribute",
+            "OneTimeTearDownAttribute",
+            "TestInitializeAttribute",
+            "TestCleanupAttribute",
+            "ClassInitializeAttribute",
+            "ClassCleanupAttribute",
+        };
+
+        private static readonly HashSet<string> SharedSetupAttributeNames = new(StringComparer.Ordinal)
+        {
+            "AssemblyInitializeAttribute",
+            "AssemblyCleanupAttribute",
+        };
+
+        private static readonly HashSet<string> SetupInterfaceNames = new(StringComparer.Ordinal)
+        {
+            "IAsyncLifetime",
+            "IClassFixture`1",
+        };
+
         private static readonly HashSet<string> IgnoreAttributeNames = new(StringComparer.Ordinal)
         {
             "IgnoreAttribute",
@@ -42,7 +87,8 @@ namespace GodotPlugins
             MethodInfo Method,
             string DisplayName,
             object?[]? InlineArgs,
-            string? SkipReason);
+            string? SkipReason,
+            string? Unsupported); // Why the runner can't run it as it is meant.
 
         private sealed record TestCaseResult(
             string Name,
@@ -101,6 +147,12 @@ namespace GodotPlugins
                 {
                     var totalSw = Stopwatch.StartNew();
                     DateTime startUtc = DateTime.UtcNow;
+
+                    // A run that breaks off must not leave the results of an earlier one.
+                    if (File.Exists(trxPath)) // Delete() fails if the folder doesn't exist yet.
+                    {
+                        File.Delete(trxPath);
+                    }
 
                     if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
                     {
@@ -179,7 +231,6 @@ namespace GodotPlugins
                     }
 
                     s.TotalSw.Stop();
-                    EmitSummary(s.DllPath, s.Filter, s.Results.Count, s.Passed, s.Failed, s.Skipped, s.TotalSw.Elapsed.TotalMilliseconds, exitCode);
                     if (!string.IsNullOrWhiteSpace(s.TrxPath))
                     {
                         if (!TryWriteTrx(s.TrxPath, s.DllPath, s.StartUtc, DateTime.UtcNow, s.Results, exitCode))
@@ -187,6 +238,7 @@ namespace GodotPlugins
                             exitCode = 1;
                         }
                     }
+                    EmitSummary(s.DllPath, s.Filter, s.Results.Count, s.Passed, s.Failed, s.Skipped, s.TotalSw.Elapsed.TotalMilliseconds, exitCode);
 
                     _session = null;
                     return exitCode;
@@ -260,34 +312,48 @@ namespace GodotPlugins
 
             Array.Sort(types, (a, b) => string.CompareOrdinal(a.FullName, b.FullName));
 
+            SharedSetup shared = FindSharedSetup(assembly, types);
             foreach (Type type in types)
             {
-                if (type.IsAbstract && !type.IsSealed) // Skip abstract non-static classes
-                    continue;
-                if (type.ContainsGenericParameters)
-                    continue;
+                string? typeUnsupported = null;
+                if ((type.IsAbstract && !type.IsSealed) || type.ContainsGenericParameters) // Static classes are abstract and sealed.
+                {
+                    if (type.IsInterface || types.Any(t => IsMadeFrom(t, type)))
+                        continue; // Its tests run in those classes.
+                    typeUnsupported = "The class is abstract or generic, and no other class here is made from it.";
+                }
 
                 string? typeSkip = GetIgnoreReason(type.GetCustomAttributes(inherit: true));
-                MethodInfo[] methods = type.GetMethods(
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.FlattenHierarchy);
-                Array.Sort(methods, (a, b) => string.CompareOrdinal(a.Name, b.Name));
+                MethodInfo[] methods = GetAllMethods(type);
+
+                typeUnsupported ??= FindUnsupportedSetup(type, methods) ?? shared.NamedFor(type);
 
                 var seenMethods = new HashSet<string>(StringComparer.Ordinal);
                 foreach (MethodInfo method in methods)
                 {
                     if (method.DeclaringType == typeof(object))
                         continue;
-                    if (method.ContainsGenericParameters)
-                        continue;
-
-                    string methodKey = $"{method.Name}({string.Join(",", method.GetParameters().Select(p => p.ParameterType.FullName))})";
+                    string methodKey = $"{(method.IsPrivate ? method.DeclaringType : null)}{method.Name}`{method.GetGenericArguments().Length}({string.Join(",", method.GetParameters().Select(p => p.ParameterType.FullName ?? p.ParameterType.ToString()))})";
                     if (!seenMethods.Add(methodKey))
                         continue;
 
                     object[] attrs = method.GetCustomAttributes(inherit: true);
-                    object? testAttr = attrs.FirstOrDefault(a => TestAttributeNames.Contains(a.GetType().Name));
+                    object? unsupportedAttr = attrs.FirstOrDefault(a => HasName(a.GetType(), UnsupportedTestAttributeNames));
+                    object? testAttr = attrs.FirstOrDefault(a => HasName(a.GetType(), TestAttributeNames)) ?? unsupportedAttr;
                     if (testAttr == null)
                         continue;
+
+                    string? unsupported = typeUnsupported;
+                    unsupportedAttr ??= method.GetParameters().SelectMany(p => p.GetCustomAttributes(inherit: true))
+                        .FirstOrDefault(a => HasName(a.GetType(), UnsupportedParameterAttributeNames));
+                    if (unsupportedAttr != null)
+                    {
+                        unsupported = $"This runner doesn't know [{ShortName(unsupportedAttr.GetType())}]. Use [Theory] with [InlineData] instead.";
+                    }
+                    else if (method.IsGenericMethodDefinition)
+                    {
+                        unsupported = "This runner can't call a generic method.";
+                    }
 
                     string? skipReason = typeSkip ?? GetSkipProperty(testAttr) ?? GetIgnoreReason(attrs);
                     string baseName = $"{type.FullName}.{method.Name}";
@@ -296,7 +362,7 @@ namespace GodotPlugins
                         .Where(a => string.Equals(a.GetType().Name, "InlineDataAttribute", StringComparison.Ordinal))
                         .ToList();
 
-                    if (inlineDatas.Count > 0)
+                    if (inlineDatas.Count > 0 && unsupported == null)
                     {
                         int rowIdx = 0;
                         foreach (object idAttr in inlineDatas)
@@ -308,7 +374,7 @@ namespace GodotPlugins
                             string displayName = $"{baseName}({argsLabel})";
                             if (MatchesFilter(displayName, filter))
                             {
-                                specs.Add(new TestCaseSpec(type, method, displayName, rowArgs, skipReason));
+                                specs.Add(new TestCaseSpec(type, method, displayName, rowArgs, skipReason, null));
                             }
                             rowIdx++;
                         }
@@ -317,13 +383,91 @@ namespace GodotPlugins
                     {
                         if (MatchesFilter(baseName, filter))
                         {
-                            specs.Add(new TestCaseSpec(type, method, baseName, null, skipReason));
+                            specs.Add(new TestCaseSpec(type, method, baseName, null, skipReason, unsupported));
                         }
                     }
                 }
             }
 
             return specs;
+        }
+
+        private static bool HasName(Type? attribute, HashSet<string> names)
+        {
+            for (; attribute != null; attribute = attribute.BaseType) // [Theory] can be derived from [Fact], and so can one of the project's own.
+            {
+                if (names.Contains(attribute.Name))
+                    return true;
+            }
+            return false;
+        }
+
+        // GetMethods() leaves out the private methods of base classes. The class itself comes first, so that its own version of a method counts.
+        private static MethodInfo[] GetAllMethods(Type type)
+        {
+            var methods = new List<MethodInfo>();
+            for (Type? t = type; t != null && t != typeof(object) && t.Assembly != typeof(GodotObject).Assembly; t = t.BaseType)
+            {
+                methods.AddRange(t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly));
+            }
+            return methods.OrderBy(m => m.Name, StringComparer.Ordinal).ToArray();
+        }
+
+        private static string ShortName(Type attribute) => attribute.Name.Replace("Attribute", string.Empty);
+
+        private static bool IsMadeFrom(Type type, Type baseType)
+        {
+            for (Type? t = type.BaseType; t != null; t = t.BaseType)
+            {
+                if (t == baseType || (t.IsGenericType && t.GetGenericTypeDefinition() == baseType))
+                    return true;
+            }
+            return false;
+        }
+
+        // Without its preparation a test proves something else, and a failing clean-up would go unnoticed.
+        private static string? FindUnsupportedSetup(Type type, MethodInfo[] methods)
+        {
+            string? name = methods.SelectMany(m => m.GetCustomAttributes(inherit: true)).Select(a => a.GetType())
+                .Where(a => HasName(a, SetupAttributeNames)).Select(a => $"[{ShortName(a)}]").FirstOrDefault()
+                ?? type.GetInterfaces().Select(i => i.Name).FirstOrDefault(SetupInterfaceNames.Contains);
+            if (name == null && typeof(IAsyncDisposable).IsAssignableFrom(type) && !typeof(IDisposable).IsAssignableFrom(type))
+            {
+                name = nameof(IAsyncDisposable);
+            }
+            return name == null ? null : $"The class uses {name}, which this runner never calls. Use the constructor and Dispose() instead.";
+        }
+
+        // Preparation that a class of its own does for others: a whole assembly, a namespace or a collection.
+        private sealed record SharedSetup(string? ForAll, List<string?> Namespaces, bool ForCollections)
+        {
+            public string? NamedFor(Type type)
+            {
+                string? name = ForAll;
+                if (name == null && Namespaces.Any(n => n == null || type.Namespace == n || (type.Namespace ?? string.Empty).StartsWith(n + ".", StringComparison.Ordinal)))
+                    name = "[SetUpFixture]";
+                for (Type? t = type; name == null && ForCollections && t != null; t = t.BaseType)
+                {
+                    if (t.GetCustomAttributesData().Any(a => a.AttributeType.Name.StartsWith("CollectionAttribute", StringComparison.Ordinal)))
+                        name = "ICollectionFixture";
+                }
+                return name == null ? null : $"The class relies on {name}, which this runner never calls. Use the constructor and Dispose() instead.";
+            }
+        }
+
+        // Looks at every class once, not again for each of them: with hundreds of classes that took minutes.
+        private static SharedSetup FindSharedSetup(Assembly assembly, Type[] types)
+        {
+            const BindingFlags Own = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+            string? forAll = assembly.GetCustomAttributesData().Select(a => a.AttributeType.Name)
+                .FirstOrDefault(n => n.StartsWith("AssemblyFixtureAttribute", StringComparison.Ordinal));
+            Type? starter = forAll != null ? null : types.FirstOrDefault(
+                t => t.GetMethods(Own).SelectMany(m => m.GetCustomAttributesData()).Any(a => SharedSetupAttributeNames.Contains(a.AttributeType.Name)));
+            if (starter != null)
+                forAll = $"[AssemblyInitialize] or [AssemblyCleanup] in {starter.Name}";
+            return new SharedSetup(forAll,
+                types.Where(t => t.GetCustomAttributesData().Any(a => a.AttributeType.Name == "SetUpFixtureAttribute")).Select(t => t.Namespace).ToList(),
+                types.Any(t => t.GetInterfaces().Any(i => i.Name == "ICollectionFixture`1")));
         }
 
         private static bool MatchesFilter(string name, string filter)
@@ -423,7 +567,7 @@ namespace GodotPlugins
                 throw new InvalidOperationException($"Failed to convert ValueTask<T> return value for '{method.Name}'.");
             }
 
-            return null;
+            throw new InvalidOperationException($"Test method '{method.Name}' returns {retType.Name}, which this runner doesn't look at. Return void, Task or ValueTask instead.");
         }
 
         // Returns true if the test completed synchronously; false if pending async across frames.
@@ -442,6 +586,11 @@ namespace GodotPlugins
             if (tc.SkipReason != null)
             {
                 immediateResult = new TestCaseResult(tc.DisplayName, "skipped", 0.0, tc.SkipReason, null);
+                return true;
+            }
+            if (tc.Unsupported != null)
+            {
+                immediateResult = new TestCaseResult(tc.DisplayName, "failed", 0.0, tc.Unsupported, null);
                 return true;
             }
 
@@ -734,12 +883,14 @@ namespace GodotPlugins
                         new XElement(ns + "Results", unitResults)));
 
                 // Serialize completely in memory before atomically replacing destination TRX.
-                using var sw = new StringWriter(CultureInfo.InvariantCulture);
-                doc.Save(sw);
-                string xml = sw.ToString();
+                using var xml = new MemoryStream();
+                using (var writer = XmlWriter.Create(xml, new XmlWriterSettings { Encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), Indent = true }))
+                {
+                    doc.Save(writer);
+                }
 
                 string tmpPath = trxPath + $".tmp.{System.Environment.ProcessId}.{Guid.NewGuid():N}";
-                File.WriteAllText(tmpPath, xml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                File.WriteAllBytes(tmpPath, xml.ToArray());
                 File.Move(tmpPath, trxPath, overwrite: true);
                 return true;
             }

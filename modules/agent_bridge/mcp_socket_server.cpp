@@ -445,21 +445,22 @@ void McpSocketServer::stop() {
 #endif
 }
 
-void McpSocketServer::post_reply(uint64_t p_client_id, uint64_t p_client_gen, std::string &&p_json_line) {
+void McpSocketServer::post_reply(uint64_t p_client_id, uint64_t p_client_gen, const std::string &p_id_json, std::string &&p_json_line) {
 #if FLINTWAKE_MCP_UNIX
 	{
 		std::lock_guard<std::mutex> lock(out_mutex);
-		out_queue.push_back(OutboundMsg{ p_client_id, p_client_gen, std::move(p_json_line) });
+		out_queue.push_back(OutboundMsg{ p_client_id, p_client_gen, p_id_json, std::move(p_json_line) });
 	}
 	wake_io_thread();
 #else
 	(void)p_client_id;
 	(void)p_client_gen;
+	(void)p_id_json;
 	(void)p_json_line;
 #endif
 }
 
-void McpSocketServer::handle_json_line(uint64_t p_client_id, uint64_t p_client_gen, bool &r_initialized, const std::string &p_line, std::string &r_immediate_reply) {
+void McpSocketServer::handle_json_line(uint64_t p_client_id, uint64_t p_client_gen, bool &r_initialized, int &r_waiting, const std::string &p_line, std::string &r_immediate_reply) {
 	r_immediate_reply.clear();
 	if (p_line.empty()) {
 		return;
@@ -608,7 +609,9 @@ void McpSocketServer::handle_json_line(uint64_t p_client_id, uint64_t p_client_g
 
 		int err_code = 0;
 		String err_msg;
-		if (!bridge->enqueue_tool_call(std::move(req), err_code, err_msg)) {
+		if (bridge->enqueue_tool_call(std::move(req), err_code, err_msg)) {
+			r_waiting++;
+		} else {
 			r_immediate_reply = build_rpc_error_raw(id_json, err_code, err_msg);
 		}
 		return;
@@ -631,6 +634,7 @@ void McpSocketServer::io_thread_main() {
 		size_t out_off = 0;
 		std::chrono::steady_clock::time_point write_start;
 		bool writing = false;
+		int waiting = 0; // Calls that the main thread still has to answer.
 
 		size_t out_pending() const { return out_buf.size() - out_off; }
 		void append_out(const std::string &p_data, std::chrono::steady_clock::time_point p_now) {
@@ -668,8 +672,9 @@ void McpSocketServer::io_thread_main() {
 		for (OutboundMsg &m : batch) {
 			for (ClientConn &c : clients) {
 				if (c.id == m.client_id && c.gen == m.client_gen) {
+					c.waiting--;
 					if (c.out_pending() + m.payload.size() > OUT_HARD_CAP_BYTES) {
-						c.close_after_write = true;
+						c.append_out(build_rpc_error_raw(m.id_json, -32603, vformat("The answer is too large (%.1f MiB, at most %d MiB). Ask for less.", m.payload.size() / 1048576.0, int(OUT_HARD_CAP_BYTES / 1048576))), p_now);
 					} else {
 						c.append_out(m.payload, p_now);
 					}
@@ -785,7 +790,7 @@ void McpSocketServer::io_thread_main() {
 								line.pop_back();
 							}
 							std::string reply;
-							handle_json_line(c.id, c.gen, c.initialized, line, reply);
+							handle_json_line(c.id, c.gen, c.initialized, c.waiting, line, reply);
 							if (!reply.empty()) {
 								if (c.out_pending() + reply.size() > OUT_HARD_CAP_BYTES) {
 									c.close_after_write = true;
@@ -804,7 +809,7 @@ void McpSocketServer::io_thread_main() {
 							break;
 						}
 					} else if (n == 0) {
-						// Half-close (e.g. nc -N): process any remaining complete lines before closing after drain!
+						// Half-close (e.g. nc -N): process any remaining complete lines. The connection closes once all calls are answered.
 						c.peer_eof = true;
 						size_t nl = 0;
 						while (!c.close_after_write && (nl = c.in_buf.find('\n')) != std::string::npos) {
@@ -814,12 +819,11 @@ void McpSocketServer::io_thread_main() {
 								line.pop_back();
 							}
 							std::string reply;
-							handle_json_line(c.id, c.gen, c.initialized, line, reply);
+							handle_json_line(c.id, c.gen, c.initialized, c.waiting, line, reply);
 							if (!reply.empty()) {
 								c.append_out(reply, now);
 							}
 						}
-						c.close_after_write = true;
 						break;
 					} else {
 						if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -844,7 +848,7 @@ void McpSocketServer::io_thread_main() {
 						line.pop_back();
 					}
 					std::string reply;
-					handle_json_line(c.id, c.gen, c.initialized, line, reply);
+					handle_json_line(c.id, c.gen, c.initialized, c.waiting, line, reply);
 					if (!reply.empty()) {
 						c.append_out(reply, now);
 					}
@@ -877,7 +881,7 @@ void McpSocketServer::io_thread_main() {
 				c.compact_out();
 			}
 
-			if (!drop && (c.close_after_write || (rev & POLLHUP)) && c.out_pending() == 0) {
+			if (!drop && (c.close_after_write || (c.peer_eof && c.waiting == 0) || (rev & POLLHUP)) && c.out_pending() == 0) {
 				drop = true;
 			}
 

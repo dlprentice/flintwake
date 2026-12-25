@@ -1,14 +1,7 @@
-<Project Sdk="Godot.NET.Sdk/4.8.0.1-flintwake.3">
+<Project Sdk="Godot.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <Optimize>true</Optimize>
   </PropertyGroup>
-  <PropertyGroup Condition=" '$(FlintwakeGodotSharpVersion)' != '' ">
-    <DisableImplicitGodotSharpReferences>true</DisableImplicitGodotSharpReferences>
-  </PropertyGroup>
-  <ItemGroup Condition=" '$(FlintwakeGodotSharpVersion)' != '' ">
-    <PackageReference Include="GodotSharp" Version="$(FlintwakeGodotSharpVersion)" />
-    <PackageReference Include="GodotSharpEditor" Version="$(PackageVersion_GodotSharp)" Condition=" '$(Configuration)' == 'Debug' " />
-  </ItemGroup>
 </Project>

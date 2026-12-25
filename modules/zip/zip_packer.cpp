@@ -49,11 +49,9 @@ Error ZIPPacker::close() {
 	ERR_FAIL_COND_V_MSG(fa.is_null(), FAILED, "ZIPPacker cannot be closed because it is not open.");
 
 	Error err = zipClose(zf, nullptr) == ZIP_OK ? OK : FAILED;
-	if (err == OK) {
-		DEV_ASSERT(fa.is_null());
-		directories.clear();
-		zf = nullptr;
-	}
+	DEV_ASSERT(fa.is_null());
+	directories.clear();
+	zf = nullptr; // Also freed if something went wrong.
 
 	return err;
 }

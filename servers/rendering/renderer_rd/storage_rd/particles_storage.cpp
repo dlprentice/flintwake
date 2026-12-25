@@ -1195,7 +1195,7 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 	RD::get_singleton()->buffer_update(p_particles->frame_params_buffer, 0, sizeof(ParticlesFrameParams) * p_particles->trail_params.size(), p_particles->trail_params.ptr());
 
 	ParticleProcessMaterialData *m = static_cast<ParticleProcessMaterialData *>(material_storage->material_get_data(p_particles->process_material, MaterialStorage::SHADER_TYPE_PARTICLES));
-	if (!m) {
+	if (!m || !m->shader_data->valid) { // A shader that was rejected has no pipeline.
 		m = static_cast<ParticleProcessMaterialData *>(material_storage->material_get_data(particles_shader.default_material, MaterialStorage::SHADER_TYPE_PARTICLES));
 	}
 
@@ -1798,7 +1798,9 @@ void ParticlesStorage::ParticlesShaderData::set_code(const String &p_code) {
 	}
 
 	particles_storage->particles_shader.shader.version_set_compute_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_COMPUTE], gen_code.defines);
-	ERR_FAIL_COND(!particles_storage->particles_shader.shader.version_is_valid(version));
+	if (!check_compiled(particles_storage->particles_shader.shader.version_is_valid(version))) {
+		return;
+	}
 
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;

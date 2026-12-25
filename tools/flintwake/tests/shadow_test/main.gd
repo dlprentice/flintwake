@@ -79,7 +79,8 @@ func _process(_delta: float) -> void:
 		if out_dir != "":
 			DirAccess.make_dir_recursive_absolute(out_dir)
 			img.save_png(out_dir.path_join("shadow_center.png"))
-		print("FLINTWAKE_SHADOW_DONE samples=%d missed_blocker_px=%d avg_lum=%.4f min_lum=%.4f max_lum=%.4f" % [
-			_sample_count, _bright_hits, _sum_lum / maxf(1.0, float(_sample_count)), _min_center_lum, _max_center_lum
+		var lit := img.get_pixel(cx / 2, cy)
+		print("FLINTWAKE_SHADOW_DONE samples=%d missed_blocker_px=%d avg_lum=%.4f min_lum=%.4f max_lum=%.4f lit_beside=%.4f" % [
+			_sample_count, _bright_hits, _sum_lum / maxf(1.0, float(_sample_count)), _min_center_lum, _max_center_lum, minf(lit.r, minf(lit.g, lit.b))
 		])
 		get_tree().quit(0)

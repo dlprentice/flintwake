@@ -1342,6 +1342,8 @@ void Viewport::_flintwake_meta_changed(const StringName &p_name, const Variant &
 	Node::_flintwake_meta_changed(p_name, p_value);
 	if (p_name == SNAME("flintwake_raw_display_bypass")) {
 		RS::get_singleton()->viewport_set_raw_display_bypass(viewport, p_value.get_type() == Variant::BOOL && bool(p_value));
+	} else if (p_name == SNAME("flintwake_color_8bit")) {
+		RS::get_singleton()->viewport_set_color_8bit(viewport, p_value.get_type() == Variant::BOOL && bool(p_value));
 	} else if (p_name == SNAME("flintwake_directional_shadow_mode")) {
 		const bool disable_dir_shadows = (p_value.get_type() == Variant::STRING || p_value.get_type() == Variant::STRING_NAME) && String(p_value) == "off";
 		RS::get_singleton()->viewport_set_directional_shadows_enabled(viewport, !disable_dir_shadows);

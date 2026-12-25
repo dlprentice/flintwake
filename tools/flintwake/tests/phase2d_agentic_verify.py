@@ -3,7 +3,7 @@
 
 Verifies:
   1. Exact MCP schema budget (23/23 tools, <= 3,000/3,000 tokens), exact stock Godot 4.8
-     ClassDB API hashes (CORE=3328341454, EDITOR=4127424438), tools_reference.md enum/range
+     ClassDB API hashes, tools_reference.md enum/range
      rendering, stock template_release isolation, and template_release_profile non-editor
      --validate-shaders / non-debug render_inspect checks (explicit skip note if absent).
   2. Headless --validate-shaders [res://path] CLI:
@@ -40,7 +40,6 @@ Verifies:
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -51,6 +50,10 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import verification_build
+from gpu_queue import exclusive_card
+from test_api_compatibility import EXPECTED_CORE_HASH, EXPECTED_EDITOR_HASH
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from phase1b_verify import (  # noqa: E402
@@ -65,8 +68,6 @@ from phase1b_verify import (  # noqa: E402
 
 QA_DIR = pathlib.Path("/var/tmp/flintwake-qa/verify-agentic")
 LAYERS = pathlib.Path("/var/tmp/flintwake-vk-layers/usr")
-EXPECTED_CORE_HASH = "3328341454"
-EXPECTED_EDITOR_HASH = "4127424438"
 EXPECTED_TOOL_COUNT = 23
 MAX_SCHEMA_TOKENS_TARGET = 3000
 HARD_MAX_SCHEMA_TOKENS = 3000
@@ -154,22 +155,7 @@ def assert_clean_syncval_log(ev_path: pathlib.Path, label: str) -> list[dict]:
 
 
 def find_release_bins() -> tuple[pathlib.Path | None, pathlib.Path | None]:
-    bin_dir = ROOT / "bin"
-    stock_rel = None
-    profile_rel = None
-    if bin_dir.is_dir():
-        for p in sorted(bin_dir.glob("godot.linuxbsd.template_release*")):
-            if not p.is_file() or not os.access(p, os.X_OK):
-                continue
-            if p.suffix in (".debugsymbols", ".dwp"):
-                continue
-            if "profile" in p.name:
-                if profile_rel is None:
-                    profile_rel = p
-            else:
-                if stock_rel is None:
-                    stock_rel = p
-    return stock_rel, profile_rel
+    return verification_build.templates(ROOT)
 
 
 # ---------------------------------------------------------------------------
@@ -1619,7 +1605,7 @@ def test_render_inspect_syncval(bin_path: pathlib.Path) -> None:
                 # Verify ScopedRestoreDebugDraw guard: temporary wireframe on PrivateSVP MUST NOT leak into scene_save!
                 call_ok(cli, "render_inspect", {"viewport": "PrivateSVP", "debug_draw": "wireframe", "step": 1})
                 saved_copy = proj / f"saved_guard_{render_mode}.tscn"
-                call_ok(cli, "scene_save", {"path": f"res://saved_guard_{render_mode}.tscn", "force": True})
+                call_ok(cli, "scene_save", {"path": f"res://saved_guard_{render_mode}.tscn", "force": True, "live": True})
                 saved_text = saved_copy.read_text()
                 assert "debug_draw =" not in saved_text, f"Temporary debug_draw leaked into saved .tscn!\n{saved_text}"
                 saved_copy.unlink()
@@ -1689,13 +1675,9 @@ def main() -> int:
 
     # Live RTX 4060 GPU tests under exclusive GPU lock.
     GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with GPU_LOCK.open("a+") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            test_replay_tape_time_machine(bin_path)
-            test_render_inspect_syncval(bin_path)
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    with exclusive_card(GPU_LOCK):
+        test_replay_tape_time_machine(bin_path)
+        test_render_inspect_syncval(bin_path)
 
     print("PHASE2D_AGENTIC_ALL_PASS")
     return 0

@@ -12,6 +12,8 @@
 
 #include <cstdint>
 
+class Node;
+
 // Thin hooks called by main/main.cpp under #ifdef MODULE_AGENT_BRIDGE_ENABLED
 // to minimize upstream Godot rebase surface.
 namespace AgentBridgeHooks {
@@ -36,6 +38,7 @@ String dump_mcp_schema_json();
 Error dump_skills_to_dir(const String &p_dir, String &r_err);
 Error validate_shaders(const String &p_target_path);
 void emit_validate_shaders_error(const String &p_target_path, const String &p_message);
+void on_scene_instantiated(Node *p_root); // Before scripts of the scene can change it.
 bool on_pre_iteration(); // Returns true if engine should exit immediately (e.g. SIGTERM / I/O exit).
 void on_pre_draw();
 void on_post_draw();

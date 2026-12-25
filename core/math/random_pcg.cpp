@@ -31,7 +31,11 @@
 #include "random_pcg.h"
 
 #include "core/os/os.h"
+#include "core/templates/safe_refcount.h"
 #include "core/templates/vector.h"
+
+static SafeFlag has_run_seed;
+static SafeNumeric<uint64_t> next_run_seed;
 
 RandomPCG::RandomPCG(uint64_t p_seed, uint64_t p_inc) :
 		pcg(),
@@ -39,7 +43,16 @@ RandomPCG::RandomPCG(uint64_t p_seed, uint64_t p_inc) :
 	seed(p_seed);
 }
 
+void RandomPCG::set_run_seed(uint64_t p_seed) {
+	next_run_seed.set(p_seed);
+	has_run_seed.set();
+}
+
 void RandomPCG::randomize() {
+	if (has_run_seed.is_set()) {
+		seed(next_run_seed.postadd(0x9E3779B97F4A7C15)); // Far apart, so that generators don't resemble each other.
+		return;
+	}
 	seed(((uint64_t)OS::get_singleton()->get_unix_time() + OS::get_singleton()->get_ticks_usec()) * pcg.state + PCG_DEFAULT_INC_64);
 }
 

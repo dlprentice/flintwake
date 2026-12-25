@@ -271,7 +271,7 @@ void main() {
 		} else if (bool(params.sky_flags & SKY_FLAGS_MODE_SKY)) {
 			// Reconstruct sky orientation as quaternion and rotate ray_dir before sampling.
 			float sky_sign = bool(params.sky_flags & SKY_FLAGS_ORIENTATION_SIGN) ? 1.0 : -1.0;
-			vec4 sky_quat = vec4(params.sky_color_or_orientation, sky_sign * sqrt(1.0 - dot(params.sky_color_or_orientation, params.sky_color_or_orientation)));
+			vec4 sky_quat = vec4(params.sky_color_or_orientation, sky_sign * sqrt(max(0.0, 1.0 - dot(params.sky_color_or_orientation, params.sky_color_or_orientation))));
 			vec3 sky_dir = cross(sky_quat.xyz, ray_dir);
 			sky_dir = ray_dir + ((sky_dir * sky_quat.w) + cross(sky_quat.xyz, sky_dir)) * 2.0;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY

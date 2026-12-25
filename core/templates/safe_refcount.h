@@ -134,6 +134,11 @@ public:
 		}
 	}
 
+	// Returns true if the value was `p_expected` and is `p_value` now.
+	_ALWAYS_INLINE_ bool exchange_if_equal(T p_expected, T p_value) {
+		return value.compare_exchange_strong(p_expected, p_value, std::memory_order_acq_rel, std::memory_order_acquire);
+	}
+
 	_ALWAYS_INLINE_ T conditional_increment() {
 		T c = value.load(std::memory_order_acquire);
 		while (true) {
@@ -218,6 +223,10 @@ public:
 		_check_unref_safety();
 #endif
 		return count.decrement();
+	}
+
+	_ALWAYS_INLINE_ bool unref_if_last() { // true if it was the last one, so it must be disposed of. Otherwise nothing changes.
+		return count.exchange_if_equal(1, 0);
 	}
 
 	_ALWAYS_INLINE_ uint32_t get() const {

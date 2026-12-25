@@ -238,6 +238,8 @@ Error MovieWriterMJPEG::write_frame(const Ref<Image> &p_image, const int32_t *p_
 		f->store_8(0);
 	}
 
+	const Error err = check_written(f);
+	ERR_FAIL_COND_V(err != OK, err);
 	frame_count++;
 
 	return OK;
@@ -286,6 +288,7 @@ void MovieWriterMJPEG::write_end() {
 		f->seek(movi_data_ofs);
 		f->store_32(uint32_t(all_data_size + 4 + 16ULL * frame_count));
 
+		end_failed = check_written(f) != OK;
 		f.unref();
 	}
 }

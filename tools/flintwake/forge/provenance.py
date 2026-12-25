@@ -1225,6 +1225,9 @@ def verify_directory_provenance(
             errors.append(f"{sidecar.name}: symlink provenance sidecar rejected")
             continue
         asset_name = sidecar.name[: -len(".provenance.json")]
+        if asset_name in ("", ".", ".."):
+            errors.append(f"{sidecar.relative_to(target)}: the provenance sidecar names no asset")
+            continue
         asset_path = sidecar.with_name(asset_name)
         if asset_path.is_symlink():
             errors.append(f"{sidecar.name}: symlink asset target rejected")
@@ -1255,7 +1258,7 @@ def verify_directory_provenance(
         if ".forge_locks" in rel_parts or ".forge_artifacts" in rel_parts or ".godot" in rel_parts:
             continue
         if fpath.is_symlink():
-            if fpath.suffix.lower() in asset_extensions or is_banned_asset_path(fpath):
+            if fpath.suffix.lower() in asset_extensions or fpath.name.endswith(".motion.json") or is_banned_asset_path(fpath):
                 errors.append(f"Symlink asset rejected: {fpath.name}")
             continue
         if not fpath.is_file():

@@ -148,6 +148,10 @@ public:
 
 		RID render_sdfgi_uniform_set;
 
+		// The passes of the last picture. When they change, every object needs other shader versions at once.
+		uint32_t last_solid_passes = 0;
+		uint32_t last_transparent_pass = 0;
+
 		void ensure_specular();
 		bool has_specular() const { return render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR); }
 		RID get_specular() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR); }
@@ -264,6 +268,7 @@ private:
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
 		bool use_material_feedback = false;
 		const uint8_t *apex_owned_mask = nullptr;
+		bool leave_out_unfinished = false;
 		uint32_t apex_pass_handle = UINT32_MAX;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
@@ -542,6 +547,39 @@ private:
 	};
 
 	// Cached data for drawing surfaces
+	// The kinds of picture that were drawn lately. Each has eight bits for its variants, and a surface sets one when its shader versions for that
+	// variant are built. So they are looked up once, also when several views with different settings are drawn in turn.
+	struct PassTable {
+		uint32_t passes[8] = {};
+		uint32_t used = 0;
+		uint32_t version = 1;
+
+		uint32_t find(uint32_t p_passes) {
+			for (uint32_t i = 0; i < used; i++) {
+				if (passes[i] == p_passes) {
+					return i * 8;
+				}
+			}
+			if (used == std_size(passes)) {
+				used = 0;
+				version++;
+			}
+			passes[used] = p_passes;
+			return used++ * 8;
+		}
+	};
+
+	struct ReadyPasses {
+		uint64_t bits = 0;
+		uint32_t version = 0;
+
+		bool has(const PassTable &p_table, uint32_t p_bit) const { return version == p_table.version && (bits >> p_bit) & 1; }
+		void add(const PassTable &p_table, uint32_t p_bit) {
+			bits = (version == p_table.version ? bits : 0) | (uint64_t(1) << p_bit);
+			version = p_table.version;
+		}
+	};
+
 	struct GeometryInstanceSurfaceDataCache {
 		enum {
 			FLAG_PASS_DEPTH = 1,
@@ -594,6 +632,12 @@ private:
 		bool forced_alpha = false;
 		bool has_material_chain = false;
 		uint32_t color_pass_inclusion_mask = 0;
+
+		// For shader versions that aren't built yet, see early_builds.
+		bool left_out = false;
+		bool without_motion = false;
+		ReadyPasses solid_ready;
+		ReadyPasses transparent_ready;
 
 		void *surface = nullptr;
 		RID mesh_rid;
@@ -710,6 +754,7 @@ private:
 				uint32_t use_32_bit_shadows : 1;
 				uint32_t use_shadow_cubemaps : 1;
 				uint32_t use_shadow_dual_paraboloid : 1;
+				uint32_t use_8bit_color : 1;
 			};
 		};
 	};
@@ -730,6 +775,23 @@ private:
 	void _mesh_generate_all_pipelines_for_surface_cache(GeometryInstanceSurfaceDataCache *p_surface_cache, const GlobalPipelineData &p_global);
 	void _update_dirty_geometry_instances();
 	void _update_dirty_geometry_pipelines();
+
+	// All shader versions that a picture needs are asked for before it is drawn. The draw loop would ask for one, wait for it, and only then ask for the next.
+	struct {
+		bool enabled = false;
+		bool may_leave_out = false; // The project setting is on, and this kind of picture may do without something.
+		bool leave_out_unfinished = false; // Draw without the surfaces that would have to wait.
+		RD::FramebufferFormatID transparent_format = 0;
+		uint32_t transparent_flags = 0;
+		uint32_t transparent_place = 0;
+		PassTable transparent_table;
+		PassTable solid_table;
+		uint32_t generation = 1; // Counts how often all shader versions were thrown away.
+	} early_builds;
+
+	bool _request_surface(const GeometryInstanceSurfaceDataCache *p_surface, PassMode p_pass_mode, uint32_t p_color_pass_flags, RD::FramebufferFormatID p_framebuffer_format, uint32_t p_view_count, bool p_uses_lightmap, bool p_forced_alpha = false, bool p_wait = false);
+	bool _request_transparent_surface(GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_view_count, bool p_uses_lightmap, bool p_forced_alpha);
+	void _request_solid_surfaces(Ref<RenderBufferDataForwardClustered> p_view, PassMode p_depth_pass_mode, RID p_depth_framebuffer, uint32_t p_color_pass_flags, RID p_color_framebuffer, uint32_t p_motion_pass_flags, RID p_motion_framebuffer, uint32_t p_view_count);
 
 	// Global data about the scene that can be used to pre-allocate resources without relying on culling.
 	struct GlobalSurfaceData {

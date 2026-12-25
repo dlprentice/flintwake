@@ -7,6 +7,8 @@
 
 #include "agent_render_probe.h"
 
+#include "agent_commands.h"
+
 #include "core/error/error_pipe.h"
 #include "core/io/image.h"
 #include "core/math/projection.h"
@@ -29,8 +31,13 @@
 
 #ifndef _3D_DISABLED
 #include "scene/3d/camera_3d.h"
+#include "scene/3d/cpu_particles_3d.h"
+#include "scene/3d/decal.h"
+#include "scene/3d/fog_volume.h"
+#include "scene/3d/gpu_particles_3d.h"
 #include "scene/3d/mesh_instance_3d.h"
 #include "scene/3d/multimesh_instance_3d.h"
+#include "scene/3d/skeleton_3d.h"
 #include "scene/resources/3d/world_3d.h"
 #include "scene/resources/mesh.h"
 #include "scene/resources/multimesh.h"
@@ -536,7 +543,7 @@ bool build_physical_probe_ray(double p_sx, double p_sy, int p_w, int p_h,
 	return true;
 }
 
-bool ray_intersects_aabb_quick(const Vector3 &p_orig, const Vector3 &p_dir, double p_max_t, const AABB &p_aabb) {
+bool ray_intersects_aabb_quick(const Vector3 &p_orig, const Vector3 &p_dir, double p_max_t, const AABB &p_aabb, double *r_entry = nullptr) {
 	const Vector3 bmin = p_aabb.position;
 	const Vector3 bmax = p_aabb.position + p_aabb.size;
 	double tmin = 0.0;
@@ -560,6 +567,9 @@ bool ray_intersects_aabb_quick(const Vector3 &p_orig, const Vector3 &p_dir, doub
 				return false;
 			}
 		}
+	}
+	if (r_entry) {
+		*r_entry = tmin;
 	}
 	return tmax >= 0.0 && tmin <= p_max_t;
 }
@@ -737,6 +747,18 @@ void describe_material_into(const Ref<Material> &p_mat, Dictionary &r_out) {
 		r_out["shader_path"] = sh.is_valid() ? sh->get_path() : String();
 		r_out["cull_mode"] = "shader";
 		r_out["transparency"] = "shader";
+		Dictionary set_parameters; // Only those that differ from the shader's own defaults.
+		if (sh.is_valid()) {
+			List<PropertyInfo> uniforms;
+			sh->get_shader_uniform_list(&uniforms);
+			for (const PropertyInfo &uniform : uniforms) {
+				const Variant value = sm->get_shader_parameter(uniform.name);
+				if (value.get_type() != Variant::NIL && set_parameters.size() < 32) {
+					set_parameters[uniform.name] = AgentCommands::variant_to_compact_json(value);
+				}
+			}
+		}
+		r_out["shader_parameters"] = set_parameters;
 	} else {
 		r_out["shader_path"] = "";
 		r_out["cull_mode"] = "unknown";
@@ -744,74 +766,280 @@ void describe_material_into(const Ref<Material> &p_mat, Dictionary &r_out) {
 	}
 }
 
-void probe_mesh_instance_surfaces(Node *p_node, const String &p_class, int p_instance_index,
-		const Ref<Mesh> &p_mesh, const Ref<Resource> &p_extra_res,
-		const Transform3D &p_world_xform, double p_owner_det, const AABB &p_local_aabb,
-		const Vector<Ref<Material>> &p_surface_mats, MeshSurfaceCache &r_mesh_cache,
-		const Vector<ProbeRay> &p_rays, const Transform3D &p_view, const Projection &p_proj, const Size2 &p_vp_size,
-		int &r_tri_budget, bool &r_truncated, std::vector<SurfaceHitAgg> &r_hits) {
-	if (p_mesh.is_null()) {
-		return;
-	}
-	const AABB world_aabb = p_world_xform.xform(p_local_aabb);
-	bool any_ray_hits_aabb = false;
-	for (int r = 0; r < p_rays.size(); r++) {
-		if (ray_intersects_aabb_quick(p_rays[r].origin, p_rays[r].dir, p_rays[r].max_t, world_aabb)) {
-			any_ray_hits_aabb = true;
-			break;
+struct ProbeView {
+	Vector<ProbeRay> rays;
+	Transform3D camera;
+	Transform3D view;
+	Projection projection;
+	Size2 size;
+	Ref<World3D> world_3d;
+	uint32_t cull_mask = 0;
+	std::vector<Node *> *not_seen = nullptr; // What is drawn here but can't be tested.
+};
+
+// One mesh, or one instance of a multimesh, whose bounds a ray crosses.
+struct ProbeCandidate {
+	GeometryInstance3D *node = nullptr;
+	int instance_index = -1;
+	Ref<Mesh> mesh;
+	Ref<Resource> multimesh;
+	Transform3D xform;
+	bool owner_mirrored = false;
+	AABB world_aabb;
+	double nearest = 0.0; // Nothing in it can be hit closer than this.
+	bool is_posed = false;
+	Vector<CachedSurfaceData> posed_surfaces;
+};
+
+bool find_nearest_entry(const Vector<ProbeRay> &p_rays, const AABB &p_world_aabb, double &r_nearest) {
+	r_nearest = std::numeric_limits<double>::infinity();
+	for (const ProbeRay &ray : p_rays) {
+		double entry = 0.0;
+		if (ray_intersects_aabb_quick(ray.origin, ray.dir, ray.max_t, p_world_aabb, &entry)) {
+			r_nearest = MIN(r_nearest, entry);
 		}
 	}
-	if (!any_ray_hits_aabb) {
+	return std::isfinite(r_nearest);
+}
+
+// The renderer skips an object that is too close or too far away for its visibility range.
+bool is_in_visibility_range(const GeometryInstance3D *p_node, const AABB &p_world_aabb, const Vector3 &p_camera) {
+	const double distance = p_camera.distance_to(p_world_aabb.get_center());
+	const bool fades = p_node->get_visibility_range_fade_mode() != GeometryInstance3D::VISIBILITY_RANGE_FADE_DISABLED;
+	const double begin = p_node->get_visibility_range_begin();
+	const double end = p_node->get_visibility_range_end();
+	return !(begin > 0.0 && distance < begin - (fades ? p_node->get_visibility_range_begin_margin() : 0.0)) &&
+			!(end > 0.0 && distance > end + (fades ? p_node->get_visibility_range_end_margin() : 0.0));
+}
+
+AABB get_surfaces_aabb(const Vector<CachedSurfaceData> &p_surfaces) {
+	AABB aabb;
+	bool is_first = true;
+	for (const CachedSurfaceData &surface : p_surfaces) {
+		for (const Vector3 &vertex : surface.verts) {
+			if (is_first) {
+				aabb.position = vertex;
+				is_first = false;
+			} else {
+				aabb.expand_to(vertex);
+			}
+		}
+	}
+	return aabb;
+}
+
+// Moves the vertices to where blend shapes and bones put them now, as the renderer does on the graphics card.
+void apply_current_pose(const MeshInstance3D *p_node, const Ref<Mesh> &p_mesh, const Vector<Transform3D> &p_bones, Vector<CachedSurfaceData> &r_surfaces) {
+	const Ref<ArrayMesh> array_mesh = p_mesh;
+	const int shape_count = array_mesh.is_valid() ? array_mesh->get_blend_shape_count() : 0;
+	for (int s = 0; s < r_surfaces.size(); s++) {
+		CachedSurfaceData &surface = r_surfaces.write[s];
+		if (!surface.valid) {
+			continue;
+		}
+		const int vertex_count = surface.verts.size();
+		if (shape_count > 0) {
+			const PackedVector3Array rest = surface.verts;
+			const bool is_relative = array_mesh->get_blend_shape_mode() == Mesh::BLEND_SHAPE_MODE_RELATIVE;
+			const TypedArray<Array> shapes = array_mesh->surface_get_blend_shape_arrays(s);
+			Vector3 *vertices = surface.verts.ptrw();
+			for (int b = 0; b < MIN(shape_count, int(shapes.size())); b++) {
+				const real_t weight = p_node->get_blend_shape_value(b);
+				const Array shape = shapes[b];
+				const PackedVector3Array shape_vertices = shape.is_empty() ? PackedVector3Array() : PackedVector3Array(shape[Mesh::ARRAY_VERTEX]);
+				if (Math::is_zero_approx(weight) || shape_vertices.size() != vertex_count) {
+					continue;
+				}
+				for (int v = 0; v < vertex_count; v++) {
+					vertices[v] += (is_relative ? shape_vertices[v] : shape_vertices[v] - rest[v]) * weight;
+				}
+			}
+		}
+		if (p_bones.is_empty() || (p_mesh->surface_get_format(s) & Mesh::ARRAY_FORMAT_BONES) == 0) {
+			continue;
+		}
+		const Array arrays = p_mesh->surface_get_arrays(s);
+		const PackedInt32Array bones = arrays[Mesh::ARRAY_BONES];
+		const PackedFloat32Array weights = arrays[Mesh::ARRAY_WEIGHTS];
+		const int per_vertex = bones.size() / MAX(1, vertex_count);
+		if (per_vertex == 0 || bones.size() != weights.size()) {
+			continue;
+		}
+		Vector3 *vertices = surface.verts.ptrw();
+		for (int v = 0; v < vertex_count; v++) {
+			Vector3 posed;
+			for (int i = v * per_vertex; i < (v + 1) * per_vertex; i++) {
+				if (weights[i] > 0.0f && bones[i] >= 0 && bones[i] < p_bones.size()) {
+					posed += p_bones[bones[i]].xform(vertices[v]) * weights[i];
+				}
+			}
+			vertices[v] = posed;
+		}
+	}
+}
+
+void collect_mesh_candidate(MeshInstance3D *p_node, const ProbeView &p_view, MeshSurfaceCache &r_mesh_cache, std::vector<ProbeCandidate> &r_candidates) {
+	ProbeCandidate candidate;
+	candidate.node = p_node;
+	candidate.mesh = p_node->get_mesh();
+	if (candidate.mesh.is_null()) {
 		return;
 	}
-	if (r_tri_budget <= 0) {
-		r_truncated = true;
+	candidate.xform = p_node->get_global_transform();
+	candidate.owner_mirrored = candidate.xform.basis.determinant() < 0.0;
+	AABB aabb = candidate.mesh->get_aabb();
+	if (!is_in_visibility_range(p_node, candidate.xform.xform(aabb), p_view.camera.origin)) {
 		return;
 	}
 
-	const Vector<CachedSurfaceData> &cached = get_cached_mesh_surfaces(p_mesh, r_mesh_cache);
-	const double det = double(p_world_xform.basis.determinant());
-	const bool owner_mirrored = (p_owner_det < 0.0);
-	const int surface_count = cached.size();
-	for (int s = 0; s < surface_count; s++) {
-		const CachedSurfaceData &sd = cached[s];
+	bool has_shapes = false;
+	for (int i = 0; i < candidate.mesh->get_blend_shape_count(); i++) {
+		has_shapes = has_shapes || !Math::is_zero_approx(p_node->get_blend_shape_value(i));
+	}
+	Vector<Transform3D> bones;
+	if (const Ref<SkinReference> skin = p_node->get_skin_reference(); skin.is_valid() && skin->get_skeleton().is_valid()) {
+		RenderingServer *rs = RenderingServer::get_singleton();
+		bones.resize(rs->skeleton_get_bone_count(skin->get_skeleton()));
+		for (int i = 0; i < bones.size(); i++) {
+			bones.write[i] = rs->skeleton_bone_get_transform(skin->get_skeleton(), i);
+		}
+	}
+	if (!bones.is_empty() && !has_shapes) {
+		// Every vertex lies between the places where single bones would put it.
+		const AABB rest = aabb;
+		for (const Transform3D &bone : bones) {
+			aabb.merge_with(bone.xform(rest));
+		}
+		candidate.world_aabb = candidate.xform.xform(aabb);
+		if (!find_nearest_entry(p_view.rays, candidate.world_aabb, candidate.nearest)) {
+			return;
+		}
+	}
+	if (!bones.is_empty() || has_shapes) {
+		candidate.posed_surfaces = get_cached_mesh_surfaces(candidate.mesh, r_mesh_cache);
+		apply_current_pose(p_node, candidate.mesh, bones, candidate.posed_surfaces);
+		candidate.is_posed = true;
+		aabb = get_surfaces_aabb(candidate.posed_surfaces);
+	}
+	candidate.world_aabb = candidate.xform.xform(aabb);
+	if (find_nearest_entry(p_view.rays, candidate.world_aabb, candidate.nearest)) {
+		r_candidates.push_back(candidate);
+	}
+}
+
+void collect_multimesh_candidates(MultiMeshInstance3D *p_node, const ProbeView &p_view, bool &r_truncated, std::vector<ProbeCandidate> &r_candidates) {
+	const Ref<MultiMesh> multimesh = p_node->get_multimesh();
+	if (multimesh.is_null() || multimesh->get_mesh().is_null() || multimesh->get_transform_format() != MultiMesh::TRANSFORM_3D) {
+		return;
+	}
+	const Transform3D base = p_node->get_global_transform();
+	const AABB node_aabb = p_node->get_aabb();
+	if (node_aabb.size != Vector3()) {
+		double nearest = 0.0;
+		if (!find_nearest_entry(p_view.rays, base.xform(node_aabb), nearest) || !is_in_visibility_range(p_node, base.xform(node_aabb), p_view.camera.origin)) {
+			return;
+		}
+	}
+	constexpr int MAX_INSTANCES = 262144;
+	int count = multimesh->get_visible_instance_count() >= 0 ? MIN(multimesh->get_visible_instance_count(), multimesh->get_instance_count()) : multimesh->get_instance_count();
+	if (count > MAX_INSTANCES) {
+		count = MAX_INSTANCES;
+		r_truncated = true;
+	}
+	// Reading the whole buffer once avoids a copy in main memory that stays for good.
+	const int stride = 12 + (multimesh->is_using_colors() ? 4 : 0) + (multimesh->is_using_custom_data() ? 4 : 0);
+	const PackedFloat32Array buffer = multimesh->get_buffer();
+	const bool has_buffer = buffer.size() >= int64_t(count) * stride;
+	const AABB mesh_aabb = multimesh->get_mesh()->get_aabb();
+	for (int i = 0; i < count; i++) {
+		Transform3D xform;
+		if (has_buffer) {
+			const float *row = buffer.ptr() + int64_t(i) * stride;
+			for (int axis = 0; axis < 3; axis++, row += 4) {
+				xform.basis.rows[axis] = Vector3(row[0], row[1], row[2]);
+				xform.origin[axis] = row[3];
+			}
+		} else {
+			xform = multimesh->get_instance_transform(i);
+		}
+		ProbeCandidate candidate;
+		candidate.xform = base * xform;
+		candidate.world_aabb = candidate.xform.xform(mesh_aabb);
+		if (find_nearest_entry(p_view.rays, candidate.world_aabb, candidate.nearest)) {
+			candidate.node = p_node;
+			candidate.instance_index = i;
+			candidate.mesh = multimesh->get_mesh();
+			candidate.multimesh = multimesh;
+			candidate.owner_mirrored = base.basis.determinant() < 0.0;
+			r_candidates.push_back(candidate);
+		}
+	}
+}
+
+void collect_probe_candidates(Node *p_node, const ProbeView &p_view, MeshSurfaceCache &r_mesh_cache, bool &r_truncated, std::vector<ProbeCandidate> &r_candidates) {
+	GeometryInstance3D *geometry = Object::cast_to<GeometryInstance3D>(p_node);
+	if (geometry && geometry->is_visible_in_tree() && geometry->get_cast_shadows_setting() != GeometryInstance3D::SHADOW_CASTING_SETTING_SHADOWS_ONLY &&
+			geometry->get_world_3d() == p_view.world_3d && (geometry->get_layer_mask() & p_view.cull_mask) != 0) {
+		if (MeshInstance3D *mesh_instance = Object::cast_to<MeshInstance3D>(p_node)) {
+			collect_mesh_candidate(mesh_instance, p_view, r_mesh_cache, r_candidates);
+		} else if (MultiMeshInstance3D *multimesh_instance = Object::cast_to<MultiMeshInstance3D>(p_node)) {
+			collect_multimesh_candidates(multimesh_instance, p_view, r_truncated, r_candidates);
+		}
+	}
+	// A GridMap draws its cells without a node each.
+	if (Node3D *grid = geometry ? nullptr : Object::cast_to<Node3D>(p_node); grid && grid->is_class("GridMap") && grid->is_visible_in_tree() &&
+			grid->get_world_3d() == p_view.world_3d && (p_view.cull_mask & 1) && Ref<Resource>(grid->get("mesh_library")).is_valid()) {
+		p_view.not_seen->push_back(grid);
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		collect_probe_candidates(p_node->get_child(i), p_view, r_mesh_cache, r_truncated, r_candidates);
+	}
+}
+
+Ref<Material> get_drawn_material(const ProbeCandidate &p_candidate, int p_surface) {
+	if (const MeshInstance3D *mesh_instance = Object::cast_to<MeshInstance3D>(p_candidate.node)) {
+		return mesh_instance->get_active_material(p_surface);
+	}
+	const Ref<Material> override_material = p_candidate.node->get_material_override();
+	return override_material.is_valid() ? override_material : p_candidate.mesh->surface_get_material(p_surface);
+}
+
+// Returns the number of triangles that were tested.
+int64_t probe_candidate(const ProbeCandidate &p_candidate, const ProbeView &p_view, MeshSurfaceCache &r_mesh_cache, std::vector<SurfaceHitAgg> &r_hits) {
+	int64_t tested = 0;
+	const Vector<CachedSurfaceData> surfaces = p_candidate.is_posed ? p_candidate.posed_surfaces : get_cached_mesh_surfaces(p_candidate.mesh, r_mesh_cache);
+	const bool owner_mirrored = p_candidate.owner_mirrored;
+	for (int s = 0; s < surfaces.size(); s++) {
+		const CachedSurfaceData &sd = surfaces[s];
 		if (!sd.valid) {
 			continue;
 		}
-		if (r_tri_budget <= 0) {
-			r_truncated = true;
-			break;
-		}
-		const int count = MIN(sd.tri_count, r_tri_budget);
-		if (count < sd.tri_count) {
-			r_truncated = true;
-		}
-		r_tri_budget -= count;
+		tested += sd.tri_count;
 
 		SurfaceHitAgg agg;
-		agg.node_path = String(p_node->get_path());
-		agg.node_class = p_class;
-		agg.instance_index = p_instance_index;
+		agg.node_path = String(p_candidate.node->get_path());
+		agg.node_class = p_candidate.node->get_class();
+		agg.instance_index = p_candidate.instance_index;
 		agg.surface_index = s;
-		agg.transform_det = det;
-		agg.material = (s < p_surface_mats.size()) ? p_surface_mats[s] : Ref<Material>();
-		agg.flintwake_source = resolve_flintwake_source(p_node, p_mesh, agg.material, p_extra_res);
+		agg.transform_det = double(p_candidate.xform.basis.determinant());
+		agg.material = get_drawn_material(p_candidate, s);
+		agg.flintwake_source = resolve_flintwake_source(p_candidate.node, p_candidate.mesh, agg.material, p_candidate.multimesh);
 
 		const Vector3 *verts_ptr = sd.verts.ptr();
 		const int verts_sz = sd.verts.size();
 		const int32_t *idx_ptr = sd.indices.is_empty() ? nullptr : sd.indices.ptr();
 		const Vector2 *uvs_ptr = sd.has_uv ? sd.uvs.ptr() : nullptr;
 
-		for (int r = 0; r < p_rays.size(); r++) {
-			const ProbeRay &ray = p_rays[r];
-			if (!ray_intersects_aabb_quick(ray.origin, ray.dir, ray.max_t, world_aabb)) {
+		for (int r = 0; r < p_view.rays.size(); r++) {
+			const ProbeRay &ray = p_view.rays[r];
+			if (!ray_intersects_aabb_quick(ray.origin, ray.dir, ray.max_t, p_candidate.world_aabb)) {
 				continue;
 			}
 			bool ray_hit_surface = false;
 			double best_ray_t = std::numeric_limits<double>::infinity();
 			RawTriHit ray_best;
 
-			for (int t = 0; t < count; t++) {
+			for (int t = 0; t < sd.tri_count; t++) {
 				int i0, i1, i2;
 				if (sd.is_strip) {
 					i0 = idx_ptr ? idx_ptr[t] : t;
@@ -829,9 +1057,9 @@ void probe_mesh_instance_surfaces(Node *p_node, const String &p_class, int p_ins
 				if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= verts_sz || i1 >= verts_sz || i2 >= verts_sz) {
 					continue;
 				}
-				const Vector3 v0 = p_world_xform.xform(verts_ptr[i0]);
-				const Vector3 v1 = p_world_xform.xform(verts_ptr[i1]);
-				const Vector3 v2 = p_world_xform.xform(verts_ptr[i2]);
+				const Vector3 v0 = p_candidate.xform.xform(verts_ptr[i0]);
+				const Vector3 v1 = p_candidate.xform.xform(verts_ptr[i1]);
+				const Vector3 v2 = p_candidate.xform.xform(verts_ptr[i2]);
 
 				double hit_t = 0.0, hit_u = 0.0, hit_v = 0.0;
 				Vector3 hit_n;
@@ -856,8 +1084,8 @@ void probe_mesh_instance_surfaces(Node *p_node, const String &p_class, int p_ins
 					} else {
 						ray_best.uv = Vector2();
 					}
-					ray_best.screen_area_px = project_triangle_screen_area(v0, v1, v2, p_view, p_proj, p_vp_size);
-					ray_best.ndc_depth = compute_ndc_depth(ray_best.world_pos, p_view, p_proj);
+					ray_best.screen_area_px = project_triangle_screen_area(v0, v1, v2, p_view.view, p_view.projection, p_view.size);
+					ray_best.ndc_depth = compute_ndc_depth(ray_best.world_pos, p_view.view, p_view.projection);
 				}
 			}
 
@@ -876,114 +1104,146 @@ void probe_mesh_instance_surfaces(Node *p_node, const String &p_class, int p_ins
 			r_hits.push_back(std::move(agg));
 		}
 	}
+	return tested;
 }
 
-void traverse_probe_nodes(Node *p_node, const Ref<World3D> &p_world_3d, uint32_t p_cull_mask,
-		MeshSurfaceCache &r_mesh_cache, const Vector<ProbeRay> &p_rays,
-		const Transform3D &p_view, const Projection &p_proj, const Size2 &p_vp_size,
-		int &r_tri_budget, bool &r_truncated, std::vector<SurfaceHitAgg> &r_hits) {
-	if (!p_node) {
-		return;
-	}
-	if (MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(p_node)) {
-		if (mi->is_visible_in_tree() &&
-				mi->get_cast_shadows_setting() != GeometryInstance3D::SHADOW_CASTING_SETTING_SHADOWS_ONLY &&
-				mi->get_world_3d() == p_world_3d &&
-				(mi->get_layer_mask() & p_cull_mask) != 0) {
-			Ref<Mesh> mesh = mi->get_mesh();
-			if (mesh.is_valid()) {
-				Vector<Ref<Material>> mats;
-				const int sc = mesh->get_surface_count();
-				mats.resize(sc);
-				for (int s = 0; s < sc; s++) {
-					mats.write[s] = mi->get_active_material(s);
-				}
-				const Transform3D xf = mi->get_global_transform();
-				probe_mesh_instance_surfaces(mi, mi->get_class(), -1, mesh, Ref<Resource>(), xf,
-						double(xf.basis.determinant()), mesh->get_aabb(), mats, r_mesh_cache,
-						p_rays, p_view, p_proj, p_vp_size, r_tri_budget, r_truncated, r_hits);
-			}
+// Tests front to back and stops when nothing that is left can be among the `p_max_hits` first hits. `r_truncated` means that a
+// nearer hit may be missing, `r_more` that there may be more hits behind the ones found.
+void find_probe_hits(const ProbeView &p_view, Node *p_root, int p_max_hits, std::vector<SurfaceHitAgg> &r_hits, bool &r_truncated, bool &r_more) {
+	MeshSurfaceCache mesh_cache;
+	std::vector<ProbeCandidate> candidates;
+	collect_probe_candidates(p_root, p_view, mesh_cache, r_truncated, candidates);
+	std::sort(candidates.begin(), candidates.end(), [](const ProbeCandidate &a, const ProbeCandidate &b) { return a.nearest < b.nearest; });
+
+	int64_t budget = 2000000;
+	for (const ProbeCandidate &candidate : candidates) {
+		int closer_hits = 0;
+		for (const SurfaceHitAgg &hit : r_hits) {
+			closer_hits += hit.center_hit && hit.best.distance < candidate.nearest;
 		}
-	} else if (MultiMeshInstance3D *mmi = Object::cast_to<MultiMeshInstance3D>(p_node)) {
-		if (mmi->is_visible_in_tree() &&
-				mmi->get_cast_shadows_setting() != GeometryInstance3D::SHADOW_CASTING_SETTING_SHADOWS_ONLY &&
-				mmi->get_world_3d() == p_world_3d &&
-				(mmi->get_layer_mask() & p_cull_mask) != 0) {
-			Ref<MultiMesh> mm = mmi->get_multimesh();
-			if (mm.is_valid() && mm->get_mesh().is_valid() && mm->get_transform_format() == MultiMesh::TRANSFORM_3D) {
-				const int total_inst = mm->get_instance_count();
-				const int vis_inst = mm->get_visible_instance_count();
-				const int active_inst = (vis_inst >= 0 && vis_inst < total_inst) ? vis_inst : total_inst;
-				const Transform3D base_xf = mmi->get_global_transform();
-				const AABB node_local_aabb = mmi->get_aabb();
-				bool node_hit = (node_local_aabb.size == Vector3());
-				if (!node_hit) {
-					const AABB node_world_aabb = base_xf.xform(node_local_aabb);
-					for (int r = 0; r < p_rays.size(); r++) {
-						if (ray_intersects_aabb_quick(p_rays[r].origin, p_rays[r].dir, p_rays[r].max_t, node_world_aabb)) {
-							node_hit = true;
-							break;
-						}
-					}
-				}
-				if (active_inst > 0 && node_hit) {
-					Ref<Mesh> mesh = mm->get_mesh();
-					Vector<Ref<Material>> mats;
-					const int sc = mesh->get_surface_count();
-					mats.resize(sc);
-					for (int s = 0; s < sc; s++) {
-						mats.write[s] = mmi->get_material_override().is_valid() ? mmi->get_material_override() : mesh->surface_get_material(s);
-					}
-					const int capped_inst = MIN(active_inst, 4096);
-					if (capped_inst < active_inst) {
-						r_truncated = true;
-					}
-					const double owner_det = double(base_xf.basis.determinant());
-					const AABB local_aabb = mesh->get_aabb();
-					// Read raw MultiMesh float buffer once without triggering _multimesh_make_local CPU RAM bloat.
-					const int stride = 12 + (mm->is_using_colors() ? 4 : 0) + (mm->is_using_custom_data() ? 4 : 0);
-					const PackedFloat32Array buf = mm->get_buffer();
-					const bool have_raw_buf = (buf.size() >= capped_inst * stride);
-					const float *raw_ptr = have_raw_buf ? buf.ptr() : nullptr;
-					for (int inst = 0; inst < capped_inst; inst++) {
-						Transform3D inst_xf;
-						if (raw_ptr) {
-							const float *d = raw_ptr + inst * stride;
-							inst_xf.basis.rows[0][0] = d[0];
-							inst_xf.basis.rows[0][1] = d[1];
-							inst_xf.basis.rows[0][2] = d[2];
-							inst_xf.origin.x = d[3];
-							inst_xf.basis.rows[1][0] = d[4];
-							inst_xf.basis.rows[1][1] = d[5];
-							inst_xf.basis.rows[1][2] = d[6];
-							inst_xf.origin.y = d[7];
-							inst_xf.basis.rows[2][0] = d[8];
-							inst_xf.basis.rows[2][1] = d[9];
-							inst_xf.basis.rows[2][2] = d[10];
-							inst_xf.origin.z = d[11];
-						} else {
-							inst_xf = mm->get_instance_transform(inst);
-						}
-						const Transform3D xf = base_xf * inst_xf;
-						probe_mesh_instance_surfaces(mmi, mmi->get_class(), inst, mesh, mm, xf,
-								owner_det, local_aabb, mats, r_mesh_cache,
-								p_rays, p_view, p_proj, p_vp_size, r_tri_budget, r_truncated, r_hits);
-						if (r_tri_budget <= 0 && inst + 1 < capped_inst) {
-							r_truncated = true;
-							break;
-						}
-					}
-				}
-			}
+		if (closer_hits >= p_max_hits || budget <= 0) {
+			r_truncated = r_truncated || closer_hits == 0;
+			r_more = true;
+			break;
 		}
+		budget -= probe_candidate(candidate, p_view, mesh_cache, r_hits);
 	}
 
-	const int cc = p_node->get_child_count();
-	for (int i = 0; i < cc; i++) {
-		traverse_probe_nodes(p_node->get_child(i), p_world_3d, p_cull_mask, r_mesh_cache, p_rays, p_view, p_proj, p_vp_size, r_tri_budget, r_truncated, r_hits);
+	std::sort(r_hits.begin(), r_hits.end(), [](const SurfaceHitAgg &a, const SurfaceHitAgg &b) {
+		return a.center_hit != b.center_hit ? a.center_hit : a.best.distance < b.best.distance;
+	});
+	r_more = r_more || int(r_hits.size()) > p_max_hits;
+}
+
+// What has no triangles to test: particles, decals, fog, sprites and labels. Only their bounds are known.
+struct BoundsHit {
+	VisualInstance3D *node = nullptr;
+	double distance = 0.0;
+};
+
+void collect_bounds_hits(Node *p_node, const ProbeView &p_view, const ProbeRay &p_ray, double p_nearest_mesh, std::vector<BoundsHit> &r_hits) {
+	VisualInstance3D *visual = Object::cast_to<VisualInstance3D>(p_node);
+	const bool has_only_bounds = visual && !Object::cast_to<MeshInstance3D>(p_node) && !Object::cast_to<MultiMeshInstance3D>(p_node) &&
+			(Object::cast_to<GeometryInstance3D>(p_node) || Object::cast_to<Decal>(p_node) || Object::cast_to<FogVolume>(p_node));
+	if (has_only_bounds && visual->is_visible_in_tree() && visual->get_world_3d() == p_view.world_3d && (visual->get_layer_mask() & p_view.cull_mask) != 0) {
+		const Transform3D to_world = visual->get_global_transform();
+		if (!Math::is_zero_approx(to_world.basis.determinant())) {
+			const Transform3D to_local = to_world.affine_inverse();
+			bool inside = false;
+			Vector3 at;
+			AABB bounds = visual->get_aabb();
+			if (const GPUParticles3D *particles = Object::cast_to<GPUParticles3D>(p_node)) {
+				bounds = particles->get_visibility_aabb();
+			} else if (const CPUParticles3D *cpu_particles = Object::cast_to<CPUParticles3D>(p_node)) {
+				if (cpu_particles->get_visibility_aabb().has_volume()) {
+					bounds = cpu_particles->get_visibility_aabb();
+				} else {
+					bounds = RenderingServer::get_singleton()->multimesh_get_aabb(visual->get_base());
+				}
+			}
+			if (bounds.find_intersects_ray(to_local.xform(p_ray.origin), to_local.basis.xform(p_ray.dir), inside, &at)) {
+				const double distance = inside ? 0.0 : double(to_world.xform(at).distance_to(p_ray.origin));
+				if (distance <= p_nearest_mesh) {
+					r_hits.push_back({ visual, distance });
+				}
+			}
+		}
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		collect_bounds_hits(p_node->get_child(i), p_view, p_ray, p_nearest_mesh, r_hits);
 	}
 }
 #endif // _3D_DISABLED
+
+// Something that is drawn over the 3D picture and whose drawn rectangle covers the pixel. It may still be transparent there.
+struct CanvasHit {
+	CanvasItem *item = nullptr;
+	int layer = 0;
+	int z = 0;
+	int order = 0;
+	Rect2 rect; // In pixels of the viewport.
+	float opacity = 1.0;
+};
+
+void collect_canvas_hits(Node *p_node, Viewport *p_viewport, const Vector2 &p_pixel, int &r_order, std::vector<CanvasHit> &r_hits, std::vector<Node *> &r_not_seen) {
+	r_order++;
+	CanvasItem *item = Object::cast_to<CanvasItem>(p_node);
+	if (item && item->is_visible_in_tree() && item->get_viewport() == p_viewport && !RenderingServer::get_singleton()->_debug_canvas_item_is_empty(item->get_canvas_item())) {
+		const Rect2 drawn = RenderingServer::get_singleton()->_debug_canvas_item_get_rect(item->get_canvas_item());
+		const Transform2D to_pixels = p_viewport->get_final_transform() * item->get_global_transform_with_canvas();
+		if (drawn.has_area() && !Math::is_zero_approx(to_pixels.determinant()) && drawn.has_point(to_pixels.affine_inverse().xform(p_pixel))) {
+			CanvasHit hit;
+			hit.item = item;
+			hit.layer = item->get_canvas_layer();
+			hit.order = r_order;
+			hit.rect = to_pixels.xform(drawn);
+			hit.opacity = item->get_self_modulate().a;
+			bool z_relative = true;
+			for (CanvasItem *above = item; above; above = Object::cast_to<CanvasItem>(above->get_parent())) {
+				hit.opacity *= above->get_modulate().a;
+				if (z_relative) {
+					hit.z += above->get_z_index();
+					z_relative = above->is_z_relative();
+				}
+			}
+			if (hit.opacity > 0.0) {
+				r_hits.push_back(hit);
+			}
+		}
+	}
+	// A TileMapLayer draws on canvas items that no node owns.
+	if (item && item->is_class("TileMapLayer") && item->is_visible_in_tree() && item->get_viewport() == p_viewport && bool(item->get("enabled")) &&
+			Ref<Resource>(item->get("tile_set")).is_valid() && Rect2i(item->call("get_used_rect")).has_area()) {
+		r_not_seen.push_back(item);
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		collect_canvas_hits(p_node->get_child(i), p_viewport, p_pixel, r_order, r_hits, r_not_seen);
+	}
+}
+
+Array describe_canvas_hits(Viewport *p_viewport, const Vector2 &p_pixel, std::vector<Node *> &r_not_seen) {
+	std::vector<CanvasHit> hits;
+	int order = 0;
+	collect_canvas_hits(p_viewport, p_viewport, p_pixel, order, hits, r_not_seen);
+	std::sort(hits.begin(), hits.end(), [](const CanvasHit &a, const CanvasHit &b) {
+		return a.layer != b.layer ? a.layer > b.layer : (a.z != b.z ? a.z > b.z : a.order > b.order);
+	});
+	Array out;
+	for (int i = 0; i < MIN(int(hits.size()), 8); i++) {
+		const CanvasHit &hit = hits[i];
+		Dictionary d;
+		d["node_path"] = String(hit.item->get_path());
+		d["class"] = hit.item->get_class();
+		d["layer"] = hit.layer;
+		d["opacity"] = hit.opacity;
+		d["rect"] = Array{ double(hit.rect.position.x), double(hit.rect.position.y), double(hit.rect.size.x), double(hit.rect.size.y) };
+		if (Ref<ShaderMaterial> material = hit.item->get_material(); material.is_valid() && material->get_shader().is_valid()) {
+			d["shader_path"] = material->get_shader()->get_path();
+		}
+		out.push_back(d);
+	}
+	return out;
+}
 
 } // namespace
 
@@ -1425,6 +1685,7 @@ Dictionary AgentRenderProbe::render_pixel_probe(SceneTree *p_tree, const Diction
 	Array hits_arr;
 	bool truncated = false;
 	int64_t total_hits_found = 0;
+	std::vector<Node *> not_seen;
 #ifndef _3D_DISABLED
 	Camera3D *cam = vp->get_camera_3d();
 	if (cam) {
@@ -1477,7 +1738,6 @@ Dictionary AgentRenderProbe::render_pixel_probe(SceneTree *p_tree, const Diction
 		}
 		out["camera"] = cam_dict;
 
-		const Size2 vp_size{ real_t(w), real_t(h) };
 		Vector<ProbeRay> rays;
 		Vector<Vector2> sample_pts;
 		{
@@ -1529,25 +1789,42 @@ Dictionary AgentRenderProbe::render_pixel_probe(SceneTree *p_tree, const Diction
 			}
 		}
 
-		const Transform3D view_xf = cam_xf.affine_inverse();
-		const Ref<World3D> world_3d = vp->find_world_3d();
-		std::vector<SurfaceHitAgg> raw_hits;
-		MeshSurfaceCache mesh_cache;
-		int tri_budget = 250000;
-		if (!rays.is_empty()) {
-			traverse_probe_nodes(p_tree->get_root(), world_3d, cam->get_cull_mask(), mesh_cache, rays, view_xf, proj, vp_size, tri_budget, truncated, raw_hits);
+		if (rays.is_empty() && cam->get_far() > 99999.0) {
+			out["far_note"] = "no ray can be built for a camera with a far limit above 100000, so no 3D hit is tested: hit_count 0 says nothing. Lower the far limit";
 		}
 
-		std::sort(raw_hits.begin(), raw_hits.end(), [](const SurfaceHitAgg &a, const SurfaceHitAgg &b) {
-			if (a.center_hit != b.center_hit) {
-				return a.center_hit > b.center_hit;
-			}
-			return a.best.distance < b.best.distance;
-		});
-
+		ProbeView view;
+		view.rays = rays;
+		view.camera = cam_xf;
+		view.view = cam_xf.affine_inverse();
+		view.projection = proj;
+		view.size = Size2(real_t(w), real_t(h));
+		view.world_3d = vp->find_world_3d();
+		view.cull_mask = cam->get_cull_mask();
+		view.not_seen = &not_seen;
+		std::vector<SurfaceHitAgg> raw_hits;
+		bool more_hits = false;
+		if (!rays.is_empty()) {
+			find_probe_hits(view, p_tree->get_root(), int(max_hits), raw_hits, truncated, more_hits);
+		}
 		total_hits_found = int64_t(raw_hits.size());
-		if (total_hits_found > max_hits) {
-			truncated = true;
+		if (more_hits) {
+			out["more_hits"] = true;
+		}
+		if (!rays.is_empty() && rays[0].is_center) {
+			const double nearest_mesh = !raw_hits.empty() && raw_hits[0].center_hit ? raw_hits[0].best.distance : rays[0].max_t;
+			std::vector<BoundsHit> bounds_hits;
+			collect_bounds_hits(p_tree->get_root(), view, rays[0], nearest_mesh, bounds_hits);
+			std::sort(bounds_hits.begin(), bounds_hits.end(), [](const BoundsHit &a, const BoundsHit &b) { return a.distance < b.distance; });
+			Array maybe;
+			for (int i = 0; i < MIN(int(bounds_hits.size()), 8); i++) {
+				Dictionary d;
+				d["node_path"] = String(bounds_hits[i].node->get_path());
+				d["class"] = bounds_hits[i].node->get_class();
+				d["distance"] = bounds_hits[i].distance;
+				maybe.push_back(d);
+			}
+			out["maybe_in_front"] = maybe;
 		}
 		const int emit_count = MIN(int(raw_hits.size()), int(max_hits));
 		for (int i = 0; i < emit_count; i++) {
@@ -1590,10 +1867,23 @@ Dictionary AgentRenderProbe::render_pixel_probe(SceneTree *p_tree, const Diction
 	}
 #endif
 
+	out["hits_2d"] = describe_canvas_hits(vp, Vector2(real_t(px) + 0.5, real_t(py) + 0.5), not_seen);
 	out["hit_count"] = hits_arr.size();
 	out["total_hits_found"] = total_hits_found;
 	out["hits"] = hits_arr;
 	out["truncated"] = truncated;
+	if (!not_seen.empty()) {
+		Array named;
+		for (int i = 0; i < MIN(int(not_seen.size()), 8); i++) {
+			Dictionary d;
+			d["node_path"] = String(not_seen[i]->get_path());
+			d["class"] = not_seen[i]->get_class();
+			named.push_back(d);
+		}
+		out["not_seen"] = named;
+		out["not_seen_count"] = int64_t(not_seen.size());
+		out["not_seen_note"] = "visible in this viewport, but the probe can't test them, so one of them may be what is at the pixel";
+	}
 
 	const ErrorPipe::Counts ec = ErrorPipe::get_counts();
 	out["shader_error_count"] = int64_t(ec.active_shader_errors);

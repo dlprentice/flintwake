@@ -2,7 +2,7 @@
 """Automated Phase 4 (Opt-In Apex GPU-Driven Cluster-LOD Meshlet Renderer) verification suite.
 
 Verifies:
-  1. Exact stock Godot 4.8 ClassDB API hashes (CORE=3328341454, EDITOR=4127424438) & MIT cleanroom
+  1. Exact Flintwake .5 ClassDB API hashes & MIT cleanroom
      provenance (pinned clusterlod.h SHA-256 + CLUSTERLOD_PROVENANCE.md).
   2. Expanded RD::buffer_get_data_async() staging-flush & callback integrity regression suite:
      - 32 x 40 KiB (> 1 MiB staging max) multi-block forced flush
@@ -20,15 +20,14 @@ Verifies:
      - Draw-call reduction >= 3x (whole-route mean)
      - Effective triangle throughput / GPU reduction >= 3x (honestly counting Apex GPU tris + stock remainder!)
      - Frame pacing (p50, p95, worst-window), VRAM peak bounds, and 0 overflow across ALL frames!
-  6. True dual-vendor Vulkan --gpu-validation=sync via VK_DRIVER_FILES + strict `Using Device #N:` check
+  6. Vulkan --gpu-validation=sync via VK_DRIVER_FILES + strict `Using Device #N:` check
      (active layer proof + negative-control canary) achieving 0 sync hazards & 0 Vulkan validation errors
-     on BOTH NVIDIA RTX 4060 AND Intel Mesa ANV (with 2 MultiMeshes, 4-cascade shadows, TAA).
+     on NVIDIA RTX 4060, and on Intel Mesa ANV where intel_chip.py allows it (with 2 MultiMeshes, 4-cascade shadows, TAA).
   7. Dynamic mesh mutation / free-recreate stress under syncval + early-shutdown-during-ingestion race test.
 """
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -42,6 +41,10 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import intel_chip
+
+from gpu_queue import exclusive_card
+from test_api_compatibility import EXPECTED_CORE_HASH, EXPECTED_EDITOR_HASH
 from phase1b_verify import (
     FlintwakeMcpClient,
     GPU_LOCK,
@@ -52,13 +55,9 @@ from phase1b_verify import (
     wait_for_socket,
 )
 
-IGPU_LOCK = pathlib.Path("/var/tmp/godot-igpu.lock")
 QA_DIR = pathlib.Path("/var/tmp/flintwake-qa/verify-phase4")
 LAYERS = pathlib.Path("/var/tmp/flintwake-vk-layers/usr")
 NVIDIA_ICD = pathlib.Path("/usr/share/vulkan/icd.d/nvidia_icd.json")
-INTEL_ICD = pathlib.Path("/usr/share/vulkan/icd.d/intel_icd.json")
-EXPECTED_CORE_HASH = "3328341454"
-EXPECTED_EDITOR_HASH = "4127424438"
 EXPECTED_CLUSTERLOD_SHA256 = "71f95c1f97ef567235540c038b41906091fcef1ef68046f2933cd5989f94ea93"
 
 # Shared 6-waypoint dense-outcrop camera route (exact position + rotation_degrees used by BOTH main.gd and MCP node_set).
@@ -760,7 +759,7 @@ func _process(_delta: float) -> void:
 
 
 def test_api_hashes_and_cleanroom(editor: pathlib.Path) -> None:
-    print("[4-1] Checking exact stock Godot 4.8 API hashes & MIT cleanroom provenance...", flush=True)
+    print("[4-1] Checking exact Flintwake .5 API hashes & MIT cleanroom provenance...", flush=True)
     work = QA_DIR / "api-hashes"
     if work.exists():
         shutil.rmtree(work)
@@ -957,8 +956,7 @@ def test_rd_async_readback_staging_flush(editor: pathlib.Path) -> None:
         "\t\tprint('RD_ASYNC_FLUSH_TIMEOUT received=', _received, ' mismatch=', _mismatch, ' reentrant=', _reentrant_ok, ' tex_ok=', _tex_ok, ' upd_ok=', _upd_ok, ' sync_tex_ok=', _sync_tex_cb_ok)\n"
         "\t\tget_tree().quit(8)\n"
     )
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         with ev_path.open("w") as ef:
             r = subprocess.run(
                 [
@@ -1080,7 +1078,17 @@ def run_mcp_captures(
                         time.sleep(0.01)
                 assert ready, f"{tag}: Apex did not finish ingestion & PSO compile within 25s! last_tel={last_tel}"
             else:
-                do_step(12)
+                # On a cold cache the first stock draw compiles the dense
+                # scene's shaders. This is a correctness check. Keep the
+                # normal RPC timeout for captures and the Apex deadline above.
+                assert cli.sock is not None
+                started = time.monotonic()
+                cli.sock.settimeout(120.0)
+                try:
+                    do_step(12)
+                finally:
+                    cli.sock.settimeout(cli.timeout)
+                    print(f"  {tag} initial 12 frames in {time.monotonic() - started:.2f}s", flush=True)
 
             # Capture requested waypoints using exact shared (pos, rotation_degrees) and locked TAA Halton phase.
             for wi in wp_list:
@@ -1298,8 +1306,7 @@ def test_default_off_and_visual_parity(editor: pathlib.Path) -> None:
     proj_dense = work / "proj_dense_parity"
     write_dense_outcrop_stress_project(proj_dense, dense=True, taa=True, disable_lod=False, animate_mm=False)
 
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         # 1) Stock Forward+ baseline (default settings, Apex OFF)
         caps_stock, ev_stock, _ = run_mcp_captures(
             editor, proj_nolod, work, journal_dir, "stock_off", {},
@@ -1520,8 +1527,7 @@ def test_dense_benchmark(editor: pathlib.Path) -> None:
     proj = work / "proj"
     write_dense_outcrop_stress_project(proj, dense=True, taa=True, disable_lod=False)
 
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK, alone=True) as timed:
         stock_data, _ = run_benchmark_pass(editor, proj, work, "stock", {}, min_frames=120, duration_ms=2000, warmup_ms=1500)
         # NO FLINTWAKE_APEX_MIN_TRIS override: test true default engine behavior!
         apex_data, apex_ev = run_benchmark_pass(
@@ -1690,13 +1696,13 @@ def test_dense_benchmark(editor: pathlib.Path) -> None:
     assert max_overflow_total == 0 and max_overflow_main == 0 and max_overflow_shadow == 0, (
         f"Apex had non-zero overflow across frames! total={max_overflow_total}, main={max_overflow_main}, shadow={max_overflow_shadow}"
     )
-    assert apex_t["mean_ms"] <= stock_t["mean_ms"] * 1.05 + 0.15, (
+    assert not timed or apex_t["mean_ms"] <= stock_t["mean_ms"] * 1.05 + 0.15, (
         f"Apex mean frame time regressed vs stock! apex={apex_t}, stock={stock_t}"
     )
-    assert apex_t["p95_ms"] <= stock_t["p95_ms"] * 1.10 + 0.25, (
+    assert not timed or apex_t["p95_ms"] <= stock_t["p95_ms"] * 1.10 + 0.25, (
         f"Apex p95 frame time regressed vs stock! apex={apex_t}, stock={stock_t}"
     )
-    assert apex_t["worst_1s_mean_ms"] <= stock_t["worst_1s_mean_ms"] * 1.10 + 0.25, (
+    assert not timed or apex_t["worst_1s_mean_ms"] <= stock_t["worst_1s_mean_ms"] * 1.10 + 0.25, (
         f"Apex worst-1s mean frame time regressed vs stock! apex={apex_t}, stock={stock_t}"
     )
     assert apex_gpu_footprint_peak_mib <= 140.0, (
@@ -1705,7 +1711,7 @@ def test_dense_benchmark(editor: pathlib.Path) -> None:
     assert vram_overhead_mib <= 160.0, (
         f"Apex VRAM peak overhead {vram_overhead_mib:.1f} MiB exceeded strict 160 MiB ceiling!"
     )
-    print("  PASS: >= 3x draw-call reduction, >= 3x zero-estimation whole-route triangle reduction (>= 95% exact GPU frames), matched-route frame-rate/p95/worst-1s parity, compact peak VRAM, 0 overflow!", flush=True)
+    print(f"  PASS: >= 3x draw-call reduction, >= 3x zero-estimation whole-route triangle reduction (>= 95% exact GPU frames), {'matched-route frame-rate/p95/worst-1s parity' if timed else 'frame times NOT judged'}, compact peak VRAM, 0 overflow!", flush=True)
 
 
 def run_syncval_gpu(
@@ -1726,9 +1732,8 @@ def run_syncval_gpu(
     # NO FLINTWAKE_APEX_MIN_TRIS override: validate default threshold!
     env["FW_PHASE4_BENCH_MODE"] = mode
 
-    lock_path = IGPU_LOCK if "intel" in require_device_substr.lower() else GPU_LOCK
-    with lock_path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    lock_path = intel_chip.LOCK if "intel" in require_device_substr.lower() else GPU_LOCK
+    with exclusive_card(lock_path):
         with ev_path.open("w") as ef:
             cmd = [
                 str(editor),
@@ -1771,7 +1776,7 @@ def run_syncval_gpu(
 
 
 def test_dual_vendor_syncval_and_mutation(editor: pathlib.Path) -> None:
-    print("[4-6 & 4-7] Running dual-vendor --gpu-validation=sync (NVIDIA RTX 4060 + Intel ANV) + mutation/shutdown race...", flush=True)
+    print("[4-6 & 4-7] Running --gpu-validation=sync (NVIDIA RTX 4060, then Intel ANV) + mutation/shutdown race...", flush=True)
     work = QA_DIR / "syncval"
     if work.exists():
         shutil.rmtree(work)
@@ -1781,12 +1786,11 @@ def test_dual_vendor_syncval_and_mutation(editor: pathlib.Path) -> None:
 
     # 1) Negative-control canary confirms syncval catches real hazards.
     canary_ev = work / "canary.jsonl"
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         with canary_ev.open("w") as cf:
             env_c = layers_env(clean_env())
             env_c["VK_DRIVER_FILES"] = str(NVIDIA_ICD)
-            subprocess.run(
+            canary = subprocess.run(
                 [
                     str(editor), "--path", str(proj),
                     "--display-driver", "offscreen", "--audio-driver", "Dummy",
@@ -1799,6 +1803,7 @@ def test_dual_vendor_syncval_and_mutation(editor: pathlib.Path) -> None:
                 pass_fds=(cf.fileno(),),
                 timeout=60,
             )
+    assert canary.returncode == 0, canary.stdout[-2000:] + canary.stderr[-2000:]
     can_recs = parse_jsonl(canary_ev, strict=True)
     assert any(
         r.get("type") == "vk_validation" and r.get("is_sync_hazard") is True and "SYNC-HAZARD-READ-AFTER-WRITE" in str(r.get("message_id_name", ""))
@@ -1813,11 +1818,12 @@ def test_dual_vendor_syncval_and_mutation(editor: pathlib.Path) -> None:
     )
 
     # 3) Intel Mesa ANV full Apex pass + 4-cascade shadows + 3 MultiMeshes + TAA
-    intel_dev = run_syncval_gpu(
-        editor, proj, work, "intel_anv_apex",
-        icd_path=INTEL_ICD, require_device_substr="Intel", mode="syncval_run",
-    )
-    assert nv_dev != intel_dev, f"Dual-vendor syncval did not exercise two distinct GPUs: {nv_dev!r} == {intel_dev!r}"
+    if not intel_chip.skipped("4-6 on Intel ANV"):
+        intel_dev = run_syncval_gpu(
+            editor, proj, work, "intel_anv_apex",
+            icd_path=intel_chip.DRIVER, require_device_substr="Intel", mode="syncval_run",
+        )
+        assert nv_dev != intel_dev, f"Dual-vendor syncval did not exercise two distinct GPUs: {nv_dev!r} == {intel_dev!r}"
 
     # 4) Dynamic mesh mutation (mesh_surface_update_vertex_region) & free/recreate lifetime stress under syncval!
     run_syncval_gpu(
@@ -1832,8 +1838,7 @@ def test_dual_vendor_syncval_and_mutation(editor: pathlib.Path) -> None:
     saw_active_building = False
     for quit_frame in (2, 3, 4, 5):
         sd_ev = work / f"early_shutdown_f{quit_frame}.jsonl"
-        with GPU_LOCK.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with exclusive_card(GPU_LOCK):
             with sd_ev.open("w") as sf:
                 env_s = clean_env()
                 env_s["VK_DRIVER_FILES"] = str(NVIDIA_ICD)

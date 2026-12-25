@@ -13,7 +13,6 @@ Covers:
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -26,19 +25,16 @@ import tempfile
 import threading
 import time
 
+import verification_build
+from gpu_queue import exclusive_card
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 QA_DIR = pathlib.Path("/var/tmp/flintwake-qa/verify-phase1a")
 GPU_LOCK = pathlib.Path("/var/tmp/godot-gpu.lock")
 
 
 def find_editor_bin() -> pathlib.Path:
-    env_bin = os.environ.get("FLINTWAKE_BIN")
-    if env_bin and pathlib.Path(env_bin).is_file():
-        return pathlib.Path(env_bin)
-    bins = sorted((ROOT / "bin").glob("godot.linuxbsd.editor.x86_64*.mono"))
-    if not bins:
-        raise RuntimeError("Missing editor binary; run ./tools/flintwake/build.sh editor first")
-    return bins[0]
+    return verification_build.editor(ROOT)
 
 
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -484,8 +480,7 @@ def main() -> int:
     bin_path = find_editor_bin()
     QA_DIR.mkdir(parents=True, exist_ok=True)
     GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with GPU_LOCK.open("w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         test_error_fd(bin_path)
         test_offscreen_vulkan(bin_path)
         test_sim_clock_and_movies(bin_path)

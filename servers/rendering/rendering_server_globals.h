@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/safe_refcount.h"
 #include "servers/rendering/environment/renderer_fog.h"
 #include "servers/rendering/environment/renderer_gi.h"
 #include "servers/rendering/storage/camera_attributes_storage.h"
@@ -65,6 +66,8 @@ public:
 	static inline RendererCanvasCull *canvas = nullptr;
 	static inline RendererViewport *viewport = nullptr;
 	static inline RenderingMethod *scene = nullptr;
+
+	static inline SafeNumeric<uint32_t> pipelines_pending;
 };
 
 #define RSG RenderingServerGlobals

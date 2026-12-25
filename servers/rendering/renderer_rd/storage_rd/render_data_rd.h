@@ -73,6 +73,7 @@ public:
 	uint32_t directional_light_count = 0;
 	bool directional_light_soft_shadows = false;
 	bool use_directional_shadows = true;
+	bool drawn_once = false;
 
 	bool lightmap_bicubic_filter = false;
 

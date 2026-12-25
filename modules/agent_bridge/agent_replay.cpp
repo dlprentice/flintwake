@@ -1575,6 +1575,20 @@ Array AgentReplay::build_bookmarks_array() const {
 	return arr;
 }
 
+// Neither a tape nor a bookmark holds these two, so they stay as they are now.
+static void name_pause_and_speed(const SceneTree *p_tree, Dictionary &r_out) {
+	Dictionary now;
+	if (p_tree && p_tree->is_paused()) {
+		now["paused"] = true;
+	}
+	if (const double scale = Engine::get_singleton()->get_time_scale(); !Math::is_equal_approx(scale, 1.0)) {
+		now["time_scale"] = scale;
+	}
+	if (!now.is_empty()) {
+		r_out["kept_as_now"] = now;
+	}
+}
+
 Dictionary AgentReplay::build_status_dict() const {
 	Dictionary out;
 	out["recording"] = recording;
@@ -1945,6 +1959,7 @@ Dictionary AgentReplay::execute_replay_tape(AgentBridge *p_bridge, SceneTree *p_
 
 		out = build_status_dict();
 		out["op"] = "play";
+		name_pause_and_speed(p_tree, out);
 		return out;
 	}
 
@@ -2466,7 +2481,7 @@ void AgentReplay::apply_rewind_pre_swap(SceneTree *p_tree, const AgentTapeBookma
 }
 
 void AgentReplay::commit_rewind_post_swap(SceneTree *p_tree, const AgentTapeBookmark &p_bm, Dictionary &r_out) {
-	(void)p_tree;
+	name_pause_and_speed(p_tree, r_out);
 	playing = false;
 	completed = false;
 	observed_physics_steps = 0;

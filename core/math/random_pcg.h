@@ -72,6 +72,7 @@ public:
 	_FORCE_INLINE_ uint64_t get_state() const { return pcg.state; }
 
 	void randomize();
+	static void set_run_seed(uint64_t p_seed); // From now on, randomize() gives the same series of seeds in every run.
 	_FORCE_INLINE_ uint32_t rand() {
 		return pcg32_random_r(&pcg);
 	}

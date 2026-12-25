@@ -103,6 +103,7 @@ internal class GenerateUnmanagedCallbacksAttribute : Attribute
 
         var source = new StringBuilder();
         var methodSource = new StringBuilder();
+        var pins = new StringBuilder();
         var methodCallArguments = new StringBuilder();
         var methodSourceAfterCall = new StringBuilder();
 
@@ -153,6 +154,7 @@ using Godot.NativeInterop;
         foreach (var callback in data.Methods)
         {
             methodSource.Clear();
+            pins.Clear();
             methodCallArguments.Clear();
             methodSourceAfterCall.Clear();
 
@@ -178,19 +180,19 @@ using Godot.NativeInterop;
                 source.Append(' ');
                 source.Append(parameter.Name);
 
-                if (parameter.RefKind == RefKind.Out)
-                {
-                    // Only assign default if the parameter won't be passed by-ref or copied later.
-                    if (IsGodotInteropStruct(parameter.Type))
-                        methodSource.Append($"        {parameter.Name} = default;\n");
-                }
-
                 if (IsByRefParameter(parameter))
                 {
                     if (IsGodotInteropStruct(parameter.Type))
                     {
-                        methodSource.Append("        ");
-                        AppendCustomUnsafeAsPointer(methodSource, parameter, out string varName);
+                        // A ref struct can alias a field of a movable managed object.
+                        // Keep that field at the same address for the entire native call.
+                        if (parameter.RefKind == RefKind.Out)
+                            methodSource.Append($"        {parameter.Name} = default;\n");
+
+                        string varName = $"{parameter.Name}_ptr";
+                        pins.Append("        fixed (");
+                        AppendPointerType(pins, parameter.Type);
+                        pins.Append($" {varName} = &{parameter.Name})\n");
                         methodCallArguments.Append(varName);
                     }
                     else if (parameter.Type.IsValueType)
@@ -229,15 +231,14 @@ using Godot.NativeInterop;
             source.Append("    {\n");
 
             source.Append(methodSource);
-            source.Append("        ");
+            if (!callback.ReturnsVoid && methodSourceAfterCall.Length != 0)
+                source.Append($"        {callback.ReturnType.FullQualifiedNameIncludeGlobal()} ret;\n");
+
+            source.Append(pins);
+            source.Append(pins.Length == 0 ? "        " : "            ");
 
             if (!callback.ReturnsVoid)
-            {
-                if (methodSourceAfterCall.Length != 0)
-                    source.Append($"{callback.ReturnType.FullQualifiedNameIncludeGlobal()} ret = ");
-                else
-                    source.Append("return ");
-            }
+                source.Append(methodSourceAfterCall.Length == 0 ? "return " : "ret = ");
 
             source.Append($"_unmanagedCallbacks.{callback.Name}(");
             source.Append(methodCallArguments);
@@ -409,30 +410,6 @@ using Godot.NativeInterop;
     {
         source.Append(type.FullQualifiedNameIncludeGlobal());
         source.Append('*');
-    }
-
-    private static void AppendCustomUnsafeAsPointer(StringBuilder source, IParameterSymbol parameter,
-        out string varName)
-    {
-        varName = $"{parameter.Name}_ptr";
-
-        AppendPointerType(source, parameter.Type);
-        source.Append(' ');
-        source.Append(varName);
-        source.Append(" = ");
-
-        source.Append('(');
-        AppendPointerType(source, parameter.Type);
-        source.Append(')');
-
-        if (parameter.RefKind == RefKind.In)
-            source.Append("CustomUnsafe.ReadOnlyRefAsPointer(in ");
-        else
-            source.Append("CustomUnsafe.AsPointer(ref ");
-
-        source.Append(parameter.Name);
-
-        source.Append(");\n");
     }
 
     private static void AppendCopyToStackAndGetPointer(StringBuilder source, IParameterSymbol parameter,

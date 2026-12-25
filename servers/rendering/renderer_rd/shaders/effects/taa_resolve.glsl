@@ -303,7 +303,8 @@ float get_factor_disocclusion(vec2 uv_reprojected, vec2 velocity) {
 	return clamp(disocclusion * DISOCCLUSION_SCALE, 0.0, 1.0);
 }
 
-vec3 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_screen, vec2 uv, sampler2D tex_history) {
+// Returns the color, and in alpha the weight for the average. The next frame reads it from the history.
+vec4 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_screen, vec2 uv, sampler2D tex_history) {
 	// Get the velocity of the current pixel
 	vec2 velocity = imageLoad(velocity_buffer, ivec2(pos_screen)).xy;
 
@@ -316,7 +317,7 @@ vec3 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_
 	// If re-projected pixel is out of bounds, return current color immediately without OOB imageLoad on last_velocity_buffer.
 	vec2 last_pixel = uv_reprojected * params.resolution;
 	if (!all(greaterThanEqual(last_pixel, vec2(0.0))) || !all(lessThan(last_pixel, params.resolution))) {
-		return color_input;
+		return vec4(color_input, 1.0);
 	}
 
 	// Get history color (catmull-rom reduces a lot of the blurring that you get under motion)
@@ -328,13 +329,22 @@ vec3 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_
 	color_history = clip_history_3x3(pos_group, color_history, velocity_closest);
 
 	// Compute blend factor
-	float blend_factor = RPC_16; // We want to be able to accumulate as many jitter samples as we generated, that is, 16.
+	// We want to be able to accumulate as many jitter samples as we generated, that is, 16.
+	// A shorter history is a plain average (1, 1/2, 1/3, ...). With 1/16 from the start, the first frame
+	// after a cut would keep half of the weight for 11 frames, and its shadow noise and jagged edges with it.
+	float last_weight = texelFetch(tex_history, ivec2(last_pixel), 0).a;
+	float weight = max(last_weight / (1.0 + last_weight), RPC_16);
+	float blend_factor = weight;
 	{
 		// Increase blend factor when there is disocclusion (fixes a lot of the remaining ghosting).
 		float factor_disocclusion = get_factor_disocclusion(uv_reprojected, velocity);
 
 		// Add to the blend factor
 		blend_factor = clamp(blend_factor + factor_disocclusion, 0.0, 1.0);
+	}
+	// Only a full restart starts a new average. Otherwise uneven motion would add up over the frames and flicker.
+	if (blend_factor >= 1.0) {
+		weight = 1.0;
 	}
 
 	// Resolve
@@ -359,7 +369,7 @@ vec3 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_
 		color_resolved = reinhard_inverse(color_resolved);
 	}
 
-	return color_resolved;
+	return vec4(color_resolved, weight);
 }
 
 void main() {
@@ -375,6 +385,6 @@ void main() {
 	const uvec2 pos_screen = gl_GlobalInvocationID.xy;
 	const vec2 uv = (gl_GlobalInvocationID.xy + 0.5f) / params.resolution;
 
-	vec3 result = temporal_antialiasing(pos_group_top_left, pos_group, pos_screen, uv, history_buffer);
-	imageStore(output_buffer, ivec2(gl_GlobalInvocationID.xy), vec4(result, 1.0));
+	vec4 result = temporal_antialiasing(pos_group_top_left, pos_group, pos_screen, uv, history_buffer);
+	imageStore(output_buffer, ivec2(gl_GlobalInvocationID.xy), result);
 }

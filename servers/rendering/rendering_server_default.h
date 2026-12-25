@@ -614,6 +614,7 @@ public:
 	FUNC2(voxel_gi_set_use_two_bounces, RID, bool)
 
 	FUNC0(sdfgi_reset)
+	FUNC1(sdfgi_refresh, const AABB &)
 
 	/* PARTICLES */
 
@@ -788,6 +789,7 @@ public:
 	FUNC2(viewport_set_use_hdr_2d, RID, bool)
 	FUNC1RC(bool, viewport_is_using_hdr_2d, RID)
 	FUNC2(viewport_set_raw_display_bypass, RID, bool)
+	FUNC2(viewport_set_color_8bit, RID, bool)
 	FUNC1RC(bool, viewport_is_raw_display_bypass, RID)
 	FUNC2(viewport_set_directional_shadows_enabled, RID, bool)
 	FUNC1RC(bool, viewport_is_directional_shadows_enabled, RID)
@@ -1145,6 +1147,7 @@ public:
 	FUNC1(canvas_set_shadow_texture_size, int)
 
 	FUNC1R(Rect2, _debug_canvas_item_get_rect, RID)
+	FUNC1R(bool, _debug_canvas_item_is_empty, RID)
 
 	/* GLOBAL SHADER UNIFORMS */
 

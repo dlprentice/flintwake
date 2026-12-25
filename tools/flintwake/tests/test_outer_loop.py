@@ -605,14 +605,14 @@ def test_scaffold_new_game_structure_and_csharp_build(tmp_path: pathlib.Path) ->
     verify_txt = (game_dir / "verify.sh").read_text(encoding="utf-8")
     assert "chmod 700" in verify_txt
     assert "GPU_LOCK=\"${FLINTWAKE_GPU_LOCK:-/var/tmp/godot-gpu.lock}\"" in verify_txt
-    assert "exec 9>\"$GPU_LOCK\"" in verify_txt
+    assert "exec 8>\"$GPU_LOCK.gate\" 9>\"$GPU_LOCK\"" in verify_txt
     assert "flock /var/tmp/godot-gpu.lock \"$FLINTWAKE_BIN\"" not in verify_txt
 
     # replay_smoke.json matches Flintwake flintwake_gdtape v1 schema!
     tape = json.loads((game_dir / "replay_smoke.json").read_text(encoding="utf-8"))
     assert tape["format"] == "flintwake_gdtape" and tape["version"] == 1
 
-    restored = game_dir / "local-data" / "nuget-packages" / "godotsharp" / "4.8.0.1-flintwake.3"
+    restored = game_dir / "local-data" / "nuget-packages" / "godotsharp" / res["godot_sharp_version"]
     assert restored.is_dir()
 
     # Reserved C# namespace slug safely suffixed; non-empty foreign dir protected.
@@ -849,6 +849,42 @@ def test_hunt_defects_confinement_dryrun_and_tile_pose_probe(tmp_path: pathlib.P
     finally:
         stop_evt.set()
         t.join(timeout=3.0)
+
+
+def test_hunt_defects_looks_through_the_viewport_that_was_swept(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _make_clean_png(tmp_path / "contact_sheet.png", 64, 32)
+    vf = _make_clean_png(tmp_path / "view_00.png", 64, 48)
+    view = {"index": 0, "file": vf.name, "pos": [0.0, 2.0, 4.0], "look_at": [0.0, 0.0, 0.0], "width": 64, "height": 48,
+            "pixel_sha256": _png_rgba8_sha256(vf), "tile_rect": {"x": 0, "y": 0, "w": 32, "h": 16}}
+    swept = "/root/Main/Screen"
+    viewports = [{"path": "/root", "active_camera_3d": "/root/Main/Camera"}, {"path": swept, "active_camera_3d": swept + "/Camera"}]
+    (tmp_path / "manifest.json").write_text(json.dumps({"viewport": swept, "contact_sheet": "contact_sheet.png", "render_valid": True, "shader_error_count": 0,
+                                                        "view_count": 1, "views": [view], "diag_viewports": {"viewports": viewports}}))
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class Game:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.camera = {"projection": 0, "fov": 65.0, "global_transform": [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]}
+
+        def connect(self) -> None:
+            pass
+
+        close = connect
+
+        def request(self, *_args: Any) -> dict[str, Any]:  # An engine that can place a camera for one probe.
+            return {"tools": [{"name": "render_pixel_probe", "inputSchema": {"properties": {"camera_pos": {}, "camera_look_at": {}}}}]}
+
+        def call_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool, list[Any]]:
+            calls.append((name, args))
+            if name == "node_set":
+                self.camera.update(args["set"])
+            return {"properties": dict(self.camera), "render_valid": True}, False, []
+
+    monkeypatch.setattr("tools.flintwake.forge.defect_hunter.FlintwakeMcpClient", Game)
+    assert hunt_defects(sweep_dir=tmp_path, socket_path="game.sock", adapter=_MockHunterAdapter({0: "TR"}))["ok"]
+    probes = [args for name, args in calls if name == "render_pixel_probe"]
+    assert [(p.get("viewport"), "camera_pos" in p) for p in probes] == [(swept, False)], probes
+    assert {args["path"] for name, args in calls if name == "node_set"} == {swept + "/Camera"}
 
 
 def test_hunt_defects_prefers_direct_probe_camera_override(tmp_path: pathlib.Path) -> None:
@@ -1147,6 +1183,25 @@ def test_hunt_defects_probe_override_edge_cases(tmp_path: pathlib.Path) -> None:
 # 6. Round-3 Dual-Council Regressions (R2-F1..R2-F9)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("at_creation, at_dispatch", [("1", "1"), ("1", "0"), ("0", "1")])
+def test_offline_cannot_turn_a_required_review_into_an_approval(tmp_path, monkeypatch, at_creation, at_dispatch):
+    png = _make_clean_png(tmp_path / "review.png", 32, 32)
+
+    class NoDispatch:
+        def evaluate_async(self, **kwargs):
+            pytest.fail("A review was dispatched with the offline switch set")
+
+    monkeypatch.setenv("FLINTWAKE_FORGE_OFFLINE", at_creation)
+    router = VisualQARouter(mode="advisory", decision_adapter=NoDispatch(), review_queue_dir=tmp_path / "tickets")
+    monkeypatch.setenv("FLINTWAKE_FORGE_OFFLINE", at_dispatch)
+    result = router.evaluate(_clean_evidence(png))
+    assert result["route"] == "HUMAN_REVIEW_QUEUE" and result["promotion_blocked"]
+    assert result["advisory_mode"] == "advisory" and result["advisory_error"] == "offline"
+    assert pathlib.Path(result["review_ticket_path"]).is_file()
+    local = VisualQARouter(mode="offline").evaluate(_clean_evidence(png))
+    assert local["route"] == "AUTO_ACCEPT" and local["advisory_mode"] == "local_only"
+
+
 def test_round3_qa_gate_and_calibration_regressions(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     png = _make_clean_png(tmp_path / "r3.png", 32, 32)
     router = VisualQARouter(mode="advisory", review_queue_dir=tmp_path / "queue")
@@ -1188,11 +1243,14 @@ def test_round3_qa_gate_and_calibration_regressions(tmp_path: pathlib.Path, monk
         def evaluate_async(self, **kwargs: Any) -> Any:
             return ThreadPoolExecutor(max_workers=1).submit(self.evaluate, **kwargs)
 
+    # Exercise the malformed response even if the parent runner is offline.
+    monkeypatch.setenv("FLINTWAKE_FORGE_OFFLINE", "0")
     v_fake = VisualQARouter(mode="advisory", decision_adapter=_EmptyScoresAdapter(), review_queue_dir=tmp_path / "q2").evaluate(
         _clean_evidence(png)
     )
     assert v_fake["route"] == "HUMAN_REVIEW_QUEUE"
     assert v_fake["promotion_blocked"] is True
+    assert v_fake["advisory_error"] == "incomplete_or_invalid_noul_scores"
 
     # R2-F2c: 3-way wire-ID collision produces 3 unique wire IDs!
     with GeminiDecision2Adapter(api_key="test_key_placeholder_1234567890", transport="https", cache_dir=tmp_path / "c3") as ad:
@@ -1780,7 +1838,8 @@ def test_round3_defect_hunter_material_bench_scaffold_and_blender(tmp_path: path
     assert scaffold_new_game("godot-plugins", tmp_path / "gp_game", build_check=False)["assembly_name"] == "GodotPluginsGame"
     with pytest.raises(ValueError):
         scaffold_new_game("bad-slug\n", tmp_path / "bad_nl_slug", build_check=False)
-    sc_dir = tmp_path / "verify_exec_game"
+    # Linux limits a pathname Unix socket to 107 bytes. The checkout can be much deeper.
+    sc_dir = tmp_path / ("verify_exec_game_" + "x" * 110)
     scaffold_new_game("verify-exec", sc_dir, build_check=False)
     fake_bin_dir = tmp_path / "fake_tools"
     fake_bin_dir.mkdir()
@@ -1799,6 +1858,7 @@ sock = err_fd = None
 for a in args:
     if a.startswith("--mcp-socket="): sock = pathlib.Path(a.split("=", 1)[1])
     elif a.startswith("--error-fd="): err_fd = int(a.split("=", 1)[1])
+pathlib.Path(__file__).with_name("socket-path").write_text(str(sock))
 stop = False
 signal.signal(signal.SIGTERM, lambda *_: globals().update(stop=True))
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1846,7 +1906,10 @@ srv.close()
 if err_fd is not None:
     recs = [{"type": "vk_validation", "is_sync_hazard": True}] if mode == "bad_summary" else []
     err_val = False if mode == "bool_counter" else 0
-    recs.append({"type": "run_summary", "clean_shutdown": mode != "bad_summary", "errors": err_val, "shader_errors": 0, "dropped_errors": 0, "dropped_telemetry": 0})
+    recs.append({"type": "run_summary", "clean_shutdown": mode != "bad_summary", "errors": err_val, "shader_errors": 0, "dropped_errors": 0, "dropped_telemetry": 0,
+                 "script_errors": int(mode == "script_error"), "exit_code": 2 if mode == "bad_exit" else 0})
+    if mode == "missing_exit":
+        del recs[-1]["exit_code"]
     os.write(err_fd, ("\\n".join(json.dumps(r) for r in recs) + "\\n").encode())
 """,
         encoding="utf-8",
@@ -1861,6 +1924,8 @@ if err_fd is not None:
     # Execute verify.sh from an unrelated cwd (tmp_path) to prove `cd "$ROOT"` keeps dotnet global.json discovery intact!
     ok_run = subprocess.run(["bash", str(sc_dir / "verify.sh")], cwd=str(tmp_path), env=dict(base_env, FW_STUB_MODE="ok"), capture_output=True, text=True, timeout=20)
     assert ok_run.returncode == 0 and "SCAFFOLD_VERIFY_PASS" in ok_run.stdout, ok_run.stderr
+    socket_path = pathlib.Path((fake_bin_dir / "socket-path").read_text())
+    assert len(os.fsencode(socket_path)) <= 107 and not socket_path.parent.exists()
     assert "cd \"$ROOT\"" in (sc_dir / "verify.sh").read_text(encoding="utf-8")
     for fail_mode, expected_err in (
         ("empty_content", "empty/non-text"),
@@ -1869,9 +1934,13 @@ if err_fd is not None:
         ("empty_finding", "hard veto findings"),
         ("bad_summary", "Vulkan sync/validation"),
         ("bool_counter", "invalid terminal run_summary"),
+        ("bad_exit", "invalid terminal run_summary"),
+        ("missing_exit", "invalid terminal run_summary"),
+        ("script_error", "invalid terminal run_summary"),
     ):
         bad_run = subprocess.run(["bash", str(sc_dir / "verify.sh")], cwd=str(tmp_path), env=dict(base_env, FW_STUB_MODE=fail_mode), capture_output=True, text=True, timeout=20)
         assert bad_run.returncode != 0 and expected_err in (bad_run.stderr + bad_run.stdout), (fail_mode, bad_run.stderr, bad_run.stdout)
+        assert not pathlib.Path((fake_bin_dir / "socket-path").read_text()).parent.exists()
 
     # --- R2-F7 / R3-F6: blender_worker containment, open-mesh non-containment, segment cap, client _call drop ---
     broot = tmp_path / "bw_r3"

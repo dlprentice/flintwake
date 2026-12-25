@@ -314,6 +314,7 @@ public:
 		bool custom_projection = false;
 		bool raw_display_bypass = false;
 		bool directional_shadows_enabled = true;
+		bool drawn_once = false; // The view takes one picture and stops, so nothing may be missing in it.
 
 		// Main/center projection
 		Transform3D main_transform;

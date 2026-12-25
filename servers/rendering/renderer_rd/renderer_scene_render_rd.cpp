@@ -379,7 +379,7 @@ void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderData
 		RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, texture_name, v, 0);
 
 		if (can_use_storage) {
-			copy_effects->copy_to_rect(texture, dest, Rect2i(0, 0, size.x, size.y));
+			copy_effects->copy_to_rect(texture, dest, Rect2i(0, 0, size.x, size.y), false, false, false, rb->is_color_8bit());
 		} else {
 			RID fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
 			copy_effects->copy_to_fb_rect(texture, fb, Rect2i(0, 0, size.x, size.y));
@@ -391,7 +391,7 @@ void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderData
 			Size2i msize = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, texture_name, i);
 
 			if (can_use_storage) {
-				copy_effects->make_mipmap(source, dest, msize);
+				copy_effects->make_mipmap(source, dest, msize, rb->is_color_8bit());
 			} else {
 				copy_effects->make_mipmap_raster(source, dest, msize);
 			}
@@ -486,6 +486,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 	const bool raw_display = texture_storage->render_target_is_raw_display_bypass(rb->get_render_target());
 	can_use_effects &= !raw_display;
+	// Glow and depth of field write into buffers with floating-point values.
+	const bool can_use_float_effects = can_use_effects && !rb->is_color_8bit();
 
 	bool use_fxaa = !raw_display && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA;
 	bool use_smaa = !raw_display && smaa && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA;
@@ -505,7 +507,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		using_dof = false;
 	}
 
-	if (can_use_effects && using_dof) {
+	if (can_use_float_effects && using_dof) {
 		RENDER_TIMESTAMP("Depth of Field");
 		RD::get_singleton()->draw_command_begin_label("DOF");
 
@@ -582,7 +584,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
-	if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+	if (can_use_float_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
 		RENDER_TIMESTAMP("Glow");
 
 		rb->allocate_blur_textures();
@@ -693,7 +695,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.exposure_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		}
 
-		if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+		if (can_use_float_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
 			tonemap.use_glow = true;
 			tonemap.glow_mode = environment_get_glow_blend_mode(p_render_data->environment);
 			tonemap.glow_intensity = tonemap.glow_mode == RSE::ENV_GLOW_BLEND_MODE_MIX ? environment_get_glow_mix(p_render_data->environment) : environment_get_glow_intensity(p_render_data->environment);
@@ -776,7 +778,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		if (using_scaling_pass || use_smaa) {
 			// If we use a spatial upscaler to upscale or SMAA to antialias we need to write our result into an intermediate buffer.
 			// Note that this is cached so we only create the texture the first time.
-			dest_fb_format = rb->get_base_data_format();
+			dest_fb_format = rb->get_tonemapped_data_format();
 			RID dest_texture = rb->create_texture(SNAME("Tonemapper"), SNAME("destination"), dest_fb_format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, color_size, 0, 1, true, true);
 			dest_fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), dest_texture);
 			tonemap.dest_texture_size = color_size;
@@ -829,7 +831,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		RID dest_fb;
 		if (using_scaling_pass) {
-			rb->create_texture(SNAME("SMAA"), SNAME("destination"), rb->get_base_data_format(), RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, true);
+			rb->create_texture(SNAME("SMAA"), SNAME("destination"), rb->get_tonemapped_data_format(), RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, true);
 		}
 		if (rb->get_view_count() > 1) {
 			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
@@ -849,7 +851,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			RID source_texture = rb->get_texture(SNAME("Tonemapper"), SNAME("destination"));
 
 			if (using_scaling_pass) {
-				RID dest_texture = rb->create_texture(SNAME("SMAA"), SNAME("destination"), rb->get_base_data_format(), RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, true);
+				RID dest_texture = rb->create_texture(SNAME("SMAA"), SNAME("destination"), rb->get_tonemapped_data_format(), RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, true);
 				dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest_texture);
 			} else {
 				if (dest_is_msaa_2d) {
@@ -1414,9 +1416,11 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 			if (rb->has_texture(SNAME("taa"), SNAME("history"))) {
 				rb->clear_context(SNAME("taa"));
 			}
-		}
-		if (scene_data.camera_changed) {
+			// The previous lens can't be compared with this one, so don't reproject at all.
+			// After an ordinary cut, keep the real previous camera: TAA and volumetric fog need it to reject the old shot.
 			p_prev_camera_data = p_camera_data;
+		} else if (p_prev_camera_data->camera.is_null()) {
+			p_prev_camera_data = p_camera_data; // The first frame of a view has no previous camera.
 		}
 		scene_data.view_lens = p_camera_data->view_lens;
 		scene_data.prev_view_lens = p_prev_camera_data->view_lens;
@@ -1513,6 +1517,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 
 		render_data.render_info = r_render_info;
 		render_data.use_directional_shadows = p_camera_data->directional_shadows_enabled;
+		render_data.drawn_once = p_camera_data->drawn_once;
 
 		if (p_render_buffers.is_valid() && p_reflection_probe.is_null()) {
 			render_data.transparent_bg = texture_storage->render_target_get_transparent(rb->get_render_target());

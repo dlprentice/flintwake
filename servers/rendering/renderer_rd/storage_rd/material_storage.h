@@ -40,6 +40,8 @@
 #include "servers/rendering/storage/material_storage.h"
 #include "servers/rendering/storage/utilities.h"
 
+#include <atomic>
+
 struct Projection;
 
 namespace RendererRD {
@@ -84,7 +86,11 @@ public:
 		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const = 0;
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const = 0;
 
-		virtual ~ShaderData() {}
+		// Returns `p_valid`. Names the shader once if the graphics compiler rejected what passed Godot's own check.
+		bool check_compiled(bool p_valid) const;
+		mutable std::atomic<bool> rejection_reported{ false };
+
+		virtual ~ShaderData();
 
 		static RD::PipelineColorBlendState::Attachment blend_mode_to_blend_attachment(BlendMode p_mode);
 		static bool blend_mode_uses_blend_alpha(BlendMode p_mode);

@@ -2217,7 +2217,9 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(uv_scale);
 
-		scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
+		if (likely(scene_state.curr_gpu_ptr[p_render_list])) { // Null when the card's memory is full.
+			scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
+		}
 
 		RenderElementInfo &element_info = rl->element_info[p_offset + i];
 

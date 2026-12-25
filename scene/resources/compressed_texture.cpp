@@ -205,6 +205,23 @@ Error CompressedTexture2D::load(const String &p_path) {
 	return OK;
 }
 
+void CompressedTexture2D::replace_image(const Ref<Image> &p_image) {
+	ERR_FAIL_COND(p_image.is_null() || p_image->is_empty());
+
+	const RID new_texture = RS::get_singleton()->texture_2d_create(p_image);
+	if (texture.is_valid()) {
+		RS::get_singleton()->texture_replace(texture, new_texture);
+	} else {
+		texture = new_texture;
+	}
+	w = p_image->get_width();
+	h = p_image->get_height();
+	format = p_image->get_format();
+	mipmaps = p_image->has_mipmaps();
+	alpha_cache.unref();
+	emit_changed();
+}
+
 String CompressedTexture2D::get_load_path() const {
 	return path_to_file;
 }

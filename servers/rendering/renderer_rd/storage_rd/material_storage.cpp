@@ -32,6 +32,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/error/error_pipe.h"
 #include "core/io/resource_loader.h"
 #include "core/math/projection.h"
 #include "core/templates/local_vector.h"
@@ -562,6 +563,27 @@ _FORCE_INLINE_ static void _fill_std140_ubo_empty(ShaderLanguage::DataType type,
 
 ///////////////////////////////////////////////////////////////////////////
 // MaterialStorage::ShaderData
+
+bool MaterialStorage::ShaderData::check_compiled(bool p_valid) const {
+	// Called for every material. Only write on a transition, and count it once even
+	// when more than one render worker asks about the same shader.
+	bool was_rejected = p_valid;
+	if (rejection_reported.load(std::memory_order_relaxed) == was_rejected &&
+			rejection_reported.compare_exchange_strong(was_rejected, !p_valid, std::memory_order_relaxed)) {
+		if (p_valid) {
+			ErrorPipe::resolve_shader_rejection();
+		} else {
+			ErrorPipe::report_shader_rejection(path, vformat("The shader '%s' passed Godot's own check, but the compiler for the graphics card rejected it (see the errors above). The default material is used instead.", path));
+		}
+	}
+	return p_valid;
+}
+
+MaterialStorage::ShaderData::~ShaderData() {
+	if (rejection_reported.load(std::memory_order_relaxed)) {
+		ErrorPipe::resolve_shader_rejection();
+	}
+}
 
 void MaterialStorage::ShaderData::set_path_hint(const String &p_hint) {
 	path = p_hint;
@@ -1179,6 +1201,15 @@ void MaterialStorage::MaterialData::free_parameters_uniform_set(RID p_uniform_se
 }
 
 bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, const HashMap<StringName, HashMap<int, RID>> &p_default_texture_params, uint32_t p_ubo_size, RID &uniform_set, RID p_shader, uint32_t p_shader_uniform_set, bool p_use_linear_color, bool p_3d_material) {
+	// A rejected variant has no device shader. Do not bind its parameters
+	// or leave the old set cached. Setting new code queues both updates.
+	if (p_shader.is_null()) {
+		const bool changed = uniform_set.is_valid();
+		free_parameters_uniform_set(uniform_set);
+		uniform_set = RID();
+		return changed;
+	}
+
 	if ((uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size) {
 		p_uniform_dirty = true;
 		if (uniform_buffer[p_use_linear_color].is_valid()) {
@@ -1269,7 +1300,9 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 
 	uniform_set = RD::get_singleton()->uniform_set_create(uniforms, p_shader, p_shader_uniform_set);
 
-	RD::get_singleton()->uniform_set_set_invalidation_callback(uniform_set, MaterialStorage::_material_uniform_set_erased, &self);
+	if (uniform_set.is_valid()) {
+		RD::get_singleton()->uniform_set_set_invalidation_callback(uniform_set, MaterialStorage::_material_uniform_set_erased, &self);
+	}
 
 	return true;
 }
@@ -1339,7 +1372,9 @@ void MaterialStorage::TexBlitShaderData::set_code(const String &p_code) {
 #endif
 
 	texture_storage->tex_blit_shader.shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
-	ERR_FAIL_COND(!texture_storage->tex_blit_shader.shader.version_is_valid(version));
+	if (!check_compiled(texture_storage->tex_blit_shader.shader.version_is_valid(version))) {
+		return;
+	}
 
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
@@ -2548,6 +2583,8 @@ void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 	shader->owners.insert(material);
 
 	if (shader->type == SHADER_TYPE_MAX) {
+		// The old data is gone, so whatever draws this material must look again.
+		material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
 		return;
 	}
 

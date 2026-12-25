@@ -39,6 +39,7 @@
 
 SafeNumeric<uint64_t> Thread::id_counter(1); // The first value after .increment() is 2, hence by default the main thread ID should be 1.
 thread_local Thread::ID Thread::caller_id = Thread::id_counter.increment();
+thread_local bool Thread::started_by_engine = false;
 
 #endif
 
@@ -51,6 +52,7 @@ void Thread::_set_platform_functions(const PlatformFunctions &p_functions) {
 #ifdef THREADS_ENABLED
 void Thread::callback(ID p_caller_id, const Settings &p_settings, Callback p_callback, void *p_userdata) {
 	Thread::caller_id = p_caller_id;
+	Thread::started_by_engine = true;
 	if (platform_functions.set_priority) {
 		platform_functions.set_priority(p_settings.priority);
 	}

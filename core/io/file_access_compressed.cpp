@@ -42,6 +42,7 @@ void FileAccessCompressed::configure(const String &p_magic, Compression::Mode p_
 
 Error FileAccessCompressed::open_after_magic(Ref<FileAccess> p_base) {
 	f = p_base;
+	write_error = OK;
 	cmode = (Compression::Mode)f->get_32();
 	block_size = f->get_32();
 	if (block_size == 0) {
@@ -91,6 +92,7 @@ Error FileAccessCompressed::open_internal(const String &p_path, int p_mode_flags
 
 	if (p_mode_flags & WRITE) {
 		buffer.clear();
+		write_error = OK;
 		writing = true;
 		write_pos = 0;
 		write_buffer_size = 256;
@@ -120,6 +122,7 @@ void FileAccessCompressed::_close() {
 
 	if (writing) {
 		//save block table and all compressed blocks
+		write_error = ERR_FILE_CANT_WRITE; // Until everything has arrived.
 
 		CharString mgc = magic.utf8();
 		f->store_buffer((const uint8_t *)mgc.get_data(), mgc.length()); //write header 4
@@ -158,6 +161,8 @@ void FileAccessCompressed::_close() {
 		}
 		f->seek_end();
 		f->store_buffer((const uint8_t *)mgc.get_data(), mgc.length()); //magic at the end too
+
+		write_error = f->finish_writing();
 	} else {
 		comp_buffer.clear();
 		read_blocks.clear();
@@ -302,6 +307,9 @@ uint64_t FileAccessCompressed::get_buffer(uint8_t *p_dst, uint64_t p_length) con
 }
 
 Error FileAccessCompressed::get_error() const {
+	if (write_error != OK) {
+		return write_error;
+	}
 	return read_eof ? ERR_FILE_EOF : OK;
 }
 

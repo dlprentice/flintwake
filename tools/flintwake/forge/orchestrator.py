@@ -2,7 +2,8 @@
 
 Hardened coordination guarantees:
   - Reuses `tools/flintwake/agent_cli.py::FlintwakeMcpClient` (19/23 MCP tools untouched).
-  - Acquires GPU lock (`/var/tmp/godot-gpu.lock` or `/var/tmp/godot-igpu.lock`), pins Intel
+  - Shares the GPU lock (`/var/tmp/godot-gpu.lock` or `/var/tmp/godot-igpu.lock`, each with a `.gate`) once the card has room;
+    `shared_gpu_lock=False` takes it alone, for timings. Pins Intel
     Vulkan ICD when `gpu="intel"`, strips API keys & DISPLAY/WAYLAND_DISPLAY from child env,
     redirects stdout/stderr to bounded files (zero 64 KiB pipe deadlock), drains `--error-fd`
     continuously, and releases EVERY resource idempotently on startup or shutdown failure.
@@ -15,6 +16,7 @@ Hardened coordination guarantees:
 from __future__ import annotations
 
 import fcntl
+import fnmatch
 import importlib.util
 import json
 import math
@@ -42,6 +44,7 @@ from .provenance import (
     make_content_revision,
     read_provenance,
     sha256_file,
+    sidecar_path_for,
     verify_asset_provenance,
     verify_directory_provenance,
     write_provenance,
@@ -73,11 +76,13 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from agent_cli import FlintwakeMcpClient  # noqa: E402
+from look import wait_for_room  # noqa: E402
 
 NVIDIA_GPU_LOCK = pathlib.Path("/var/tmp/godot-gpu.lock")
 INTEL_GPU_LOCK = pathlib.Path("/var/tmp/godot-igpu.lock")
 VK_LAYERS_DIR = pathlib.Path("/var/tmp/flintwake-vk-layers/usr")
 FORGE_PROJECT_MARKER = ".flintwake_forge_project"
+SCENE_FILES = ("project.godot", "slice_manifest.json", "main.tscn", "main.gd")
 MAX_ERROR_FD_LINE_BYTES = 2 * 1024 * 1024
 
 AUDIO_KINDS = frozenset({"audio_voice", "audio_sfx", "audio_music"})
@@ -164,7 +169,7 @@ class FlintwakeSession:
         resolution: tuple[int, int] = (640, 360),
         fixed_fps: int = 60,
         gpu: str = "nvidia",  # "nvidia" | "intel"
-        shared_gpu_lock: bool = False,
+        shared_gpu_lock: bool = True,
         no_write_project: bool = True,
         gpu_sync_validation: bool = False,
         isolated_xdg_dir: pathlib.Path | None = None,
@@ -172,6 +177,9 @@ class FlintwakeSession:
     ) -> None:
         if gpu not in ("nvidia", "intel"):
             raise ValueError(f"Unsupported gpu selector {gpu!r}; expected 'nvidia' or 'intel'")
+        hidden = os.environ.get("VK_LOADER_DRIVERS_DISABLE", "")
+        if gpu == "intel" and any(fnmatch.fnmatch("intel_icd.json", pattern.strip()) for pattern in hidden.split(",")):
+            raise ForgeError(f"The Intel chip is not available here: its driver is switched off (VK_LOADER_DRIVERS_DISABLE={hidden})")
         self.project_dir = project_dir.resolve()
         self.editor_bin = editor_bin or find_editor_binary()
         self._owns_run_dir = run_dir is None
@@ -318,8 +326,12 @@ class FlintwakeSession:
 
             lock_path = INTEL_GPU_LOCK if self.gpu == "intel" else NVIDIA_GPU_LOCK
             lock_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.shared_gpu_lock and self.gpu == "nvidia":
+                wait_for_room()
             self._lock_fh = lock_path.open("a")
-            fcntl.flock(self._lock_fh, fcntl.LOCK_SH if self.shared_gpu_lock else fcntl.LOCK_EX)
+            with open(f"{lock_path}.gate", "a") as gate:  # Whoever waits for the card holds the gate, so nobody overtakes.
+                fcntl.flock(gate, fcntl.LOCK_EX)
+                fcntl.flock(self._lock_fh, fcntl.LOCK_SH if self.shared_gpu_lock else fcntl.LOCK_EX)
 
             err_r, err_w = os.pipe()
             os.set_inheritable(err_w, True)
@@ -863,6 +875,37 @@ class ForgeOrchestrator:
             )
         return resolved
 
+    @staticmethod
+    def _own_files(project_dir: pathlib.Path) -> dict[str, str]:
+        """The checksums of the scene files as Forge wrote them."""
+        lines = (project_dir / FORGE_PROJECT_MARKER).read_text(encoding="utf-8").splitlines()
+        return {name: digest for digest, _, name in (line.partition("  ") for line in lines) if name}
+
+    def _write_own_file(self, project_dir: pathlib.Path, name: str, data: bytes) -> None:
+        atomic_write_bytes(project_dir / name, data, project_root=project_dir)
+        own = self._own_files(project_dir) | {name: sha256_file(project_dir / name)}
+        marker = project_dir / FORGE_PROJECT_MARKER
+        head = [line for line in marker.read_text(encoding="utf-8").splitlines() if "  " not in line]
+        atomic_write_bytes(marker, "\n".join([*head, *(f"{digest}  {file}" for file, digest in own.items()), ""]).encode("utf-8"), project_root=project_dir)
+
+    def _refuse_to_replace_other_work(self, spec: dict[str, Any], project_dir: pathlib.Path) -> None:
+        """Only what Forge made, and nobody has changed since, may be replaced without asking. A placeholder replaces only placeholders."""
+        own = self._own_files(project_dir)
+        changed = [name for name in SCENE_FILES if (project_dir / name).is_file() and own.get(name) != sha256_file(project_dir / name)]
+        for item in spec.get("assets", []):
+            path = project_dir / str(item["path"])
+            if path.is_symlink() or not path.is_file():
+                continue
+            made = read_provenance(path) if sidecar_path_for(path).is_file() else None
+            provider = self._effective_provider_model(str(item["kind"]), dict(item.get("options") or {}), None, None)[0]
+            if made is None or made.sha256 != sha256_file(path) or (provider.startswith("offline_mock") and not made.provider.startswith("offline_mock")):
+                changed.append(str(item["path"]))
+        if changed:
+            raise AssetValidationError(
+                f"{', '.join(changed)} in {project_dir}: not made by Forge, changed since, or real work that a placeholder would replace. "
+                "Use another folder, or --overwrite-project (overwrite_project=True) to replace them."
+            )
+
     def _effective_provider_model(self, kind: str, opts: dict[str, Any], width: int | None, height: int | None) -> tuple[str, str]:
         if kind in AUDIO_KINDS:
             ap = self.audio_provider
@@ -922,6 +965,8 @@ class ForgeOrchestrator:
             validate_asset_extension(kind, pathlib.Path(rel_path))
             seen_ids.add(aid)
             seen_paths.add(rel_path)
+        if not overwrite_project:
+            self._refuse_to_replace_other_work(spec, project_dir)
 
         with AssetMemoryIndex(db_path, embedder=self.embedder) as mem:
             for item in spec.get("assets", []):
@@ -1065,12 +1110,12 @@ class ForgeOrchestrator:
                 for ref_k in ("mask", "height_map_path", "input_mesh", "output_schema"):
                     if opts.get(ref_k):
                         rp = (project_dir / str(opts[ref_k])).resolve()
-                        if rp.is_file() and rp.is_relative_to(project_dir):
+                        if rp.is_file():  # Also outside the project. Only the content goes into the fingerprint, not the path.
                             input_hashes.append(f"{ref_k}:{sha256_file(rp)}")
                 for list_k in ("inputs", "images"):
                     for idx_r, ref_in in enumerate(opts.get(list_k, [])):
                         rp = (project_dir / str(ref_in)).resolve()
-                        if rp.is_file() and rp.is_relative_to(project_dir):
+                        if rp.is_file():  # Also outside the project. Only the content goes into the fingerprint, not the path.
                             input_hashes.append(f"{list_k}[{idx_r}]:{sha256_file(rp)}")
 
                 coord_contract: dict[str, Any] = {}
@@ -1432,6 +1477,8 @@ class ForgeOrchestrator:
     ) -> pathlib.Path:
         """Emit a playable, animated, audio-playing Godot 4.8 vertical slice from verified assets."""
         project_dir = self._guard_output_dir(project_dir, overwrite_project=overwrite_project)
+        if not overwrite_project:
+            self._refuse_to_replace_other_work({}, project_dir)
 
         # Refuse binding camera-space or Y-down normal maps directly into Godot tangent-space Y+ slots!
         for obj in (spec.get("scene") or {}).get("objects", []):
@@ -1447,8 +1494,9 @@ class ForgeOrchestrator:
         res = spec.get("resolution", [640, 360])
         w, h = int(res[0]), int(res[1])
 
-        atomic_write_bytes(
-            project_dir / "project.godot",
+        self._write_own_file(
+            project_dir,
+            "project.godot",
             (
                 "config_version=5\n\n"
                 "[application]\n"
@@ -1463,7 +1511,6 @@ class ForgeOrchestrator:
                 'renderer/rendering_method="forward_plus"\n'
                 "environment/defaults/default_clear_color=Color(0.08, 0.11, 0.16, 1.0)\n"
             ).encode("utf-8"),
-            project_root=project_dir,
         )
 
         scene_cfg = dict(spec.get("scene") or {})
@@ -1486,25 +1533,26 @@ class ForgeOrchestrator:
                 for aid, info in built_assets.items()
             },
         }
-        atomic_write_bytes(
-            project_dir / "slice_manifest.json",
+        self._write_own_file(
+            project_dir,
+            "slice_manifest.json",
             (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-            project_root=project_dir,
         )
 
-        atomic_write_bytes(
-            project_dir / "main.tscn",
+        self._write_own_file(
+            project_dir,
+            "main.tscn",
             (
                 '[gd_scene load_steps=2 format=3]\n\n'
                 '[ext_resource type="Script" path="res://main.gd" id="1"]\n\n'
                 '[node name="ForgeSliceRoot" type="Node3D"]\n'
                 'script = ExtResource("1")\n'
             ).encode("utf-8"),
-            project_root=project_dir,
         )
 
-        atomic_write_bytes(
-            project_dir / "main.gd",
+        self._write_own_file(
+            project_dir,
+            "main.gd",
             (
             "extends Node3D\n\n"
             "@export var interact_count: int = 0\n"
@@ -1725,7 +1773,6 @@ class ForgeOrchestrator:
             "\t\t\tn.position.x += 0.65\n"
             "\t\t\tn.rotation_degrees.y += 25.0\n"
             ).encode("utf-8"),
-            project_root=project_dir,
         )
         return project_dir / "main.tscn"
 

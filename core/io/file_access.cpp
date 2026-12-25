@@ -862,6 +862,12 @@ bool FileAccess::store_csv_line(const Vector<String> &p_values, const String &p_
 	return store_line(line);
 }
 
+Error FileAccess::finish_writing() {
+	close();
+	const Error err = get_error();
+	return err == ERR_FILE_EOF ? OK : err;
+}
+
 bool FileAccess::store_buffer(const Vector<uint8_t> &p_buffer) {
 	uint64_t len = p_buffer.size();
 	if (len == 0) {

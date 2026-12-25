@@ -1740,6 +1740,9 @@ Error SceneTree::change_scene_to_packed(RequiredParam<PackedScene> p_scene) {
 
 	Node *new_scene = scene->instantiate();
 	ERR_FAIL_NULL_V(new_scene, ERR_CANT_CREATE);
+	if (scene_instantiated_func) {
+		scene_instantiated_func(new_scene);
+	}
 
 	return change_scene_to_node(new_scene);
 }

@@ -277,8 +277,9 @@ Error PCKPacker::flush(bool p_verbose) {
 		fae.unref();
 	}
 
+	const Error err = file->finish_writing();
 	file.unref();
-	return OK;
+	return err;
 }
 
 PCKPacker::~PCKPacker() {

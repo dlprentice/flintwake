@@ -50,6 +50,7 @@ from ..provenance import (
     write_provenance,
 )
 from . import (
+    ALLOWED_EXTENSIONS_BY_KIND,
     AssetValidationError,
     BudgetConfig,
     BudgetLedger,
@@ -63,6 +64,7 @@ from . import (
     is_offline_env,
     minimal_external_env,
     redact_secrets,
+    refuse_secret_input,
     run_subprocess_bounded,
     validate_asset_extension,
     validate_destination_path,
@@ -3159,7 +3161,11 @@ class NanoBanana3VisualProvider(VisualProvider):
     ) -> ProviderResult:
         _check_gen_dims(width, height)
         dest = validate_destination_path(output_path, project_root=project_root)
+        validate_asset_extension(asset_kind, dest)
+        if not ALLOWED_EXTENSIONS_BY_KIND[asset_kind] & {".png", ".svg"}:
+            raise AssetValidationError(f"NanoBanana3VisualProvider makes pictures only, not asset_kind={asset_kind!r}")
         opts = dict(options or {})
+        refuse_secret_input(prompt, opts)
         if asset_kind in ("texture", "albedo", "normal_map", "depth_map", "mask") and dest.suffix.lower() != ".png":
             raise AssetValidationError(
                 f"NanoBanana3VisualProvider requires lossless .png destination for {asset_kind}; got {dest.suffix!r}"
@@ -3434,6 +3440,8 @@ class AstraMaxVisualProvider(VisualProvider):
                 "use NanoBanana3VisualProvider for raster images or external workers for 3D GLBs."
             )
         dest = validate_destination_path(output_path, project_root=project_root)
+        validate_asset_extension(asset_kind, dest)
+        refuse_secret_input(prompt)
         opts = dict(options or {})
         sandbox = str(opts.get("sandbox", "read-only"))
         if sandbox not in ALLOWED_ASTRA_SANDBOXES:
@@ -3623,6 +3631,7 @@ class _ExternalCliVisualAdapter(VisualProvider):
                 f"{self.provider_id} only supports extensions {self.allowed_suffixes}, got {dest.name!r}"
             )
         opts = dict(options or {})
+        refuse_secret_input(prompt, opts)
         if dry_run:
             cmd = self._build_external_cmd(self.default_binary, prompt, dest, seed, opts, project_root)
             rel = _rel_asset_path(dest, project_root)

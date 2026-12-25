@@ -3,7 +3,7 @@
 
 Verifies:
   1. MCP schema hard budget (19 <= 23 tools, <= 3,000 tokens) and exact stock Godot 4.8
-     ClassDB API hashes (CORE=3328341454, EDITOR=4127424438).
+     ClassDB API hashes.
   2. Milestone 2C-1 live RTX 4060 observability:
      - diag_viewports (#18): root + sampled/wasted SubViewports, ViewportTexture dependency graph,
        potentially_wasted detection, and CPU/GPU ms.
@@ -23,7 +23,6 @@ Verifies:
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -35,6 +34,9 @@ import subprocess
 import sys
 import time
 import zlib
+
+from gpu_queue import exclusive_card
+from test_api_compatibility import EXPECTED_CORE_HASH, EXPECTED_EDITOR_HASH
 
 from phase1b_verify import (
     FlintwakeMcpClient,
@@ -48,8 +50,6 @@ from phase1b_verify import (
 
 QA_DIR = pathlib.Path("/var/tmp/flintwake-qa/verify-phase2c")
 LAYERS = pathlib.Path("/var/tmp/flintwake-vk-layers/usr")
-EXPECTED_CORE_HASH = "3328341454"
-EXPECTED_EDITOR_HASH = "4127424438"
 
 
 def call_ok(cli: FlintwakeMcpClient, name: str, arguments: dict | None = None) -> dict:
@@ -166,7 +166,7 @@ def write_base_project(proj: pathlib.Path, width: int, height: int, main_scene: 
 
 
 def test_2c1_schema_and_hashes(editor: pathlib.Path) -> None:
-    print("[2C-1] Checking MCP schema budget (19/23, <=3000 tokens) & stock Godot 4.8 API hashes...", flush=True)
+    print("[2C-1] Checking MCP schema budget (23 tools, <=3000 tokens) & Flintwake .5 API hashes...", flush=True)
     work = QA_DIR / "schema-hashes"
     if work.exists():
         shutil.rmtree(work)
@@ -202,6 +202,23 @@ def test_2c1_schema_and_hashes(editor: pathlib.Path) -> None:
     assert summary["core_api_hash"] == EXPECTED_CORE_HASH, summary
     assert summary["editor_api_hash"] == EXPECTED_EDITOR_HASH, summary
     print(f"  PASS: {len(tools)}/23 MCP tools (~{est_tokens:.0f}/3000 tokens), CORE={EXPECTED_CORE_HASH}, EDITOR={EXPECTED_EDITOR_HASH}", flush=True)
+
+
+def assert_paused_pacing(pacing: dict) -> None:
+    assert pacing["window_frames"] >= 61, pacing
+    assert 0.0 < pacing["p50_ms"] <= pacing["p95_ms"] <= pacing["p99_ms"] <= pacing["max_ms"], pacing
+    assert pacing["worst_frame_index"] >= 1, pacing
+    assert pacing["pacing_basis"] == "work_budget_60hz", pacing
+    # The paused clock counts completed frames. Exactly 1,000 ms fits,
+    # any longer frame consumes a full second without completing one.
+    longest = pacing["max_ms"]
+    if longest > 1000:
+        assert pacing["worst_second_frames"] == 0, pacing
+        print(f"  STALL: frame {pacing['worst_frame_index']} took {longest:.3f} ms, no frames completed in one second")
+    else:
+        assert 1 <= pacing["worst_second_frames"] <= 60, pacing
+    if longest * 60 <= 1000:
+        assert pacing["worst_second_frames"] == 60, f"Expected exact 60 for 61 fast frames, got {pacing}"
 
 
 def test_2c1_probes_and_pacing(editor: pathlib.Path) -> None:
@@ -322,8 +339,7 @@ def test_2c1_probes_and_pacing(editor: pathlib.Path) -> None:
 
     sock = sock_dir / "probes.sock"
     ev = work / "probes.jsonl"
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         with ev.open("w") as ef:
             proc = subprocess.Popen(
                 [
@@ -353,13 +369,7 @@ def test_2c1_probes_and_pacing(editor: pathlib.Path) -> None:
                 call_ok(cli, "step_frames", {"count": 61})
                 info = call_ok(cli, "scene_info")
                 pacing = info["frame_pacing"]
-                assert pacing["window_frames"] >= 61, pacing
-                assert 0.0 < pacing["p50_ms"] <= pacing["p95_ms"] <= pacing["p99_ms"] <= pacing["max_ms"], pacing
-                assert pacing["worst_frame_index"] >= 1, pacing
-                assert pacing["pacing_basis"] == "work_budget_60hz", pacing
-                assert 1 <= pacing["worst_second_frames"] <= 60, pacing
-                if pacing["max_ms"] < 16.0:
-                    assert pacing["worst_second_frames"] == 60, f"Expected exact 60 for 61 fast frames, got {pacing}"
+                assert_paused_pacing(pacing)
 
                 # Check diag_viewports (#18): ViewportTexture path + direct get_texture() + SubViewportContainer + WastedSVP
                 dv = call_ok(cli, "diag_viewports")
@@ -443,6 +453,19 @@ def test_2c1_probes_and_pacing(editor: pathlib.Path) -> None:
     assert_clean_syncval_log(ev, "2C-1 probes & pacing")
 
 
+def wait_for_wall_clock(cli: FlintwakeMcpClient, timeout: float = 15.0) -> dict:
+    # The socket can be ready before the first rendered frame. Only a full
+    # second between completed frames can produce a wall-clock measurement.
+    deadline = time.monotonic() + timeout
+    while True:
+        pacing = call_ok(cli, "scene_info")["frame_pacing"]
+        if pacing["pacing_basis"] == "wall_clock":
+            return pacing
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"No full second of wall-clock pacing within {timeout}s: {pacing}")
+        time.sleep(0.1)
+
+
 def test_2c1_stretched_and_unpaused(editor: pathlib.Path) -> None:
     print("[2C-2b] Testing stretched canvas_items 2x pixel probe & live unpaused wall_clock pacing...", flush=True)
     work = QA_DIR / "stretched-unpaused"
@@ -497,8 +520,7 @@ def test_2c1_stretched_and_unpaused(editor: pathlib.Path) -> None:
 
     sock = sock_dir / "stretch.sock"
     ev = work / "stretch.jsonl"
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         with ev.open("w") as ef:
             proc = subprocess.Popen(
                 [
@@ -523,11 +545,7 @@ def test_2c1_stretched_and_unpaused(editor: pathlib.Path) -> None:
                 cli = FlintwakeMcpClient(str(sock))
                 cli.connect()
 
-                # Let unpaused 60 FPS loop run > 1.3s so wall_clock sliding window (>1.0s span) populates cleanly.
-                time.sleep(1.35)
-                info = call_ok(cli, "scene_info")
-                pacing = info["frame_pacing"]
-                assert pacing["pacing_basis"] == "wall_clock", pacing
+                pacing = wait_for_wall_clock(cli)
                 assert pacing["worst_second_frames"] >= 1, pacing
 
                 # Under 2x canvas_items stretch (320x240 logical -> 640x480 physical),
@@ -625,8 +643,7 @@ def test_2c2_depth_test_always(editor: pathlib.Path, rendering_method: str = "fo
 
     sock = sock_dir / "depth.sock"
     ev = work / "depth.jsonl"
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         with ev.open("w") as ef:
             proc = subprocess.Popen(
                 [
@@ -799,8 +816,7 @@ def test_2c2_raw_display_bypass(editor: pathlib.Path, rendering_method: str = "f
 
     sock = sock_dir / "raw.sock"
     ev = work / "raw.jsonl"
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         with ev.open("w") as ef:
             proc = subprocess.Popen(
                 [
@@ -1017,11 +1033,18 @@ def test_2c2_custom_projection(editor: pathlib.Path) -> None:
         "\tmat.albedo_color = Color(0.1, 0.9, 0.2, 1.0)\n"
         "\tbox.material_override = mat\n"
         "\tadd_child(box)\n"
+        "\t# A second box far to the right, outside the shadow map of the symmetrical lens that get_fov() would give\n"
+        "\tvar far_box := MeshInstance3D.new()\n"
+        "\tfar_box.name = 'FarBox'\n"
+        "\tfar_box.mesh = bm\n"
+        "\tfar_box.material_override = mat\n"
+        "\tfar_box.position = Vector3(16.5, 0.0, -4.1)\n"
+        "\tadd_child(far_box)\n"
         "\t# Shaded floor underneath TargetBox to exercise real directional shadow cascades under custom projection\n"
         "\tvar floor_mi := MeshInstance3D.new()\n"
         "\tfloor_mi.name = 'ShadowFloor'\n"
         "\tvar fm := PlaneMesh.new()\n"
-        "\tfm.size = Vector2(12.0, 12.0)\n"
+        "\tfm.size = Vector2(44.0, 44.0)\n"
         "\tfloor_mi.mesh = fm\n"
         "\tfloor_mi.position = Vector3(0.0, -1.0, 0.0)\n"
         "\tvar fmat := StandardMaterial3D.new()\n"
@@ -1039,8 +1062,7 @@ def test_2c2_custom_projection(editor: pathlib.Path) -> None:
 
     sock = sock_dir / "proj.sock"
     ev = work / "proj.jsonl"
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         with ev.open("w") as ef:
             proc = subprocess.Popen(
                 [
@@ -1086,6 +1108,18 @@ def test_2c2_custom_projection(editor: pathlib.Path) -> None:
                 p_shifted_box = call_ok(cli, "render_pixel_probe", {"x": 27, "y": 120})
                 assert p_shifted_box["hit_count"] >= 1 and "TargetBox" in p_shifted_box["hits"][0]["node_path"], p_shifted_box
                 assert p_shifted_box["pixel_rgba8"][1] > 180, p_shifted_box
+
+                # The box's shadow falls on the floor behind it, at (-0.5, -1, -0.87), which this lens shows at (13, 153). Further right the floor is lit.
+                shadowed, lit = (call_ok(cli, "render_pixel_probe", {"x": x, "y": 153}) for x in (13, 110))
+                for spot in (shadowed, lit):
+                    assert "ShadowFloor" in spot["hits"][0]["node_path"], spot
+                assert lit["pixel_rgba8"][1] > 60 and shadowed["pixel_rgba8"][1] < 0.5 * lit["pixel_rgba8"][1], (shadowed["pixel_rgba8"], lit["pixel_rgba8"])
+                # Far to the right the floor is lit, but for FarBox's shadow. The shadow map of the symmetrical lens ends before that, and all floor beyond it is black.
+                far_lit, far_shadowed = (call_ok(cli, "render_pixel_probe", {"x": x, "y": 138}) for x in (230, 275))
+                for spot in (far_lit, far_shadowed):
+                    assert "ShadowFloor" in spot["hits"][0]["node_path"], spot
+                far = [spot["pixel_rgba8"][1] for spot in (far_lit, far_shadowed)]
+                assert far[0] > 0.8 * lit["pixel_rgba8"][1] and far[1] < 0.6 * lit["pixel_rgba8"][1], (far, lit["pixel_rgba8"])
 
                 # 2b. Custom-to-custom lens cut (shifted -> shifted_right) under TAA: box jumps to right (x ~ 293), left (x=27) clears cleanly!
                 call_ok(cli, "node_set", {"path": ".", "set": {"lens_mode": "shifted_right"}})

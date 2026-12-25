@@ -289,7 +289,7 @@ private:
 			int32_t half_size;
 			uint32_t occlusion_index;
 			int32_t cascade;
-			uint32_t pad;
+			uint32_t solid_cell_count;
 		};
 
 		SdfgiPreprocessShaderRD preprocess;
@@ -381,6 +381,9 @@ private:
 			float bounce_feedback;
 			float y_mult;
 			uint32_t use_occlusion;
+
+			int32_t scroll[3] = {}; // Static lights only.
+			uint32_t pad = 0;
 		};
 
 		enum {
@@ -467,6 +470,7 @@ public:
 		bool using_half_size_gi = false;
 
 		RID uniform_set[RendererSceneRender::MAX_RENDER_VIEWS];
+		bool uniform_set_has_sdfgi[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 		RID scene_data_ubo;
 
 		RID get_voxel_gi_buffer();
@@ -565,7 +569,8 @@ public:
 			MAX_DYNAMIC_LIGHTS = 128,
 			MAX_STATIC_LIGHTS = 1024,
 			LIGHTPROBE_OCT_SIZE = 6,
-			SH_SIZE = 16
+			SH_SIZE = 16,
+			SOLID_CELLS_AT_START = CASCADE_SIZE * CASCADE_SIZE * CASCADE_SIZE / 4 // 8 MiB per cascade. A dense scene gets more.
 		};
 
 		struct Cascade {
@@ -598,6 +603,10 @@ public:
 			RID solid_cell_dispatch_buffer_storage;
 			RID solid_cell_dispatch_buffer_call;
 			RID solid_cell_buffer;
+			uint32_t solid_cell_count = 0; // Room in the buffer.
+			uint32_t solid_cells_found = 0; // What the scene needs, known a few pictures later.
+			bool solid_cells_can_grow = true;
+			bool needs_refresh = false;
 
 			RID lightprobe_history_tex;
 			RID lightprobe_average_tex;
@@ -657,8 +666,6 @@ public:
 		RID lightprobe_average_scroll; //used for scrolling lightprobes
 
 		uint32_t history_size = 0;
-		float solid_cell_ratio = 0;
-		uint32_t solid_cell_count = 0;
 
 		int num_cascades = 6;
 		float min_cell_size = 0;
@@ -681,15 +688,18 @@ public:
 
 		uint32_t version = 0;
 		uint32_t render_pass = 0;
+		uint32_t refreshes_seen = 0;
 
 		int32_t cascade_dynamic_light_count[SDFGI::MAX_CASCADES]; //used dynamically
-		RID integrate_sky_uniform_set;
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}
 		virtual void free_data() override;
 		~SDFGI();
 
 		void create(RID p_env, const Vector3 &p_world_position, uint32_t p_requested_history_size, GI *p_gi);
+		AABB _get_cascade_bounds(const Cascade &p_cascade) const;
+		bool _create_solid_cells(Cascade &cascade, uint32_t p_count);
+		static void _solid_cells_counted(const Vector<uint8_t> &p_data, uint64_t p_sdfgi, uint32_t p_cascade);
 		void update(RID p_env, const Vector3 &p_world_position);
 		void update_light();
 		void update_probes(RID p_env, RendererRD::SkyRD::Sky *p_sky);
@@ -702,25 +712,27 @@ public:
 
 		void pre_process_gi(const Transform3D &p_transform, RenderDataRD *p_render_data);
 		void render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p_region, const PagedArray<RenderGeometryInstance *> &p_instances, float p_exposure_normalization);
-		void render_static_lights(RenderDataRD *p_render_data, Ref<RenderSceneBuffersRD> p_render_buffers, uint32_t p_cascade_count, const uint32_t *p_cascade_indices, const PagedArray<RID> *p_positional_light_cull_result);
+		void render_static_lights(RenderDataRD *p_render_data, Ref<RenderSceneBuffersRD> p_render_buffers, uint32_t p_cascade_count, const uint32_t *p_cascade_indices, const PagedArray<RID> *p_cascade_lights);
 	};
 
 	RSE::EnvironmentSDFGIRayCount sdfgi_ray_count = RSE::ENV_SDFGI_RAY_COUNT_16;
 	RSE::EnvironmentSDFGIFramesToConverge sdfgi_frames_to_converge = RSE::ENV_SDFGI_CONVERGE_IN_30_FRAMES;
 	RSE::EnvironmentSDFGIFramesToUpdateLight sdfgi_frames_to_update_light = RSE::ENV_SDFGI_UPDATE_LIGHT_IN_4_FRAMES;
 
-	float sdfgi_solid_cell_ratio = 0.25;
 	Vector3 sdfgi_debug_probe_pos;
 	Vector3 sdfgi_debug_probe_dir;
 	bool sdfgi_debug_probe_enabled = false;
 	Vector3i sdfgi_debug_probe_index;
 	uint32_t sdfgi_current_version = 0;
+	AABB sdfgi_refresh_regions[32]; // The last ones, number n at n % 32.
+	uint32_t sdfgi_refresh_count = 0;
 
 	/* SDFGI UPDATE */
 
 	int sdfgi_get_lightprobe_octahedron_size() const { return SDFGI::LIGHTPROBE_OCT_SIZE; }
 
 	virtual void sdfgi_reset() override;
+	virtual void sdfgi_refresh(const AABB &p_region) override;
 
 	struct SDFGIData {
 		float grid_size[3];

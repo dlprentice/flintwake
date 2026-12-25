@@ -118,6 +118,7 @@ public:
 		bool transparent_bg = false;
 		bool use_hdr_2d = false;
 		bool raw_display_bypass = false;
+		bool color_8bit = false;
 		bool directional_shadows_enabled = true;
 		float window_output_max_value = 1.0;
 
@@ -272,6 +273,7 @@ public:
 
 	void viewport_set_raw_display_bypass(RID p_viewport, bool p_enabled);
 	bool viewport_is_raw_display_bypass(RID p_viewport) const;
+	void viewport_set_color_8bit(RID p_viewport, bool p_enabled);
 
 	void viewport_set_directional_shadows_enabled(RID p_viewport, bool p_enabled);
 	bool viewport_is_directional_shadows_enabled(RID p_viewport) const;

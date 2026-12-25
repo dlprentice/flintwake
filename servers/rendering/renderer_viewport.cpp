@@ -141,6 +141,11 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			const float EPSILON = 0.0001;
 			float scaling_3d_scale = p_viewport->scaling_3d_scale;
 			RSE::ViewportScaling3DMode scaling_3d_mode = p_viewport->scaling_3d_mode;
+			// TAA and the upscalers can only write into a buffer with floating-point values.
+			const bool color_8bit = p_viewport->color_8bit;
+			if (color_8bit && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_OFF && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST) {
+				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+			}
 			bool upscaler_available = p_viewport->fsr_enabled;
 			RSE::ViewportScaling3DType scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 
@@ -209,7 +214,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 #endif // RD_ENABLED
 
 			bool scaling_3d_is_not_bilinear = scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_OFF && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
-			bool use_taa = p_viewport->use_taa;
+			bool use_taa = p_viewport->use_taa && !color_8bit;
 
 			if (scaling_3d_is_not_bilinear && scaling_3d_scale >= (1.0 + EPSILON)) {
 				// FSR, MetalFX, and nearest-neighbor scaling are not designed for downsampling.
@@ -1461,6 +1466,19 @@ bool RendererViewport::viewport_is_raw_display_bypass(RID p_viewport) const {
 	ERR_FAIL_NULL_V(viewport, false);
 
 	return viewport->raw_display_bypass;
+}
+
+void RendererViewport::viewport_set_color_8bit(RID p_viewport, bool p_enabled) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+
+	// The other renderers already have a smaller buffer of their own.
+	if (viewport->color_8bit == p_enabled || OS::get_singleton()->get_current_rendering_method() != "forward_plus") {
+		return;
+	}
+	viewport->color_8bit = p_enabled;
+	RSG::texture_storage->render_target_set_color_8bit(viewport->render_target, p_enabled);
+	_configure_3d_render_buffers(viewport);
 }
 
 void RendererViewport::viewport_set_directional_shadows_enabled(RID p_viewport, bool p_enabled) {

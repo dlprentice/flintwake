@@ -242,6 +242,16 @@ int AudioStreamPlaybackResampled::mix(AudioFrame *p_buffer, float p_rate_scale, 
 			p_buffer[i] = AudioFrame(0.0f, 0.0f);
 			continue;
 		} else {
+			// Stay at the last real sample instead of curving towards the silence behind it. Whoever plays the stream fades
+			// out from the last frame it gets, so that frame must still be at the sound's own level.
+			if (internal_buffer_end > 0) {
+				if (int64_t(idx) - 1 >= internal_buffer_end) {
+					y2 = y1;
+				}
+				if (int64_t(idx) >= internal_buffer_end) {
+					y3 = y2;
+				}
+			}
 			float mu2 = mu * mu;
 			float h11 = mu2 * (mu - 1);
 			float z = mu2 - h11;

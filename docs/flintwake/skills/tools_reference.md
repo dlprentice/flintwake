@@ -1,6 +1,6 @@
 # Flintwake MCP Tools Reference
 
-> Auto-generated from `AgentCommands::build_tools_list_array()` - `23/23` tools, `10416` bytes (`~2976/3000` tokens), SHA-256 `56181780980d93c3`.
+> Auto-generated from `AgentCommands::build_tools_list_array()` - `23/23` tools, `10490` bytes (`~2998/3000` tokens), SHA-256 `f475526cef83d4e7`.
 
 ## Tool Catalog
 
@@ -9,24 +9,24 @@
 | 1 | `scene_info` | Get active scene, viewport size, frame, SimClock ticks, and CPU/GPU render ms. | _none_ |
 | 2 | `scene_tree` | List scene hierarchy with classes, paths, and 3D positions. | `max_depth` (integer), `max_nodes` (integer), `root_path` (string) |
 | 3 | `node_inspect` | Inspect editable properties (including transform aliases) of a node. | `include_defaults` (boolean), `path` (string, req) |
-| 4 | `node_set` | Validate and set one or more typed properties on a node. | `path` (string, req), `set` (object, req) |
+| 4 | `node_set` | Set one or more typed properties on a node. | `path` (string, req), `set` (object, req) |
 | 5 | `node_create` | Create a Node or instantiate a PackedScene under parent_path. | `class_name` (string), `name` (string), `parent_path` (string), `scene_path` (string) |
 | 6 | `node_delete` | Delete a node and log the transaction. | `path` (string, req) |
-| 7 | `scene_save` | Atomically save current_scene to .tscn/.scn (preserving UID). | `force` (boolean), `path` (string) |
-| 8 | `scene_load` | Load scene cleanly with isolated resource cache and swap current_scene. | `path` (string, req) |
+| 7 | `scene_save` | Save your edits to .tscn/.scn. Check shared parts that scripts change and other files that setters write into. | `force` (boolean), `live` (boolean), `path` (string) |
+| 8 | `scene_load` | Load scene with fresh resources and swap current_scene. render_valid then misses autoload shaders. | `path` (string, req) |
 | 9 | `snapshot_create` | Create a durable Baku storage-property snapshot in the journal. | `label` (string) |
-| 10 | `snapshot_restore` | Restore a snapshot with isolated resources via SceneTree swap. | `snapshot_id` (string, req) |
+| 10 | `snapshot_restore` | Restore a snapshot with fresh resources (render_valid: see scene_load). | `snapshot_id` (string, req) |
 | 11 | `snapshot_list` | List available snapshots recorded in the durable journal. | _none_ |
-| 12 | `step_frames` | Advance N deterministic frames (requires --mcp-paused/--sim-clock for gating). | `count` (integer, req) |
+| 12 | `step_frames` | Advance N deterministic frames (exact only with --mcp-paused). | `count` (integer, req) |
 | 13 | `capture_frame` | Capture offscreen viewport to PNG + in-memory artifact for visual diff. | `height` (integer), `inline` (boolean), `name` (string), `save_png` (boolean), `step` (integer), `width` (integer) |
 | 14 | `input_inject` | Inject synthetic keyboard, mouse, focus, resize, or gamepad event. | `action` (string), `axis` (integer), `button` (integer), `device` (integer), `guid` (string), `height` (integer), `key` (string), `kind` (string, req), `name` (string), `physical_key` (string), `position` (array), `pressed` (boolean), `value` (number), `width` (integer) |
-| 15 | `errors_tail` | Read recent structured engine errors/warnings from ring buffer. | `clear` (boolean), `max` (integer), `since_seq` (integer) |
+| 15 | `errors_tail` | Read recent engine errors/warnings. | `clear` (boolean), `max` (integer), `since_seq` (integer) |
 | 16 | `scene_lint` | Run structural/3D geometry & UV lint checks on the active scene. | `check_clipping` (boolean), `check_uv` (boolean), `clip_epsilon` (number), `include_hidden` (boolean), `max_findings` (integer), `root_path` (string), `skip_hierarchy` (boolean), `skip_same_instance` (boolean), `uv_stretch_threshold` (number) |
 | 17 | `visual_diff` | Compare two capture artifact IDs or bare PNG names in captures/ with LDR-FLIP. | `heatmap` (string), `overwrite` (boolean), `ppd` (number), `ref` (string, req), `test` (string, req) |
 | 18 | `diag_viewports` | List viewports, update modes, ViewportTexture deps, waste flags, CPU/GPU ms. | _none_ |
 | 19 | `render_pixel_probe` | Sample RGBA pixel/region + 3D Mesh/MultiMesh hits, material, flintwake_source. | `camera_fov` (number), `camera_look_at` (array), `camera_pos` (array), `max_hits` (integer), `radius` (integer), `step` (integer), `viewport` (string), `x` (integer, req), `y` (integer, req) |
 | 20 | `replay_tape` | Record/save/load/play .gdtape inputs and bookmark/rewind Baku snapshots. | `bookmark` (string), `from_step` (integer), `label` (string), `name` (string), `op` (string, req), `overwrite` (boolean) |
-| 21 | `render_inspect` | Switch debug_draw and inspect render_info, GPU/CPU pass timings, environment, and lights. | `debug_draw` (string), `max_passes` (integer), `profile` (boolean), `step` (integer), `viewport` (string) |
+| 21 | `render_inspect` | Switch debug_draw, inspect render_info, GPU/CPU pass timings, environment, lights. | `debug_draw` (string), `max_passes` (integer), `profile` (boolean), `step` (integer), `viewport` (string) |
 | 22 | `orbit_sweep` | Capture multi-angle PNGs + contact sheet + manifest.json (bypasses LRU). | `center` (array), `count` (integer), `dir` (string), `elevations` (array), `fov` (number), `height` (number), `poses` (array), `radius` (number), `settle` (integer), `tile_width` (integer), `viewport` (string) |
 | 23 | `asset_reload` | Hot-reload res:// .glb/.gltf, texture, or .gdshader/.gdshaderinc live. | `lint` (boolean), `paths` (array, req) |
 
@@ -55,7 +55,7 @@ Inspect editable properties (including transform aliases) of a node.
 
 ### `node_set`
 
-Validate and set one or more typed properties on a node.
+Set one or more typed properties on a node.
 
 - `path` (`string`, required): Target node path inside current_scene
 - `set` (`object`, required): Property map; vectors as [x,y,z], colors as [r,g,b,a]/#hex, resources as res://
@@ -77,14 +77,15 @@ Delete a node and log the transaction.
 
 ### `scene_save`
 
-Atomically save current_scene to .tscn/.scn (preserving UID).
+Save your edits to .tscn/.scn. Check shared parts that scripts change and other files that setters write into.
 
-- `force` (`boolean`, optional): Allow overwrite after stepped frames or inherited scene
+- `force` (`boolean`, optional): May overwrite changes or lose edits
+- `live` (`boolean`, optional): Save the running state instead
 - `path` (`string`, optional): Optional res:// or user:// .tscn/.scn path
 
 ### `scene_load`
 
-Load scene cleanly with isolated resource cache and swap current_scene.
+Load scene with fresh resources and swap current_scene. render_valid then misses autoload shaders.
 
 - `path` (`string`, required): Confined res:// or user:// .tscn/.scn path
 
@@ -96,7 +97,7 @@ Create a durable Baku storage-property snapshot in the journal.
 
 ### `snapshot_restore`
 
-Restore a snapshot with isolated resources via SceneTree swap.
+Restore a snapshot with fresh resources (render_valid: see scene_load).
 
 - `snapshot_id` (`string`, required): Opaque snapshot_id from snapshot_create/snapshot_list
 
@@ -108,7 +109,7 @@ List available snapshots recorded in the durable journal.
 
 ### `step_frames`
 
-Advance N deterministic frames (requires --mcp-paused/--sim-clock for gating).
+Advance N deterministic frames (exact only with --mcp-paused).
 
 - `count` (`integer`, required): Process frames to advance (1..600)
 
@@ -144,7 +145,7 @@ Inject synthetic keyboard, mouse, focus, resize, or gamepad event.
 
 ### `errors_tail`
 
-Read recent structured engine errors/warnings from ring buffer.
+Read recent engine errors/warnings.
 
 - `clear` (`boolean`, optional): Clear returned records from ring
 - `max` (`integer`, optional): Max records (default 64)
@@ -207,7 +208,7 @@ Record/save/load/play .gdtape inputs and bookmark/rewind Baku snapshots.
 
 ### `render_inspect`
 
-Switch debug_draw and inspect render_info, GPU/CPU pass timings, environment, and lights.
+Switch debug_draw, inspect render_info, GPU/CPU pass timings, environment, lights.
 
 - `debug_draw` (`string`, optional, enum: `disabled`|`unshaded`|`lighting`|`overdraw`|`wireframe`|`normal_buffer`|`motion_vectors`|`internal_buffer`|`decal_atlas`|`cluster_omni_lights`|`cluster_spot_lights`|`voxel_gi_albedo`|`voxel_gi_lighting`)
 - `max_passes` (`integer`, optional, range `1..128`): Max passes (default 48)

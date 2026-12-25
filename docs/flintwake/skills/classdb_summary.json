@@ -1,7 +1,7 @@
 {
   "build_target": "editor",
   "class_count": 1086,
-  "core_api_hash": "3328341454",
+  "core_api_hash": "232671167",
   "editor_api_hash": "4127424438",
   "engine_build": "4.8.stable.mono.flintwake",
   "key_classes": [
@@ -80,7 +80,7 @@
     {
       "instantiable": false,
       "name": "RenderingServer",
-      "own_methods": 542,
+      "own_methods": 543,
       "own_properties": 1,
       "own_signals": 2,
       "parent": "Object"
@@ -110,9 +110,9 @@
       "parent": "Node"
     }
   ],
-  "mcp_schema_bytes": 10416,
-  "mcp_schema_est_tokens": 2976,
-  "mcp_schema_sha256": "56181780980d93c3a9eedf4ee71c60b4fe23473fe427e0966978199a1f9ea240",
+  "mcp_schema_bytes": 10490,
+  "mcp_schema_est_tokens": 2998,
+  "mcp_schema_sha256": "f475526cef83d4e71b8c116a76c1c882b748d974e5661de3336273bceadd0e6f",
   "mcp_tool_count": 23,
   "node3d_class_count": 124,
   "node_class_count": 289,

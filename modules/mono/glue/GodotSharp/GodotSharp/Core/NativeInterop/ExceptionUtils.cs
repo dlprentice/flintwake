@@ -161,7 +161,8 @@ namespace Godot.NativeInterop
         {
             if (error.Error != godot_variant_call_error_error.GODOT_CALL_ERROR_CALL_OK)
             {
-                using godot_variant callableVariant =
+                // Not disposed: the callable still belongs to the caller, who frees it.
+                godot_variant callableVariant =
                     VariantUtils.CreateFromCallableTakingOwnershipOfDisposableValue(callable);
                 string where = $"callable '{VariantUtils.ConvertToString(callableVariant)}'";
                 string errorText = GetCallErrorMessage(error, where, args);
@@ -190,7 +191,10 @@ namespace Godot.NativeInterop
 
             if (string.IsNullOrEmpty(methodstr))
             {
-                methodstr = StringName.CreateTakingOwnershipOfDisposableValue(method);
+                // Not as a StringName: that would free the name, which belongs to the caller.
+                NativeFuncs.godotsharp_string_name_as_string(out godot_string name, method);
+                using (name)
+                    methodstr = Marshaling.ConvertStringToManaged(name);
             }
 
             return $"function '{methodstr}' in base '{basestr}'";

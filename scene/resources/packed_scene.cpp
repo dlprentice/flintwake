@@ -969,7 +969,7 @@ Error SceneState::_parse_node(Node *p_owner, Node *p_node, int p_parent_idx, Has
 
 		if (E.type == Variant::OBJECT && E.hint == PROPERTY_HINT_NODE_TYPE) {
 			if (value.get_type() == Variant::OBJECT) {
-				if (Node *n = Object::cast_to<Node>(value)) {
+				if (Node *n = Object::cast_to<Node>(value.get_validated_object())) { // The node may be freed by now.
 					value = p_node->get_path_to(n);
 				}
 				use_deferred_node_path_bit = true;
@@ -1002,7 +1002,7 @@ Error SceneState::_parse_node(Node *p_owner, Node *p_node, int p_parent_idx, Has
 					for (int i = 0; i < array.size(); i++) {
 						Variant elem = array[i];
 						if (elem.get_type() == Variant::OBJECT) {
-							if (Node *n = Object::cast_to<Node>(elem)) {
+							if (Node *n = Object::cast_to<Node>(elem.get_validated_object())) {
 								new_array.push_back(p_node->get_path_to(n));
 								continue;
 							}
@@ -1044,13 +1044,13 @@ Error SceneState::_parse_node(Node *p_owner, Node *p_node, int p_parent_idx, Has
 					for (const KeyValue<Variant, Variant> &kv : dict) {
 						Variant new_key = kv.key;
 						if (convert_key && new_key.get_type() == Variant::OBJECT) {
-							if (Node *n = Object::cast_to<Node>(new_key)) {
+							if (Node *n = Object::cast_to<Node>(new_key.get_validated_object())) {
 								new_key = p_node->get_path_to(n);
 							}
 						}
 						Variant new_value = kv.value;
 						if (convert_value && new_value.get_type() == Variant::OBJECT) {
-							if (Node *n = Object::cast_to<Node>(new_value)) {
+							if (Node *n = Object::cast_to<Node>(new_value.get_validated_object())) {
 								new_value = p_node->get_path_to(n);
 							}
 						}

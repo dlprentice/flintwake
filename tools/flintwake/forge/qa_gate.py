@@ -40,6 +40,7 @@ import urllib.parse
 
 from .provenance import BANNED_ASSET_EXTENSIONS, _norm_token, get_tier3_markers, is_banned_asset_path
 from .providers import (
+    _SENSITIVE_KEY_ALT,
     AssetValidationError,
     BudgetConfig,
     BudgetLedger,
@@ -1487,7 +1488,8 @@ _HARDCODED_VRAM_RE = re.compile(
 )
 _PKILL_F_CALL_RE = re.compile(r"(?:^|[\s;(])pkill\s+(?:-[0-9A-Z]+\s+)*-f\b")
 _LITERAL_SECRET_BLOCK_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:sk[-_][A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}|ya29\.[0-9A-Za-z._\-]{20,}|gh[pousr]_[A-Za-z0-9]{20,})(?![A-Za-z0-9_-])|"
+    # Not a snake_case name of short parts such as the bone sk_spine_upper_01_l.
+    r"(?<![A-Za-z0-9_-])(?:sk(?!_[a-z]+(?:_[a-z0-9]{1,8})+(?![A-Za-z0-9_\-]))[-_][A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}|ya29\.[0-9A-Za-z._\-]{20,}|gh[pousr]_[A-Za-z0-9]{20,})(?![A-Za-z0-9_-])|"
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
     r"[\"'][A-Za-z0-9_.-]*(?:xi[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|"
     r"client[_-]?secret|authorization|password|private[_-]?key|secret|credentials)[\"']"
@@ -1498,6 +1500,27 @@ _LITERAL_SECRET_BLOCK_RE = re.compile(
     r"|\[(?:[^\S\r\n]|\r(?!\n)|\r?\n)*[^\s\]])",
     re.IGNORECASE,
 )
+# What looks like a real key wherever it stands, also in documents and in the linter's own files: a random value after a key's name or "Bearer", a known token prefix, a key block.
+_REAL_SECRET_RE = re.compile(
+    rf"(?:(?:{_SENSITIVE_KEY_ALT})[\"']?[^\S\r\n]*[:=][^\S\r\n]*(?:[rRbBuUfF]?[\"'])?|Bearer\s+)([A-Za-z0-9._\-~+/]{{16,}}+=*+)(?![(\[])|"
+    r"(?<![A-Za-z0-9_-])((?:sk[-_]|AIza|ya29\.|gh[pousr]_)[A-Za-z0-9._\-]{16,})|"
+    r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\s+[A-Za-z0-9+/]{40})",
+    re.IGNORECASE,
+)
+# Values with digits that are still no keys: names in code such as oauth2_token or loadKeyV2, and stand-ins in tests.
+_NAME_IN_CODE_RE = re.compile(  # Words, acronyms (the A in getAConfig, HTTP2 before a word), numbers, and a lone letter between separators (read_k_v2, b64_).
+    r"(?:[_.\-/]?(?:[A-Z]?[a-z]{2,}+|[A-Z]+(?![A-Za-z0-9])|[A-Z]+(?=[A-Z][a-z]{2})|[A-Z]{2,}\d{1,4}(?=[A-Z][a-z]{2})|[vV]?\d{1,4}(?!\d)"
+    r"|(?<![A-Za-z0-9])[A-Za-z]\d{0,4}(?![A-Za-z0-9])))+")
+_STAND_IN_RE = re.compile(r"fake|test|example|placeholder|dummy|sample|not.a.real|never.leak|your|redacted|1234567890|abcdefgh|(.)\1{4}", re.IGNORECASE)
+
+
+def _has_real_secret(text: str) -> bool:
+    return any(
+        m[3] or (re.search(r"\d", m[1] or m[2]) and not _NAME_IN_CODE_RE.fullmatch((m[1] or m[2]).rstrip(".")) and not _STAND_IN_RE.search(m[1] or m[2]))
+        for m in _REAL_SECRET_RE.finditer(text)
+    )
+
+
 _SECRET_CLI_LEAK_RE = re.compile(
     r"(?:^|[\s;])(?:print|logging\.\w+|logger\.\w+|echo)\s*\(?[^\n]*(?:elevenlabs_key|api_key|xi-api-key)|"
     r"subprocess\.\w+\([^\n]*[\"']--?xi-api-key[\"']|"
@@ -1694,6 +1717,9 @@ class SemanticDiffLinter:
                             "Unredacted literal credential or sensitive token pattern found across diff hunk.",
                         )
                     )
+
+            if _has_real_secret("\n".join(added)) and not any(f.rule_id == "secret_hygiene_violation" and f.file_path == norm_path for f in findings):
+                findings.append(DiffLintFinding("secret_hygiene_violation", "error", norm_path, "[REDACTED secret value]", "A value that looks like a real key or token."))
 
             for line in added:
                 low = line.lower()
@@ -1911,7 +1937,9 @@ class VisualQARouter:
     ) -> None:
         if mode not in ("offline", "shadow", "advisory"):
             raise ValueError(f"Unsupported VisualQARouter mode: {mode!r}")
-        self.mode = "offline" if is_offline_env() else mode
+        # Disabling network access must never waive a requested review.
+        self.mode = mode
+        self._offline_at_creation = is_offline_env()
         self.decision_adapter = decision_adapter
         self.review_queue_dir = review_queue_dir
         self.accept_max_risk = accept_max_risk
@@ -2192,6 +2220,8 @@ class VisualQARouter:
                 "scores": scores,
                 "max_risk": max_risk,
             }
+        elif self.mode in ("shadow", "advisory") and (self._offline_at_creation or is_offline_env()):
+            advisory_error = "offline"
         elif self.mode in ("shadow", "advisory") and self.decision_adapter is not None and not vetoes and not incomplete:
             images = [evidence.capture_path] if evidence.capture_path and evidence.capture_path.is_file() else []
             try:

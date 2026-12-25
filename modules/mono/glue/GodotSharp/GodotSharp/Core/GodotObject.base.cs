@@ -21,6 +21,14 @@ namespace Godot
         internal IntPtr NativePtr;
         private bool _memoryOwn;
 
+        // Only for RefCounted. The engine finds this object through it. The value never changes, and only this object frees the handle.
+        private IntPtr _ownGCHandle;
+
+        internal bool IsRefCounted => _memoryOwn;
+
+        internal IntPtr AllocOwnGCHandle()
+            => _ownGCHandle = GCHandle.ToIntPtr(CustomGCHandle.AllocWeak(this));
+
         private WeakReference<GodotObject>? _weakReferenceToSelf;
 
         /// <summary>
@@ -57,7 +65,7 @@ namespace Godot
                 Debug.Assert(nativeCtor != null);
 
                 // Need postinitialization.
-                NativePtr = nativeCtor(godot_bool.True);
+                NativePtr = NativeFuncs.godotsharp_internal_construct((IntPtr)nativeCtor);
 
                 InteropUtils.TieManagedToUnmanaged(this, NativePtr,
                     nativeName, refCounted, GetType(), cachedType);
@@ -65,7 +73,7 @@ namespace Godot
             else
             {
                 InteropUtils.TieManagedToUnmanagedWithPreSetup(this, NativePtr,
-                    GetType(), cachedType);
+                    refCounted, GetType(), cachedType);
             }
 
             _weakReferenceToSelf = DisposablesTracker.RegisterGodotObject(this);
@@ -96,6 +104,21 @@ namespace Godot
             return instance.NativePtr;
         }
 
+        /// <summary>
+        /// Called when creating a script instance failed. Field initializers run before the base
+        /// constructor ties this object to its native instance. If one throws, the native side never
+        /// learns about this object, so its finalizer would later use a native pointer that may be freed.
+        /// </summary>
+        internal void AbandonIfNeverTied()
+        {
+            // Already tied and registered: the native script instance disposes this object.
+            if (_weakReferenceToSelf != null)
+                return;
+
+            NativePtr = IntPtr.Zero;
+            GC.SuppressFinalize(this);
+        }
+
         ~GodotObject()
         {
             Dispose(false);
@@ -119,28 +142,29 @@ namespace Godot
                 return;
 
             IntPtr nativePtr = Interlocked.Exchange(ref NativePtr, IntPtr.Zero);
+            bool engineLetGo = nativePtr == IntPtr.Zero;
             if (nativePtr != IntPtr.Zero && DisposablesTracker.TryEnterDisposal())
             {
                 try
                 {
-                    IntPtr gcHandleToFree = NativeFuncs.godotsharp_internal_object_get_associated_gchandle(nativePtr);
-
-                    if (gcHandleToFree != IntPtr.Zero)
-                    {
-                        object? target = GCHandle.FromIntPtr(gcHandleToFree).Target;
-                        // The GC handle may have been replaced in another thread. Release it only if
-                        // it's associated to this managed instance, or if the target is no longer alive.
-                        if (target != this && target != null)
-                            gcHandleToFree = IntPtr.Zero;
-                    }
-
                     if (_memoryOwn)
                     {
-                        NativeFuncs.godotsharp_internal_refcounted_disposed(nativePtr, gcHandleToFree,
-                            (!disposing).ToGodotBool());
+                        engineLetGo = NativeFuncs.godotsharp_internal_refcounted_disposed(nativePtr, _ownGCHandle,
+                            (!disposing).ToGodotBool()).ToBool();
                     }
                     else
                     {
+                        IntPtr gcHandleToFree = NativeFuncs.godotsharp_internal_object_get_associated_gchandle(nativePtr);
+
+                        if (gcHandleToFree != IntPtr.Zero)
+                        {
+                            object? target = GCHandle.FromIntPtr(gcHandleToFree).Target;
+                            // The GC handle may have been replaced in another thread. Release it only if
+                            // it's associated to this managed instance, or if the target is no longer alive.
+                            if (target != this && target != null)
+                                gcHandleToFree = IntPtr.Zero;
+                        }
+
                         NativeFuncs.godotsharp_internal_object_disposed(nativePtr, gcHandleToFree);
                     }
                 }
@@ -149,6 +173,10 @@ namespace Godot
                     DisposablesTracker.ExitDisposal();
                 }
             }
+
+            // While quitting, the engine may refuse the call above and keep the handle.
+            if (engineLetGo && _ownGCHandle != IntPtr.Zero)
+                GCHandle.FromIntPtr(_ownGCHandle).Free();
 
             var weakRef = Interlocked.Exchange(ref _weakReferenceToSelf, null);
             if (weakRef != null)
@@ -164,6 +192,7 @@ namespace Godot
         public override string ToString()
         {
             NativeFuncs.godotsharp_object_to_string(GetPtr(this), out godot_string str);
+            GC.KeepAlive(this);
             using (str)
                 return Marshaling.ConvertStringToManaged(str);
         }

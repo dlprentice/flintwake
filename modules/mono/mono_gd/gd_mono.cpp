@@ -48,10 +48,14 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/error/error_pipe.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/os/os.h"
 #include "core/os/thread.h"
+
+#include <cstdio>
+#include <cstdlib>
 
 #ifdef UNIX_ENABLED
 #include <dlfcn.h>
@@ -650,6 +654,22 @@ static bool _on_core_api_assembly_loaded() {
 	return true;
 }
 
+#ifndef TOOLS_ENABLED
+// An exported C# game can't go on without .NET: it would crash a moment later, at a place that says nothing about the cause.
+[[noreturn]] static void _end_without_dotnet(const String &p_error) {
+	ERR_PRINT(p_error);
+	ErrorPipe::emit_run_summary(EXIT_FAILURE, false);
+	ErrorPipe::shutdown();
+	fflush(nullptr);
+	std::_Exit(EXIT_FAILURE);
+}
+
+[[noreturn]] static void _end_with_damaged_dotnet(const String &p_error) {
+	OS::get_singleton()->alert(RTR("The .NET files of this game are damaged or incomplete. Please install it again."), RTR("Failed to load .NET runtime"));
+	_end_without_dotnet(p_error);
+}
+#endif
+
 void GDMono::initialize() {
 	print_verbose(".NET: Initializing module...");
 
@@ -661,17 +681,24 @@ void GDMono::initialize() {
 	// Check that the .NET assemblies directory exists before trying to use it.
 	if (!DirAccess::exists(GodotSharpDirs::get_api_assemblies_dir())) {
 		OS::get_singleton()->alert(vformat(RTR("Unable to find the .NET assemblies directory.\nMake sure the '%s' directory exists and contains the .NET assemblies."), GodotSharpDirs::get_api_assemblies_dir()), RTR(".NET assemblies not found"));
+#ifdef TOOLS_ENABLED
 		ERR_FAIL_MSG(".NET: Assemblies not found");
+#else
+		_end_without_dotnet(".NET: Assemblies not found");
+#endif
 	}
 #endif
 
 	if (load_hostfxr(hostfxr_dll_handle)) {
 #ifdef TOOLS_ENABLED
 		godot_plugins_initialize = initialize_hostfxr_and_godot_plugins(runtime_initialized, &run_dotnet_tests_fn);
+		ERR_FAIL_NULL(godot_plugins_initialize);
 #else
 		godot_plugins_initialize = initialize_hostfxr_and_godot_plugins(runtime_initialized);
+		if (!godot_plugins_initialize) {
+			_end_with_damaged_dotnet(".NET: Failed to initialize .NET for the game assembly");
+		}
 #endif
-		ERR_FAIL_NULL(godot_plugins_initialize);
 	} else {
 #if !defined(TOOLS_ENABLED)
 		if (load_coreclr(coreclr_dll_handle)) {
@@ -685,7 +712,7 @@ void GDMono::initialize() {
 		}
 
 		if (godot_plugins_initialize == nullptr) {
-			ERR_FAIL_MSG(".NET: Failed to load hostfxr");
+			_end_with_damaged_dotnet(".NET: Failed to load hostfxr");
 		}
 #else
 
@@ -719,7 +746,9 @@ void GDMono::initialize() {
 #else
 	bool init_ok = godot_plugins_initialize(godot_dll_handle, &managed_callbacks,
 			interop_funcs, interop_funcs_size);
-	ERR_FAIL_COND_MSG(!init_ok, ".NET: GodotPlugins initialization failed");
+	if (!init_ok) {
+		_end_with_damaged_dotnet(".NET: GodotPlugins initialization failed");
+	}
 #endif
 
 	GDMonoCache::update_godot_api_cache(managed_callbacks);

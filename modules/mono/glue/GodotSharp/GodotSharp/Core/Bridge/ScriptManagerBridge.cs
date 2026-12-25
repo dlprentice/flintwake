@@ -89,7 +89,7 @@ namespace Godot.Bridge
 
         [UnmanagedCallersOnly]
         internal static unsafe IntPtr CreateManagedForGodotObjectBinding(godot_string_name* nativeTypeName,
-            IntPtr godotObject)
+            IntPtr godotObject, IntPtr* outKeepAliveGCHandlePtr)
         {
             try
             {
@@ -99,7 +99,12 @@ namespace Godot.Bridge
 
                 var instance = Constructors.Invoke(nativeTypeNameStr, godotObject);
 
-                return GCHandle.ToIntPtr(CustomGCHandle.AllocStrong(instance));
+                var strongGCHandle = GCHandle.ToIntPtr(CustomGCHandle.AllocStrong(instance));
+                if (!instance.IsRefCounted)
+                    return strongGCHandle;
+
+                *outKeepAliveGCHandlePtr = strongGCHandle;
+                return instance.AllocOwnGCHandle();
             }
             catch (Exception e)
             {
@@ -114,6 +119,8 @@ namespace Godot.Bridge
             godot_variant** args, int argCount)
         {
             // TODO: Optimize with source generators and delegate pointers.
+
+            GodotObject? obj = null;
 
             try
             {
@@ -142,7 +149,7 @@ namespace Godot.Bridge
                     }
                 }
 
-                var obj = (GodotObject)RuntimeHelpers.GetUninitializedObject(scriptType);
+                obj = (GodotObject)RuntimeHelpers.GetUninitializedObject(scriptType);
 
                 var parameters = ctor.GetParameters();
                 int paramCount = parameters.Length;
@@ -164,6 +171,7 @@ namespace Godot.Bridge
             }
             catch (Exception e)
             {
+                obj?.AbandonIfNeverTied();
                 ExceptionUtils.LogException(e);
                 return godot_bool.False;
             }
@@ -509,17 +517,39 @@ namespace Godot.Bridge
             GetOrCreateScriptBridgeForType(scriptType, outScript);
         }
 
+        /// <summary>
+        /// Call it while holding the upgradeable read lock of the bimap. If another thread is deleting the script,
+        /// it's as good as gone. Its memory stays valid until we unlock, because its destructor waits in RemoveScriptBridge.
+        /// </summary>
+        private static unsafe bool TryUseExistingScript(Type scriptType, godot_ref* outScript)
+        {
+            if (!_scriptTypeBiMap.TryGetScriptPtr(scriptType, out IntPtr scriptPtr))
+                return false;
+
+            NativeFuncs.godotsharp_ref_new_from_ref_counted_ptr(out *outScript, scriptPtr);
+            if (!outScript->IsNull)
+                return true;
+
+            _scriptTypeBiMap.ReadWriteLock.EnterWriteLock();
+            try
+            {
+                _scriptTypeBiMap.Remove(scriptPtr);
+            }
+            finally
+            {
+                _scriptTypeBiMap.ReadWriteLock.ExitWriteLock();
+            }
+
+            return false;
+        }
+
         private static unsafe void GetOrCreateScriptBridgeForType(Type scriptType, godot_ref* outScript)
         {
             _scriptTypeBiMap.ReadWriteLock.EnterUpgradeableReadLock();
             try
             {
-                if (_scriptTypeBiMap.TryGetScriptPtr(scriptType, out IntPtr scriptPtr))
-                {
-                    // Use existing
-                    NativeFuncs.godotsharp_ref_new_from_ref_counted_ptr(out *outScript, scriptPtr);
+                if (TryUseExistingScript(scriptType, outScript))
                     return;
-                }
 
                 // This path is slower, but it's only executed for the first instantiation of the type
                 CreateScriptBridgeForType(scriptType, outScript);
@@ -540,10 +570,8 @@ namespace Godot.Bridge
                 _scriptTypeBiMap.ReadWriteLock.EnterUpgradeableReadLock();
                 try
                 {
-                    if (_scriptTypeBiMap.TryGetScriptPtr(scriptType, out IntPtr scriptPtr))
+                    if (TryUseExistingScript(scriptType, outScript))
                     {
-                        // Use existing
-                        NativeFuncs.godotsharp_ref_new_from_ref_counted_ptr(out *outScript, scriptPtr);
                         scriptPath = null;
                         return false;
                     }
@@ -944,7 +972,7 @@ namespace Godot.Bridge
 
                 // RPC functions
 
-                Collections.Dictionary rpcFunctions = new();
+                using var rpcFunctions = new Collections.Dictionary();
 
                 Type? top = scriptType;
 
@@ -1190,11 +1218,12 @@ namespace Godot.Bridge
                 int length = properties.Count;
 
                 // There's no recursion here, so it's ok to go with a big enough number for most cases
-                // StackMaxSize = StackMaxLength * sizeof(godotsharp_property_info)
+                // StackMaxSize = StackMaxLength * (sizeof(godotsharp_property_info) + sizeof(godot_string_name))
                 const int StackMaxLength = 32;
                 bool useStack = length < StackMaxLength;
 
                 godotsharp_property_info* interopProperties;
+                godot_string_name* classNames;
 
                 if (useStack)
                 {
@@ -1202,18 +1231,31 @@ namespace Godot.Bridge
                     // "In the case of pointer types, you can use a stackalloc expression only in a local variable declaration to initialize the variable."
                     var aux = stackalloc godotsharp_property_info[StackMaxLength];
                     interopProperties = aux;
+                    var names = stackalloc godot_string_name[StackMaxLength];
+                    classNames = names;
                 }
                 else
                 {
                     interopProperties = ((godotsharp_property_info*)NativeMemory.Alloc(
-                        (nuint)length, (nuint)sizeof(godotsharp_property_info)))!;
+                        (nuint)length, (nuint)(sizeof(godotsharp_property_info) + sizeof(godot_string_name))))!;
+                    classNames = (godot_string_name*)(interopProperties + length);
                 }
 
+                int initialized = 0;
                 try
                 {
                     for (int i = 0; i < length; i++)
                     {
                         var property = properties[i];
+
+                        // The ABI expects a pointer or null. Borrow the handle in stable
+                        // storage, never the address of a field in a movable StringName.
+                        godot_string_name* className = null;
+                        if (property.ClassName is not null)
+                        {
+                            classNames[i] = (godot_string_name)property.ClassName.NativeValue;
+                            className = &classNames[i];
+                        }
 
                         godotsharp_property_info interopProperty = new()
                         {
@@ -1222,13 +1264,12 @@ namespace Godot.Bridge
                             Hint = (int)property.Hint,
                             HintString = Marshaling.ConvertStringToNative(property.HintString),
                             Usage = (int)property.Usage,
-                            ClassName = property.ClassName is not null
-                                ? property.ClassName.NativeValue.DangerousSelfRef.GetUnsafeAddress() // Not owned
-                                : null,
+                            ClassName = className, // Not owned
                             Exported = property.Exported.ToGodotBool(),
                         };
 
                         interopProperties[i] = interopProperty;
+                        initialized++;
                     }
 
                     using godot_string currentClassName =
@@ -1237,12 +1278,12 @@ namespace Godot.Bridge
                     addPropInfoFunc(scriptPtr, &currentClassName, interopProperties, length);
 
                     // We're borrowing the native value of the StringName entries.
-                    // The dictionary needs to be kept alive until `addPropInfoFunc` returns.
+                    // The list needs to be kept alive until `addPropInfoFunc` returns.
                     GC.KeepAlive(properties);
                 }
                 finally
                 {
-                    for (int i = 0; i < length; i++)
+                    for (int i = 0; i < initialized; i++)
                         interopProperties[i].Dispose();
 
                     if (!useStack)
@@ -1457,35 +1498,36 @@ namespace Godot.Bridge
         }
 
         [UnmanagedCallersOnly]
-        internal static unsafe godot_bool SwapGCHandleForType(IntPtr oldGCHandlePtr, IntPtr* outNewGCHandlePtr,
-            godot_bool createWeak)
+        internal static unsafe godot_bool AllocStrongGCHandle(IntPtr gcHandlePtr, IntPtr* outStrongGCHandlePtr)
         {
             try
             {
-                var oldGCHandle = GCHandle.FromIntPtr(oldGCHandlePtr);
-
-                object? target = oldGCHandle.Target;
-
+                object? target = GCHandle.FromIntPtr(gcHandlePtr).Target;
                 if (target == null)
-                {
-                    CustomGCHandle.Free(oldGCHandle);
-                    *outNewGCHandlePtr = IntPtr.Zero;
                     return godot_bool.False; // Called after the managed side was collected, so nothing to do here
-                }
 
-                // Release the current weak handle and replace it with a strong handle.
-                var newGCHandle = createWeak.ToBool()
-                    ? CustomGCHandle.AllocWeak(target)
-                    : CustomGCHandle.AllocStrong(target);
-
-                CustomGCHandle.Free(oldGCHandle);
-                *outNewGCHandlePtr = GCHandle.ToIntPtr(newGCHandle);
+                *outStrongGCHandlePtr = GCHandle.ToIntPtr(CustomGCHandle.AllocStrong(target));
                 return godot_bool.True;
             }
             catch (Exception e)
             {
                 ExceptionUtils.LogException(e);
-                *outNewGCHandlePtr = IntPtr.Zero;
+                return godot_bool.False;
+            }
+        }
+
+        // False if the instance was collected or disposed.
+        [UnmanagedCallersOnly]
+        internal static godot_bool IsManagedInstanceOf(IntPtr gcHandlePtr, IntPtr godotObject)
+        {
+            try
+            {
+                return (GCHandle.FromIntPtr(gcHandlePtr).Target is GodotObject instance
+                    && instance.NativePtr == godotObject).ToGodotBool();
+            }
+            catch (Exception e)
+            {
+                ExceptionUtils.LogException(e);
                 return godot_bool.False;
             }
         }

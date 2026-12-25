@@ -1414,12 +1414,13 @@ Error ResourceFormatLoaderBinary::rename_dependencies(const String &p_path, cons
 	}
 	f.unref();
 
-	bool all_ok = fw->get_error() == OK;
-
 	fw->seek(md_ofs);
 	fw->store_64(importmd_ofs + size_diff);
 
+	bool all_ok = fw->finish_writing() == OK;
+
 	if (!all_ok) {
+		DirAccess::remove_absolute(p_path + ".depren"); // Later it could be taken for a complete one.
 		return ERR_CANT_CREATE;
 	}
 
@@ -2323,7 +2324,7 @@ Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Re
 
 	f->store_buffer((const uint8_t *)"RSRC", 4); //magic at end
 
-	if (f->get_error() != OK && f->get_error() != ERR_FILE_EOF) {
+	if (f->finish_writing() != OK) {
 		return ERR_CANT_CREATE;
 	}
 
@@ -2429,9 +2430,10 @@ Error ResourceFormatSaverBinaryInstance::set_uid(const String &p_path, ResourceU
 
 	f.unref();
 
-	bool all_ok = fw->get_error() == OK;
+	bool all_ok = fw->finish_writing() == OK;
 
 	if (!all_ok) {
+		DirAccess::remove_absolute(p_path + ".uidren"); // Later it could be taken for a complete one.
 		return ERR_CANT_CREATE;
 	}
 

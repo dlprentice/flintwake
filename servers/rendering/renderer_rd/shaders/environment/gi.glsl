@@ -401,10 +401,8 @@ void sdfgi_process(vec3 vertex, vec3 normal, vec3 reflection, float roughness, o
 			float softness = 0.2 + min(1.0, roughness * 5.0) * 4.0; //approximation to roughness so it does not seem like a hard fade
 			uint i = 0;
 			bool found = false;
-			while (true) {
-				if (length(ray_pos) >= max_distance || light_accum.a > 0.99) {
-					break;
-				}
+			// A position that isn't a number never reaches the end, and a loop without end takes the graphics card down.
+			for (uint steps = 0; steps < 4096 && length(ray_pos) < max_distance && light_accum.a <= 0.99; steps++) {
 				if (!found && i >= cascade && length(ray_pos) < radius_sizes[i]) {
 					uint next_i = min(i + 1, sdfgi.max_cascades - 1);
 					cascade = max(i, cascade); //never go down

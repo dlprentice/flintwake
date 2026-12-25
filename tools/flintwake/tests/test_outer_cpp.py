@@ -3,7 +3,7 @@
 
 Proves on real RTX 4060 with `--gpu-validation=sync` (`DISPLAY`/`WAYLAND_DISPLAY` unset,
 holding `/var/tmp/godot-gpu.lock`, `0` sync hazards, `0` unexpected errors):
-  1. ClassDB hash preservation (`CORE=3328341454`, `EDITOR=4127424438`), `23/23` MCP tools,
+  1. ClassDB hash preservation, `23/23` MCP tools,
      `<= 3,000` schema tokens, and `template_release` zero-bridge isolation (if built).
   2. Built-in `--isolated-xdg <dir>` CLI flag (fail-closed validation, spaces/relative paths,
      `--` sentinel, zero writes to real `~/.cache/godot` or `~/.config/godot`).
@@ -18,7 +18,6 @@ holding `/var/tmp/godot-gpu.lock`, `0` sync hazards, `0` unexpected errors):
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -30,6 +29,10 @@ import subprocess
 import sys
 import time
 import zlib
+
+import verification_build
+from gpu_queue import exclusive_card
+from test_api_compatibility import EXPECTED_CORE_HASH, EXPECTED_EDITOR_HASH
 
 from phase1b_verify import (
     FlintwakeMcpClient,
@@ -48,8 +51,6 @@ from phase2c_verify import (
 )
 
 QA_DIR = pathlib.Path("/var/tmp/flintwake-qa/outer-loop-cpp")
-EXPECTED_CORE_HASH = "3328341454"
-EXPECTED_EDITOR_HASH = "4127424438"
 
 
 def write_solid_png(path: pathlib.Path, width: int, height: int, rgba: tuple[int, int, int, int]) -> None:
@@ -191,13 +192,12 @@ def check_schema_and_hashes(editor: pathlib.Path) -> None:
 
 
 def check_template_release_isolation(allow_skip: bool = False) -> None:
-    rel_bins = sorted((ROOT / "bin").glob("godot.linuxbsd.template_release.x86_64.llvm.mono"))
-    if not rel_bins:
+    rel, prof = verification_build.templates(ROOT)
+    if not rel:
         if allow_skip:
             print("[SKIP] template_release binary not built yet (--allow-skip)")
             return
         raise AssertionError("template_release binary missing (build ./tools/flintwake/build.sh template_release or pass --allow-skip)")
-    rel = rel_bins[0]
     # Freshness check: editor, template_release, and profile must be newer than modified C++ sources.
     common_srcs = (
         "core/templates/safe_list.h",
@@ -222,12 +222,10 @@ def check_template_release_isolation(allow_skip: bool = False) -> None:
         assert ed_mtime >= ab_src.stat().st_mtime, f"stale editor binary older than {ab_src.relative_to(ROOT)}"
     for gltf_src in (ROOT / "modules" / "gltf").rglob("*.[ch]*"):
         assert ed_mtime >= gltf_src.stat().st_mtime, f"stale editor binary older than {gltf_src.relative_to(ROOT)}"
-    prof_bins = sorted((ROOT / "bin").glob("godot.linuxbsd.template_release.x86_64.llvm.profile.mono"))
-    if not prof_bins:
+    if not prof:
         if not allow_skip:
             raise AssertionError("template_release_profile binary missing (build ./tools/flintwake/build.sh template_release_profile or pass --allow-skip)")
     else:
-        prof = prof_bins[0]
         prof_mtime = prof.stat().st_mtime
         for ab_src in (ROOT / "modules" / "agent_bridge").glob("*.[ch]*"):
             assert prof_mtime >= ab_src.stat().st_mtime, f"stale template_release_profile binary older than {ab_src.relative_to(ROOT)}"
@@ -285,7 +283,7 @@ def check_isolated_xdg_cli_and_live(editor: pathlib.Path) -> None:
         ["--isolated-xdg", str(QA_DIR / "dup_a"), "--isolated-xdg", str(QA_DIR / "dup_b"), "--help"],
     ):
         r = subprocess.run([str(editor), *bad_args], env=env, text=True, capture_output=True, check=False, timeout=15)
-        assert r.returncode != 0, f"expected failure for {bad_args}, got rc=0"
+        assert r.returncode == 1 and "--isolated-xdg" in r.stdout + r.stderr, f"{bad_args} must be refused, not end with {r.returncode}: {r.stdout}{r.stderr}"
 
     # Relative path & spaces
     rel_base = QA_DIR / "xdg_rel_cwd"
@@ -490,7 +488,7 @@ def setup_scene_project(proj: pathlib.Path) -> None:
         "@export var same_tex_id: bool = false\n"
         "@export var btn_hover_w: int = 0\n"
         "@export var btn_hover_h: int = 0\n"
-        "@export var btn_hover_swapped: bool = false\n"
+        "@export var same_hover_id: bool = false\n"
         "@export var glb_aabb_x: float = 0.0\n"
         "var tex_btn: TextureButton = null\n"
         "var alpha_spr: Sprite2D = null\n"
@@ -509,7 +507,7 @@ def setup_scene_project(proj: pathlib.Path) -> None:
         "    if tex_btn != null and tex_btn.texture_hover != null:\n"
         "        btn_hover_w = tex_btn.texture_hover.get_width()\n"
         "        btn_hover_h = tex_btn.texture_hover.get_height()\n"
-        "        btn_hover_swapped = (tex_btn.texture_hover.get_instance_id() != initial_hover_id)\n"
+        "        same_hover_id = (tex_btn.texture_hover.get_instance_id() == initial_hover_id)\n"
         "    var tb := get_node_or_null(\"/root/Root/AuthoredGlb/TestBox\") as MeshInstance3D\n"
         "    if tb != null and tb.mesh != null:\n"
         "        glb_aabb_x = tb.mesh.get_aabb().size.x\n"
@@ -1163,7 +1161,8 @@ def run_mcp_tests(editor: pathlib.Path) -> None:
 
         # 0. Valid subdir .gltf referencing sibling .bin + .png (proves single get_base_dir() fix)
         sub_gltf_res = call_ok(client, "asset_reload", {"paths": ["res://sub/ext_prop.gltf"]})
-        assert sub_gltf_res["reloaded"] == ["res://sub/ext_prop.gltf"] and sub_gltf_res["failed"] == [] and sub_gltf_res["render_valid"] is True, sub_gltf_res
+        # Accepted, but no node uses it, so it is not called reloaded.
+        assert [x["path"] for x in sub_gltf_res["unused"]] == ["res://sub/ext_prop.gltf"] and sub_gltf_res["reloaded"] == [] and sub_gltf_res["failed"] == [] and sub_gltf_res["render_valid"] is True, sub_gltf_res
 
         # 1. Hot-reload .gdshader (red -> bright green)
         prev_id = after_sweep_cap["artifact_id"]
@@ -1246,6 +1245,8 @@ def run_mcp_tests(editor: pathlib.Path) -> None:
 
         # 4b. Hot-reload resized imported CompressedTexture2D (96x48 vivid yellow; proves path_cache bug fixed!)
         pre_ctex = call_ok(client, "capture_frame", {"step": 1, "save_png": False})
+        hover = call_ok(client, "node_inspect", {"path": "/root/Root/OpaqueProbe", "include_defaults": True})["properties"]
+        assert hover["same_hover_id"] is True and (hover["btn_hover_w"], hover["btn_hover_h"]) == (64, 64), hover
         write_solid_png(proj / "ctex_test.png", 96, 48, (250, 240, 20, 255))
         ctex_res = call_ok(client, "asset_reload", {"paths": ["res://ctex_test.png"]})
         assert ctex_res["reloaded"] == ["res://ctex_test.png"] and ctex_res["failed"] == [] and ctex_res["render_valid"] is True, ctex_res
@@ -1255,10 +1256,12 @@ def run_mcp_tests(editor: pathlib.Path) -> None:
         assert ctex_diff["mean_flip"] > 0.03, f"ctex resize reload did not change pixels: {ctex_diff}"
 
         # 4c. Transparent -> opaque ImageTexture reload must invalidate alpha_cache synchronously before emit_changed(),
-        # keep the same ImageTexture instance ID, AND verify AlphaBtn.texture_hover swapped to 96x48 ctex_test.png!
+        # and keep the same ImageTexture instance ID. The imported texture must also change in place
+        # so that controls, materials and other holders of the original reference all see the update.
         probe_before = call_ok(client, "node_inspect", {"path": "/root/Root/OpaqueProbe", "include_defaults": True})
         assert probe_before["properties"]["initial_opaque"] is False and probe_before["properties"]["live_opaque"] is False and probe_before["properties"]["cb_fired"] is False, probe_before
-        assert probe_before["properties"]["btn_hover_swapped"] is True and probe_before["properties"]["btn_hover_w"] == 96 and probe_before["properties"]["btn_hover_h"] == 48, f"AlphaBtn.texture_hover did not ref-swap to 96x48: {probe_before}"
+        hover = probe_before["properties"]
+        assert hover["same_hover_id"] is True and (hover["btn_hover_w"], hover["btn_hover_h"]) == (96, 48), hover
         assert abs(float(probe_before["properties"]["glb_aabb_x"]) - 1.0) < 1e-3, probe_before
         write_solid_png(proj / "alpha_swap.png", 16, 16, (255, 0, 128, 255))
         alpha_res = call_ok(client, "asset_reload", {"paths": ["res://alpha_swap.png"]})
@@ -1321,7 +1324,7 @@ def run_mcp_tests(editor: pathlib.Path) -> None:
     print("[PASS] Vulkan --gpu-validation=sync: 0 sync hazards, 0 unexpected errors")
 
 
-def bench_warm_asset_reload(editor: pathlib.Path) -> None:
+def bench_warm_asset_reload(editor: pathlib.Path, timed: bool) -> None:
     """Measure real warm RTX 4060 asset_reload latency without VK_LAYER_KHRONOS_validation overhead (<200 ms gate)."""
     work = QA_DIR / "bench_work"
     if work.exists():
@@ -1404,10 +1407,8 @@ def bench_warm_asset_reload(editor: pathlib.Path) -> None:
             f".png={tex_res['elapsed_ms']:.1f}ms, "
             f".glb={glb_res['elapsed_ms']:.1f}ms"
         )
-        assert sh_warm["elapsed_ms"] < 200.0, f"warm .gdshader reload >= 200ms: {sh_warm['elapsed_ms']:.1f}ms"
-        assert inc_warm["elapsed_ms"] < 200.0, f"warm .gdshaderinc reload >= 200ms: {inc_warm['elapsed_ms']:.1f}ms"
-        assert tex_res["elapsed_ms"] < 200.0, f"warm .png reload >= 200ms: {tex_res['elapsed_ms']:.1f}ms"
-        assert glb_res["elapsed_ms"] < 200.0, f"warm .glb reload >= 200ms: {glb_res['elapsed_ms']:.1f}ms"
+        for name, res in (("warm .gdshader", sh_warm), ("warm .gdshaderinc", inc_warm), (".png", tex_res), (".glb", glb_res)):
+            assert not timed or res["elapsed_ms"] < 200.0, f"{name} reload >= 200ms: {res['elapsed_ms']:.1f}ms"
     finally:
         if client is not None:
             client.close()
@@ -1769,15 +1770,12 @@ def main() -> int:
     check_schema_and_hashes(editor)
     check_template_release_isolation(allow_skip=allow_skip)
 
-    with open(GPU_LOCK, "w") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            check_isolated_xdg_cli_and_live(editor)
-            run_mcp_tests(editor)
-            check_dogfood_regressions(editor)
-            bench_warm_asset_reload(editor)
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    with exclusive_card(GPU_LOCK):
+        check_isolated_xdg_cli_and_live(editor)
+        run_mcp_tests(editor)
+        check_dogfood_regressions(editor)
+    with exclusive_card(GPU_LOCK, alone=True) as timed:
+        bench_warm_asset_reload(editor, timed)
 
     print("OUTER_CPP_ALL_PASS")
     return 0

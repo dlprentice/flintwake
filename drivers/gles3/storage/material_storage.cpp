@@ -2296,7 +2296,9 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 		new_mode = RSE::SHADER_TEXTURE_BLIT;
 	} else {
 		new_mode = RSE::SHADER_MAX;
-		ERR_PRINT("shader type " + mode_string + " not supported in OpenGL renderer");
+		if (!p_code.is_empty()) {
+			ERR_PRINT("shader type " + mode_string + " not supported in OpenGL renderer");
+		}
 	}
 
 	if (new_mode != shader->mode) {
@@ -2518,6 +2520,8 @@ void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 	shader->owners.insert(material);
 
 	if (shader->mode == RSE::SHADER_MAX) {
+		// The old data is gone, so whatever draws this material must look again.
+		material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
 		return;
 	}
 

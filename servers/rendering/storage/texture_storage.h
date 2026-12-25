@@ -171,6 +171,7 @@ public:
 	virtual void render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) = 0;
 	virtual bool render_target_is_using_hdr(RID p_render_target) const = 0;
 	virtual void render_target_set_raw_display_bypass(RID p_render_target, bool p_enabled) {}
+	virtual void render_target_set_color_8bit(RID p_render_target, bool p_enabled) {}
 	virtual void render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) = 0;
 	virtual bool render_target_is_using_debanding(RID p_render_target) const = 0;
 

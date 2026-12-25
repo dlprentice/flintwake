@@ -40,6 +40,7 @@
 #include "core/object/class_db.h"
 #include "core/object/script_language.h"
 #include "core/os/os.h"
+#include "core/os/shutdown_progress.h"
 
 GDExtensionManager::LoadStatus GDExtensionManager::_load_extension_internal(const Ref<GDExtension> &p_extension, bool p_first_load) {
 	if (level >= 0) { // Already initialized up to some level.
@@ -292,6 +293,7 @@ void GDExtensionManager::deinitialize_extensions(GDExtension::InitializationLeve
 	ERR_FAIL_COND(int32_t(p_level) != level);
 	for (KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
 		E.value->deinitialize_library(p_level);
+		ShutdownProgress::advance();
 	}
 	level = int32_t(p_level) - 1;
 }

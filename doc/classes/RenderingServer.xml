@@ -3669,6 +3669,15 @@
 				Sets the default clear color which is used when a specific clear color has not been selected. See also [method get_default_clear_color].
 			</description>
 		</method>
+		<method name="sdfgi_refresh">
+			<return type="void" />
+			<param index="0" name="region" type="AABB" />
+			<description>
+				Makes SDFGI look at the static objects and the lights with [constant Light3D.BAKE_STATIC] in [param region] again. By itself, SDFGI only notices that they were added, moved, changed or removed where the camera brings new parts of the world into range. Call this after a large change near a camera that stays in place, for example when a building collapses, a wide door opens or a static light is switched on.
+				Every cascade that touches the region is rebuilt, one per frame, starting with the smallest. That costs about as much as a fast camera movement. If you call this every frame, the larger cascades have to wait until you stop.
+				[b]Note:[/b] SDFGI is only available in the Forward+ renderer. In the others, this method does nothing.
+			</description>
+		</method>
 		<method name="shader_create">
 			<return type="RID" />
 			<description>
@@ -6308,6 +6317,9 @@
 		</constant>
 		<constant name="RENDERING_INFO_PIPELINE_COMPILATIONS_SPECIALIZATION" value="10" enum="RenderingInfo">
 			Number of pipeline compilations that were triggered to optimize the current scene. These compilations are done in the background and should not cause any stutters whatsoever.
+		</constant>
+		<constant name="RENDERING_INFO_PIPELINE_COMPILATIONS_PENDING" value="11" enum="RenderingInfo">
+			Number of pipeline compilations that have been started and aren't finished yet. A loading screen can stay until this has been [code]0[/code] for a few frames in a row while the scene is drawn behind it. The other values only ever grow.
 		</constant>
 		<constant name="PIPELINE_SOURCE_CANVAS" value="0" enum="PipelineSource">
 			Pipeline compilation that was triggered by the 2D canvas renderer.

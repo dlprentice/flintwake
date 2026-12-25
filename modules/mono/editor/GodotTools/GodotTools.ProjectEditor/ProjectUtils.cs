@@ -13,6 +13,8 @@ namespace GodotTools.ProjectEditor
     {
         internal ProjectRootElement Root { get; set; }
 
+        public string Sdk => Root.Sdk ?? "";
+
         public bool HasUnsavedChanges { get; set; }
 
         public void Save() => Root.Save();
@@ -89,8 +91,24 @@ namespace GodotTools.ProjectEditor
                 root.Sdk.Trim().Equals(godotSdkAttrValue, StringComparison.OrdinalIgnoreCase))
                 return;
 
+            // Stock Godot 4.8.0 and every Flintwake build of it are interchangeable here, so which one to pin is the
+            // project's choice. Changing it would stop the project from building with the engine it was pinned for.
+            string? pinnedGodotVersion = GetGodotVersionOfSdk(root.Sdk);
+            if (pinnedGodotVersion != null && pinnedGodotVersion == GetGodotVersionOfSdk(godotSdkAttrValue))
+                return;
+
             root.Sdk = godotSdkAttrValue;
             project.HasUnsavedChanges = true;
+        }
+
+        /// <summary>
+        /// Returns "4.8.0" for both "Godot.NET.Sdk/4.8.0" and "Godot.NET.Sdk/4.8.0.1-flintwake.3".
+        /// Returns null for anything else, including previews of a Godot version such as "4.8.0-rc.1".
+        /// </summary>
+        private static string? GetGodotVersionOfSdk(string? sdk)
+        {
+            var match = Regex.Match(sdk?.Trim() ?? "", @"^Godot\.NET\.Sdk/(\d+\.\d+\.\d+)(\.\d+(-.+)?)?$", RegexOptions.IgnoreCase);
+            return match.Success ? match.Groups[1].Value : null;
         }
 
         private static void EnsureTargetFrameworkMatchesMinimumRequirement(MSBuildProject project)

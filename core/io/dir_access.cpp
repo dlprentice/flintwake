@@ -453,6 +453,11 @@ Error DirAccess::copy(const String &p_from, const String &p_to, int p_chmod_flag
 
 			size -= bytes_read;
 		}
+
+		const Error write_err = fdst->finish_writing();
+		if (err == OK) {
+			err = write_err;
+		}
 	}
 
 	if (err == OK && p_chmod_flags != -1) {

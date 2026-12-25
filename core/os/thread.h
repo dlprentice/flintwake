@@ -110,6 +110,7 @@ private:
 	static inline SafeFlag is_main_thread_assigned{ false };
 	static SafeNumeric<uint64_t> id_counter;
 	static thread_local ID caller_id;
+	static thread_local bool started_by_engine;
 	THREADING_NAMESPACE::thread thread;
 
 	static void callback(ID p_caller_id, const Settings &p_settings, Thread::Callback p_callback, void *p_userdata);
@@ -128,6 +129,9 @@ public:
 	_FORCE_INLINE_ static ID get_main_id() { return MAIN_ID; }
 
 	_FORCE_INLINE_ static bool is_main_thread() { return caller_id == MAIN_ID; } // Gain a tiny bit of perf here because there is no need to validate caller_id here, because only main thread will be set as 1.
+	// Whether the caller is a thread that this class started, and not the main thread or one of another library such as .NET.
+	_FORCE_INLINE_ static bool is_started_by_engine() { return started_by_engine; }
+	static void mark_as_script_thread() { started_by_engine = false; }
 	static void make_main_thread();
 	static void release_main_thread();
 
@@ -190,6 +194,8 @@ public:
 	_FORCE_INLINE_ static ID get_main_id() { return MAIN_ID; }
 
 	_FORCE_INLINE_ static bool is_main_thread() { return true; }
+	static bool is_started_by_engine() { return false; }
+	static void mark_as_script_thread() {}
 	static void make_main_thread() {}
 	static void release_main_thread() {}
 

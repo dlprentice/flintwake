@@ -209,6 +209,9 @@ PBR_MAP_TO_KIND: dict[str, str] = {
 
 ALLOWED_INPUT_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 ALLOWED_COLAB_GPUS = frozenset({"L4", "A100", "H100", "T4", "G4"})
+# Colab can take over three minutes just to answer that no card is free. Giving up earlier hides that answer, and a machine
+# that is granted afterwards runs on unnoticed.
+COLAB_NEW_TIMEOUT_SEC = 900.0
 MAX_COMFY_JSON_BYTES = 4 * 1024 * 1024
 _SAFE_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,95}$")
 _SAFE_COMFY_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,191}$")
@@ -1780,6 +1783,7 @@ class PBRProvider(ABC):
     default_tags: tuple[str, ...] = ("pbr", "comfy_tatami")
     supports_offline: bool = False
     default_detrend_edges: bool = False
+    machine_left_running: str | None = None  # Set if a rented machine couldn't be stopped. The maps are still kept.
 
     def __init__(
         self,
@@ -4085,7 +4089,7 @@ finally:
             try:
                 # Mark stop_needed BEFORE invoking `colab new` so timeout/SIGINT mid-provision still cleans up!
                 stop_needed = True
-                rc, _out, err = _run_colab(["new", "-s", session_name, "--gpu", self.colab_gpu], t_sec=120.0)
+                rc, _out, err = _run_colab(["new", "-s", session_name, "--gpu", self.colab_gpu], t_sec=COLAB_NEW_TIMEOUT_SEC)
                 if rc != 0:
                     raise ProviderUnavailableError(f"colab new failed (rc={rc}): {redact_secrets(err.strip())}")
                 rc, _out, err = _run_colab(["upload", "-s", session_name, str(staged_input), f"/content/{remote_input_name}"], t_sec=120.0)
@@ -4143,8 +4147,7 @@ finally:
                             sys.stderr.flush()
                         except Exception:
                             pass
-                        if primary_err is None:
-                            raise ProviderUnavailableError(stop_err)
+                        self.machine_left_running = stop_err
                         # Attach cleanup warning onto ANY BaseException (incl. KeyboardInterrupt / TimeoutError / OSError)!
                         if hasattr(primary_err, "add_note"):
                             primary_err.add_note(f"CLEANUP_WARNING: {stop_err}")
@@ -4236,7 +4239,7 @@ finally:
             local_tar = tmp_dir / "fw_pbr_batch_out.tar"
             try:
                 stop_needed = True
-                rc, _out, err = _run_colab(["new", "-s", session_name, "--gpu", self.colab_gpu], t_sec=120.0)
+                rc, _out, err = _run_colab(["new", "-s", session_name, "--gpu", self.colab_gpu], t_sec=COLAB_NEW_TIMEOUT_SEC)
                 if rc != 0:
                     raise ProviderUnavailableError(f"colab new failed (rc={rc}): {redact_secrets(err.strip())}")
                 for rname, _rbytes in staged_payloads:
@@ -4302,8 +4305,7 @@ finally:
                             sys.stderr.flush()
                         except Exception:
                             pass
-                        if primary_err is None:
-                            raise ProviderUnavailableError(stop_err)
+                        self.machine_left_running = stop_err
                         if hasattr(primary_err, "add_note"):
                             primary_err.add_note(f"CLEANUP_WARNING: {stop_err}")
                         if isinstance(primary_err, ProviderUnavailableError) and primary_err.args:

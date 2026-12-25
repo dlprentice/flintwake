@@ -55,6 +55,7 @@ private:
 	Vector<uint8_t> data;
 	mutable uint64_t pos = 0;
 	mutable bool eofed = false;
+	Error write_error = OK; // Everything is written when closing.
 	bool use_magic = true;
 
 	void _close();

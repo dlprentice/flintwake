@@ -449,6 +449,12 @@ namespace GodotTools
 
                     msbuildProject.Save();
                 }
+
+                string pinnedSdk = msbuildProject.Sdk.Trim();
+                if (!pinnedSdk.Equals(ProjectGenerator.GodotSdkAttrValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    GD.Print($"C# project keeps its pinned {pinnedSdk}. This engine's own version is {ProjectGenerator.GodotSdkAttrValue}.");
+                }
             }
             catch (Exception e)
             {

@@ -79,6 +79,7 @@ private:
 	static inline SafeFlag is_main_thread_assigned{ false };
 	static SafeNumeric<uint64_t> id_counter;
 	static thread_local ID caller_id;
+	static thread_local bool started_by_engine;
 
 	static void *thread_callback(void *p_data);
 
@@ -94,6 +95,9 @@ public:
 	_FORCE_INLINE_ static ID get_main_id() { return MAIN_ID; }
 
 	_FORCE_INLINE_ static bool is_main_thread() { return caller_id == MAIN_ID; }
+	// Whether the caller is a thread that this class started, and not the main thread or one of another library such as .NET.
+	_FORCE_INLINE_ static bool is_started_by_engine() { return started_by_engine; }
+	static void mark_as_script_thread() { started_by_engine = false; }
 	static void make_main_thread();
 	static void release_main_thread();
 

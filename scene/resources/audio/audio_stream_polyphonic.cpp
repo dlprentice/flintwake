@@ -81,21 +81,15 @@ void AudioStreamPlaybackPolyphonic::stop() {
 		return;
 	}
 
-	bool locked = false;
+	// Need locking because something may still be mixing.
+	AudioServer::get_singleton()->lock();
 	for (Stream &s : streams) {
-		if (s.active.is_set()) {
-			// Need locking because something may still be mixing.
-			locked = true;
-			AudioServer::get_singleton()->lock();
-		}
 		s.active.clear();
 		s.finish_request.clear();
 		s.stream_playback.unref();
 		s.stream.unref();
 	}
-	if (locked) {
-		AudioServer::get_singleton()->unlock();
-	}
+	AudioServer::get_singleton()->unlock();
 
 	active = false;
 }
@@ -175,14 +169,23 @@ int AudioStreamPlaybackPolyphonic::mix(AudioFrame *p_buffer, float p_rate_scale,
 
 		while (todo) {
 			int to_mix = MIN(todo, int(INTERNAL_BUFFER_LEN));
-			int mixed = s.stream_playback->mix(internal_buffer, p_rate_scale * s.pitch_scale, to_mix);
+			const int mixed = s.ended ? 0 : CLAMP(s.stream_playback->mix(internal_buffer, p_rate_scale * s.pitch_scale, to_mix), 0, to_mix);
+			if (mixed > 0) {
+				s.last_frame = internal_buffer[mixed - 1];
+			}
+			s.ended = s.ended || mixed < to_mix;
+			for (int i = mixed; i < to_mix; i++) {
+				s.end_fade_position = MIN(s.end_fade_position + 1, int(AuSC::LOOKAHEAD_BUFFER_SIZE));
+				const float remaining = 1.0f - float(s.end_fade_position) / AuSC::LOOKAHEAD_BUFFER_SIZE;
+				internal_buffer[i] = s.last_frame * (remaining * remaining);
+			}
 
 			for (int i = 0; i < to_mix; i++) {
 				p_buffer[offset + i] += internal_buffer[i] * volume;
 				volume += volume_inc;
 			}
 
-			if (mixed < to_mix) {
+			if (s.end_fade_position == AuSC::LOOKAHEAD_BUFFER_SIZE) {
 				// Stream is done.
 				s.active.clear();
 				stream_done = true;
@@ -229,6 +232,9 @@ AudioStreamPlaybackPolyphonic::ID AudioStreamPlaybackPolyphonic::play_stream(con
 			streams[i].prev_volume_db = p_volume_db;
 			streams[i].pitch_scale = p_pitch_scale;
 			streams[i].id = id_counter++;
+			streams[i].last_frame = AudioFrame(0, 0);
+			streams[i].ended = false;
+			streams[i].end_fade_position = 0;
 			streams[i].finish_request.clear();
 			streams[i].pending_play.set();
 			streams[i].active.set();

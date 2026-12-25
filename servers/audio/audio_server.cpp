@@ -51,6 +51,10 @@
 
 void AudioServer::_driver_process(int p_frames, int32_t *p_buffer) {
 	mix_count++;
+	if (mixing_stopped.is_set()) {
+		memset(p_buffer, 0, sizeof(int32_t) * p_frames * get_channel_count() * 2);
+		return;
+	}
 	int todo = p_frames;
 
 #ifdef DEBUG_ENABLED
@@ -129,7 +133,35 @@ void AudioServer::_driver_process(int p_frames, int32_t *p_buffer) {
 #endif
 }
 
+// Fades out after the last frame of a stream, so one that ends away from silence doesn't click. Every frame of the stream
+// itself is left as it is. Fills the mix buffer from `p_from` to its end and returns how much of the fade has been played.
+uint32_t AudioServer::_mix_end_fade(AudioFrame *p_buf, uint32_t p_from, AudioFrame p_last_frame, uint32_t p_position) const {
+	constexpr uint32_t length = AuSC::LOOKAHEAD_BUFFER_SIZE;
+	constexpr float silence = 0.001f; // -60 dB.
+	if (Math::abs(p_last_frame.left) < silence && Math::abs(p_last_frame.right) < silence) {
+		p_position = length;
+	}
+	for (uint32_t i = p_from; i < buffer_size; i++) {
+		if (p_position < length) {
+			p_position++;
+			const float remaining = 1.0f - float(p_position) / length;
+			p_buf[i] = p_last_frame * (remaining * remaining);
+		} else {
+			p_buf[i] = AudioFrame(0.0f, 0.0f);
+		}
+	}
+	return p_position;
+}
+
 void AudioServer::_mix_step() {
+	// Counts this step as finished on every way out, so that replaced bus details can be freed.
+	struct MixStepCounter {
+		AudioServer *server;
+		MixStepCounter(AudioServer *p_server) :
+				server(p_server) { server->mix_steps_started++; }
+		~MixStepCounter() { server->mix_steps_finished++; }
+	} mix_step_counter(this);
+
 	bool solo_mode = false;
 
 	for (int i = 0; i < buses.size(); i++) {
@@ -196,9 +228,7 @@ void AudioServer::_mix_step() {
 			for (uint32_t i = 0; i < rem; i++) {
 				buf[i] = playback->lookahead[i];
 			}
-			for (unsigned int i = rem; i < buffer_size; i++) {
-				buf[i] = AudioFrame(0.0f, 0.0f);
-			}
+			_mix_end_fade(buf, rem, playback->eof_last_frame, playback->eof_fade_position);
 			playback->eof_reached = false;
 			playback->eof_drain_frames = 0;
 			playback->state.store(AudioStreamPlaybackListNode::AWAITING_DELETION);
@@ -209,7 +239,8 @@ void AudioServer::_mix_step() {
 			}
 
 			// Mix the audio stream.
-			unsigned int mixed_frames = playback->stream_playback->mix(&buf[AuSC::LOOKAHEAD_BUFFER_SIZE], playback->pitch_scale.get(), buffer_size);
+			// A stream from a script or an extension can return anything.
+			const unsigned int mixed_frames = CLAMP(playback->stream_playback->mix(&buf[AuSC::LOOKAHEAD_BUFFER_SIZE], playback->pitch_scale.get(), buffer_size), 0, int(buffer_size));
 
 			if (tag_used_audio_streams && playback->stream_playback->is_playing()) {
 				playback->stream_playback->tag_used_streams();
@@ -218,6 +249,8 @@ void AudioServer::_mix_step() {
 			// Check to see if the stream has run out of samples.
 			if (mixed_frames != buffer_size) {
 				const unsigned int total_valid = uint32_t(AuSC::LOOKAHEAD_BUFFER_SIZE) + mixed_frames;
+				playback->eof_last_frame = buf[total_valid - 1];
+				playback->eof_fade_position = _mix_end_fade(buf, total_valid, playback->eof_last_frame, 0);
 				if (total_valid > buffer_size) {
 					// Preserve valid trailing samples in lookahead for one final drain step.
 					const uint32_t rem = MIN(uint32_t(total_valid - buffer_size), uint32_t(AuSC::LOOKAHEAD_BUFFER_SIZE));
@@ -229,10 +262,9 @@ void AudioServer::_mix_step() {
 					}
 					playback->eof_drain_frames = rem;
 					playback->eof_reached = true;
+				} else if (playback->eof_fade_position < uint32_t(AuSC::LOOKAHEAD_BUFFER_SIZE)) {
+					playback->eof_reached = true; // The rest of the fade goes into the next mix step.
 				} else {
-					for (unsigned int idx = total_valid; idx < buffer_size; idx++) {
-						buf[idx] = AudioFrame(0.0f, 0.0f);
-					}
 					playback->state.store(AudioStreamPlaybackListNode::AWAITING_DELETION);
 				}
 			} else {
@@ -696,6 +728,8 @@ void AudioServer::remove_bus(int p_index) {
 void AudioServer::add_bus(int p_at_pos) {
 	MARK_EDITED
 
+	lock();
+
 	if (p_at_pos >= buses.size()) {
 		p_at_pos = -1;
 	} else if (p_at_pos == 0) {
@@ -745,6 +779,8 @@ void AudioServer::add_bus(int p_at_pos) {
 		buses.insert(p_at_pos, bus);
 	}
 
+	unlock();
+
 	AudioDriver::get_singleton()->add_sample_bus(p_at_pos);
 
 	emit_signal(SNAME("bus_layout_changed"));
@@ -760,6 +796,8 @@ void AudioServer::move_bus(int p_bus, int p_to_pos) {
 		return;
 	}
 
+	lock();
+
 	Bus *bus = buses[p_bus];
 	buses.remove_at(p_bus);
 
@@ -770,6 +808,8 @@ void AudioServer::move_bus(int p_bus, int p_to_pos) {
 	} else {
 		buses.insert(p_to_pos - 1, bus);
 	}
+
+	unlock();
 
 	AudioDriver::get_singleton()->move_sample_bus(p_bus, p_to_pos);
 
@@ -871,7 +911,9 @@ void AudioServer::set_bus_send(int p_bus, const StringName &p_send) {
 
 	MARK_EDITED
 
+	lock();
 	buses[p_bus]->send = p_send;
+	unlock();
 
 	AudioDriver::get_singleton()->set_sample_bus_send(p_bus, p_send);
 }
@@ -1193,7 +1235,7 @@ void AudioServer::set_playback_bus_volumes_linear(Ref<AudioStreamPlayback> p_pla
 		old_bus_details = playback_node->bus_details.load();
 	} while (!playback_node->bus_details.compare_exchange_strong(old_bus_details, new_bus_details));
 
-	bus_details_graveyard.insert(old_bus_details);
+	_retire_bus_details(old_bus_details);
 }
 
 void AudioServer::set_playback_all_bus_volumes_linear(Ref<AudioStreamPlayback> p_playback, Vector<AudioFrame> p_volumes) {
@@ -1471,20 +1513,27 @@ void AudioServer::update() {
 	_cleanup_lists();
 }
 
+void AudioServer::_retire_bus_details(AudioStreamPlaybackBusDetails *p_bus_details) {
+	// The caller has already replaced the pointer, so a mix step that starts from now on can't see the old bus details.
+	// One that loaded the old pointer had counted itself as started before that, so this load includes it.
+	RetiredBusDetails *retired = new RetiredBusDetails();
+	retired->bus_details = p_bus_details;
+	retired->mix_step = mix_steps_started.load();
+	bus_details_graveyard.insert(retired);
+}
+
 void AudioServer::_cleanup_lists() {
 	mix_callback_list.maybe_cleanup();
 	update_callback_list.maybe_cleanup();
 	listener_changed_callback_list.maybe_cleanup();
 	playback_list.maybe_cleanup();
-	for (AudioStreamPlaybackBusDetails *bus_details : bus_details_graveyard_frame_old) {
-		bus_details_graveyard_frame_old.erase(bus_details, [](AudioStreamPlaybackBusDetails *d) { delete d; });
-	}
-	for (AudioStreamPlaybackBusDetails *bus_details : bus_details_graveyard) {
-		bus_details_graveyard_frame_old.insert(bus_details);
-		bus_details_graveyard.erase(bus_details);
+	const uint64_t finished = mix_steps_finished.load();
+	for (RetiredBusDetails *retired : bus_details_graveyard) {
+		if (retired->mix_step <= finished) {
+			bus_details_graveyard.erase(retired, [](RetiredBusDetails *r) { delete r; });
+		}
 	}
 	bus_details_graveyard.maybe_cleanup();
-	bus_details_graveyard_frame_old.maybe_cleanup();
 }
 
 void AudioServer::load_default_bus_layout() {
@@ -1525,6 +1574,13 @@ void AudioServer::fw_flush_stopped_playbacks(bool p_discard_mix_buffer) {
 	if (on_main && graveyard) {
 		SafeList<AudioStreamPlaybackListNode *>::destroy_graveyard(graveyard);
 	}
+}
+
+// From here on the driver only gets silence, so no script runs on the audio thread any more. Waits for the mix that is running.
+void AudioServer::fw_stop_mixing() {
+	lock();
+	mixing_stopped.set();
+	unlock();
 }
 
 void AudioServer::finish() {
@@ -1632,6 +1688,9 @@ void AudioServer::remove_mix_callback(AudioCallback p_callback, void *p_userdata
 			mix_callback_list.erase(ci, [](CallbackItem *c) { delete c; });
 		}
 	}
+	// The mixer may be running the callback right now, and the caller may free `p_userdata` next. Wait for that mix step.
+	lock();
+	unlock();
 }
 
 void AudioServer::add_listener_changed_callback(AudioCallback p_callback, void *p_userdata) {

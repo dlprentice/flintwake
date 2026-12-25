@@ -165,7 +165,7 @@ Error ResourceFormatSaverGDScript::save(const Ref<Resource> &p_resource, const S
 		ERR_FAIL_COND_V_MSG(err, err, "Cannot save GDScript file '" + p_path + "'.");
 
 		file->store_string(source);
-		if (file->get_error() != OK && file->get_error() != ERR_FILE_EOF) {
+		if (file->finish_writing() != OK) {
 			return ERR_CANT_CREATE;
 		}
 	}

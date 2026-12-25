@@ -606,7 +606,7 @@ Error AudioStreamWAV::save_to_wav(const String &p_path) {
 			break;
 	}
 
-	return OK;
+	return file->finish_writing();
 }
 
 Ref<AudioStreamPlayback> AudioStreamWAV::instantiate_playback() {

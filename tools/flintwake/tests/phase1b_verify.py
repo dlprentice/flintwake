@@ -15,7 +15,6 @@ Verifies:
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -28,6 +27,9 @@ import subprocess
 import sys
 import time
 
+import verification_build
+from gpu_queue import exclusive_card
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools" / "flintwake"))
 from agent_cli import FlintwakeMcpClient  # noqa: E402
@@ -37,10 +39,7 @@ GPU_LOCK = pathlib.Path("/var/tmp/godot-gpu.lock")
 
 
 def find_editor_bin() -> pathlib.Path:
-    bins = sorted((ROOT / "bin").glob("godot.linuxbsd.editor.x86_64*.mono"))
-    if not bins:
-        raise RuntimeError("Missing editor binary; run ./tools/flintwake/build.sh editor first")
-    return bins[0]
+    return verification_build.editor(ROOT)
 
 
 def clean_env() -> dict[str, str]:
@@ -353,8 +352,7 @@ def main() -> int:
     QA_DIR.mkdir(parents=True, exist_ok=True)
     GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
     schema_raw = test_cli_guards_and_schema(bin_path)
-    with GPU_LOCK.open("w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         test_offscreen_agent_loop(bin_path, schema_raw)
         test_empty_scene_bootstrap(bin_path)
     print("PHASE1B_ALL_PASS")

@@ -374,9 +374,13 @@ class CSharpInstance : public ScriptInstance {
 	bool unsafe_referenced = false;
 	bool predelete_notified = false;
 	bool destructing_script_instance = false;
+	GCHandleIntPtr destructing_gchandle = { nullptr }; // Only while destructing, like the next two. See disposed_while_destructing().
+	bool managed_disposed = false;
+	bool reference_left_to_managed = false;
 
 	Ref<CSharpScript> script;
 	MonoGCHandleData gchandle;
+	MonoGCHandleData keep_alive; // See CSharpLanguage::update_keep_alive().
 
 	List<Callable> connected_event_signals;
 
@@ -401,6 +405,7 @@ class CSharpInstance : public ScriptInstance {
 
 public:
 	_FORCE_INLINE_ bool is_destructing_script_instance() { return destructing_script_instance; }
+	bool disposed_while_destructing(GCHandleIntPtr p_gchandle); // Returns false if the managed object has to drop its own reference to the owner.
 
 	_FORCE_INLINE_ GCHandleIntPtr get_gchandle_intptr() { return gchandle.get_intptr(); }
 
@@ -424,11 +429,15 @@ public:
 
 	void mono_object_disposed(GCHandleIntPtr p_gchandle_to_free);
 
+	// Returns false if this instance has another managed object by now.
+	bool let_go_of_managed(GCHandleIntPtr p_gchandle);
+
 	/*
-	 * If 'r_delete_owner' is set to true, the caller must memdelete the script instance's owner. Otherwise, if
-	 * 'r_remove_script_instance' is set to true, the caller must destroy the script instance by removing it from its owner.
+	 * Call it after let_go_of_managed(). If 'r_delete_owner' is set to true, the caller must memdelete the script instance's owner.
+	 * Otherwise the caller must drop the reference of the managed object as its last step. If 'r_remove_script_instance' is set to true,
+	 * it must destroy the script instance before that, by removing it from its owner.
 	 */
-	void mono_object_disposed_baseref(GCHandleIntPtr p_gchandle_to_free, bool p_is_finalizer, bool &r_delete_owner, bool &r_remove_script_instance);
+	void mono_object_disposed_baseref(bool p_is_finalizer, bool &r_delete_owner, bool &r_remove_script_instance);
 
 	void connect_event_signals();
 	void disconnect_event_signals();
@@ -454,6 +463,7 @@ struct CSharpScriptBinding {
 	bool inited = false;
 	StringName type_name;
 	MonoGCHandleData gchandle;
+	MonoGCHandleData keep_alive; // See CSharpLanguage::update_keep_alive().
 	Object *owner = nullptr;
 
 	CSharpScriptBinding() {}
@@ -469,6 +479,7 @@ class CSharpLanguage : public ScriptLanguage {
 
 	static CSharpLanguage *singleton;
 
+	bool threads_stopped = false;
 	bool finalizing = false;
 	bool finalized = false;
 
@@ -516,6 +527,7 @@ public:
 	static void *get_existing_instance_binding(Object *p_object);
 	static void *get_instance_binding_with_setup(Object *p_object);
 	static bool has_instance_binding(Object *p_object);
+	static GCHandleIntPtr get_instance_binding_gchandle(Object *p_object);
 
 	const Mutex &get_language_bind_mutex() {
 		return language_bind_mutex;
@@ -539,7 +551,18 @@ public:
 	}
 #endif
 
-	static void release_script_gchandle(MonoGCHandleData &p_gchandle);
+	/*
+	 * The managed object of a RefCounted has one weak handle, `gchandle`. It stays the same for as long as the managed object lives, and only
+	 * the managed object frees it, after the engine has let go of it. While the engine holds references too, the strong handle `keep_alive`
+	 * protects the managed object from the collector.
+	 */
+	static void update_keep_alive(const RefCounted *p_owner, const MonoGCHandleData &p_gchandle, MonoGCHandleData &r_keep_alive);
+	// For a managed object that goes away. Returns false if the handles belong to a newer one.
+	static bool let_go_of_managed(const Object *p_owner, GCHandleIntPtr p_gchandle, MonoGCHandleData &r_gchandle, MonoGCHandleData &r_keep_alive);
+	static bool let_go_of_managed(GCHandleIntPtr p_gchandle, CSharpScriptBinding &r_script_binding);
+	// For a handle whose managed object was found collected or disposed.
+	static void let_go_of_lost_managed(GCHandleIntPtr p_gchandle, CSharpScriptBinding &r_script_binding);
+
 	static void release_script_gchandle_thread_safe(GCHandleIntPtr p_gchandle_to_free, MonoGCHandleData &r_gchandle);
 	static void release_binding_gchandle_thread_safe(GCHandleIntPtr p_gchandle_to_free, CSharpScriptBinding &r_script_binding);
 
@@ -561,6 +584,7 @@ public:
 	String get_type() const override;
 	String get_extension() const override;
 	void init() override;
+	void stop_threads() override;
 	void finish() override;
 
 	void finalize();

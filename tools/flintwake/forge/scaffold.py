@@ -1,7 +1,7 @@
 """One-command Flintwake C# Forward+ game scaffolder (`forge new-game <slug>`).
 
 Scaffolds a ready-to-verify Flintwake C# Forward+ project in `< 15s`:
-  - `project.godot`, `<Pascal>.csproj` pinned to `GodotSharp 4.8.0.1-flintwake.3` (`net10.0`)
+  - `project.godot`, `<Pascal>.csproj` pinned to the selected Flintwake feed (`net10.0`)
   - `global.json`, XML-escaped isolated `NuGet.Config` (`<clear />` + local feed + local cache)
   - `.gdignore`d `local-data/`, `scenes/main.tscn`, `src/Main.cs`
   - data-driven `cameras.json` 360-degree rig, engine-compatible `flintwake_gdtape` `replay_smoke.json`
@@ -21,10 +21,10 @@ import time
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from ..package_feed import check_editor_feed, feed_version
 from .orchestrator import REPO_ROOT
 
-DEFAULT_GODOT_NET_SDK_VERSION = "4.8.0.1-flintwake.3"
-DEFAULT_FLINTWAKE_GODOTSHARP_VERSION = "4.8.0.1-flintwake.3"
+DEFAULT_FLINTWAKE_GODOTSHARP_VERSION = "4.8.0.1-flintwake.4"
 SCAFFOLD_MARKER = ".flintwake_scaffold_game"
 _SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
 _RESERVED_NAMESPACES = frozenset({
@@ -70,16 +70,14 @@ def _slug_to_pascal(slug: str) -> str:
 
 
 def find_local_nuget_feed(explicit: pathlib.Path | None = None) -> pathlib.Path:
-    """Locate the local Flintwake `nupkgs` feed directory containing `GodotSharp 4.8.0.1-flintwake.3`."""
-    candidates: list[pathlib.Path] = []
-    if explicit is not None:
-        candidates.append(explicit)
+    """An explicit selection is binding. Only auto-discover the current game release."""
     env_feed = os.environ.get("FLINTWAKE_NUGET_FEED", "").strip()
-    if env_feed:
-        candidates.append(pathlib.Path(env_feed))
-    candidates.append(REPO_ROOT / "local-data" / "nupkgs")
+    if explicit is not None or env_feed:
+        return (explicit if explicit is not None else pathlib.Path(env_feed)).resolve()
+    release = pathlib.Path("release") / DEFAULT_FLINTWAKE_GODOTSHARP_VERSION / "local-data" / "nupkgs"
+    candidates = [REPO_ROOT / release, REPO_ROOT / "local-data" / "nupkgs"]
     if len(REPO_ROOT.parents) > 1 and REPO_ROOT.parent.name == ".worktrees":
-        candidates.append(REPO_ROOT.parents[1] / "local-data" / "nupkgs")
+        candidates += [REPO_ROOT.parents[1] / release, REPO_ROOT.parents[1] / "local-data" / "nupkgs"]
     for cand in candidates:
         if cand.is_dir() and (cand / f"GodotSharp.{DEFAULT_FLINTWAKE_GODOTSHARP_VERSION}.nupkg").is_file():
             return cand.resolve()
@@ -142,10 +140,18 @@ def scaffold_new_game(
                 f"Target directory {dest} is non-empty (pass overwrite=True only on an existing scaffold with regular {SCAFFOLD_MARKER})"
             )
 
+    if editor_bin and nuget_feed is None and not os.environ.get("FLINTWAKE_NUGET_FEED", "").strip():
+        nuget_feed = editor_bin.resolve().parent / "GodotSharp/Tools/nupkgs"
     feed_dir = find_local_nuget_feed(nuget_feed)
+    version = feed_version(feed_dir)
     sdk_ver = _find_installed_dotnet_sdk()
     pascal = _slug_to_pascal(slug)
-    bin_hint = str(editor_bin) if editor_bin else str(REPO_ROOT / "bin" / "godot.linuxbsd.editor.x86_64.llvm.mono")
+    # The editor that came with the packages, so both carry the same version.
+    bin_dir = feed_dir.parent.parent.parent if feed_dir.parent.name == "Tools" else feed_dir.parent.parent / "bin"
+    program = editor_bin.resolve() if editor_bin else bin_dir / "godot.linuxbsd.editor.x86_64.llvm.mono"
+    if editor_bin or program.is_file():
+        check_editor_feed(program, feed_dir, version)
+    bin_hint = str(program)
     bin_hint_sh = shlex.quote(bin_hint)
     feed_dir_xml = xml_escape(str(feed_dir), {'"': "&quot;", "'": "&apos;"})
 
@@ -219,7 +225,7 @@ renderer/rendering_method="forward_plus"
 """
     _write_scaffold_text(dest, "project.godot", project_godot)
 
-    csproj = f"""<Project Sdk="Godot.NET.Sdk/{DEFAULT_GODOT_NET_SDK_VERSION}">
+    csproj = f"""<Project Sdk="Godot.NET.Sdk/{version}">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
@@ -228,8 +234,8 @@ renderer/rendering_method="forward_plus"
     <RestorePackagesPath>$(MSBuildProjectDirectory)/local-data/nuget-packages</RestorePackagesPath>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="GodotSharp" Version="{DEFAULT_FLINTWAKE_GODOTSHARP_VERSION}" />
-    <PackageReference Include="GodotSharpEditor" Version="{DEFAULT_GODOT_NET_SDK_VERSION}" Condition=" '$(Configuration)' == 'Debug' " />
+    <PackageReference Include="GodotSharp" Version="{version}" />
+    <PackageReference Include="GodotSharpEditor" Version="{version}" Condition=" '$(Configuration)' == 'Debug' " />
   </ItemGroup>
 </Project>
 """
@@ -370,8 +376,15 @@ mkdir -p "$XDG_DIR/config" "$XDG_DIR/data" "$XDG_DIR/cache"
 chmod 700 "$XDG_DIR" "$XDG_DIR/config" "$XDG_DIR/data" "$XDG_DIR/cache"
 unset DISPLAY WAYLAND_DISPLAY
 GPU_LOCK="${FLINTWAKE_GPU_LOCK:-/var/tmp/godot-gpu.lock}"
-exec 9>"$GPU_LOCK"
-flock 9
+# The card is shared: start when 1.5 GB of it and 4 GB of system memory are free. Only for a timing take it alone (flock 9, without -s).
+until awk '$1 == "MemAvailable:" { exit $2 < 4194304 }' /proc/meminfo &&
+  { nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null || true; } | awk 'NR == 1 { mb = $1 } END { exit mb != "" && mb < 1536 }'; do
+  sleep 3
+done
+exec 8>"$GPU_LOCK.gate" 9>"$GPU_LOCK"
+flock 8 # Whoever waits for the card holds the gate, so nobody overtakes.
+flock -s 9
+exec 8>&-
 exec "$FLINTWAKE_BIN" \\
   --path "$ROOT" \\
   --display-driver offscreen \\
@@ -397,8 +410,7 @@ QA_DIR="$ROOT/local-data/qa"
 export NUGET_PACKAGES="$ROOT/local-data/nuget-packages"
 export NUGET_HTTP_CACHE_PATH="$ROOT/local-data/nuget-http-cache"
 ERR_LOG="$QA_DIR/error_fd.jsonl"
-SOCK="$QA_DIR/mcp.sock"
-for p in "$ROOT/local-data" "$XDG_DIR" "$XDG_DIR/config" "$XDG_DIR/data" "$XDG_DIR/cache" "$QA_DIR" "$NUGET_PACKAGES" "$NUGET_HTTP_CACHE_PATH" "$ERR_LOG" "$SOCK"; do
+for p in "$ROOT/local-data" "$XDG_DIR" "$XDG_DIR/config" "$XDG_DIR/data" "$XDG_DIR/cache" "$QA_DIR" "$NUGET_PACKAGES" "$NUGET_HTTP_CACHE_PATH" "$ERR_LOG"; do
   if [[ -L "$p" ]]; then
     echo "ERROR: refusing symlink runtime path: $p" >&2
     exit 1
@@ -407,24 +419,38 @@ done
 mkdir -p "$XDG_DIR/config" "$XDG_DIR/data" "$XDG_DIR/cache" "$QA_DIR" "$NUGET_PACKAGES" "$NUGET_HTTP_CACHE_PATH"
 chmod 700 "$XDG_DIR" "$XDG_DIR/config" "$XDG_DIR/data" "$XDG_DIR/cache" "$QA_DIR"
 unset DISPLAY WAYLAND_DISPLAY
+exec 7<"$QA_DIR"
+flock 7 # One check of this game at a time: they share the build and the error log.
 
 # 1. C# build (isolated local NuGet feed & cache).
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
-dotnet build "$ROOT/$CSPROJ_NAME" --configfile "$ROOT/NuGet.Config" --nologo
+dotnet build "$ROOT/$CSPROJ_NAME" --configfile "$ROOT/NuGet.Config" --nologo 7>&- # Its build servers stay; the turn must not.
 
 # 2. Headless shader validation.
 "$FLINTWAKE_BIN" --path "$ROOT" --headless --isolated-xdg "$XDG_DIR" --validate-shaders
 
 # 3. Offscreen Forward+ smoke + --error-fd + live MCP step & strict scene_lint.
 GPU_LOCK="${FLINTWAKE_GPU_LOCK:-/var/tmp/godot-gpu.lock}"
-exec 9>"$GPU_LOCK"
-flock 9
-if [[ -L "$ERR_LOG" || -L "$SOCK" ]]; then
-  echo "ERROR: refusing symlink runtime artifact: $ERR_LOG / $SOCK" >&2
+# The card is shared: start when 1.5 GB of it and 4 GB of system memory are free. Only for a timing take it alone (flock 9, without -s).
+until awk '$1 == "MemAvailable:" { exit $2 < 4194304 }' /proc/meminfo &&
+  { nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null || true; } | awk 'NR == 1 { mb = $1 } END { exit mb != "" && mb < 1536 }'; do
+  sleep 3
+done
+exec 8>"$GPU_LOCK.gate" 9>"$GPU_LOCK"
+flock 8 # Whoever waits for the card holds the gate, so nobody overtakes.
+flock -s 9
+exec 8>&-
+if [[ -L "$ERR_LOG" ]]; then
+  echo "ERROR: refusing symlink runtime artifact: $ERR_LOG" >&2
   exit 1
 fi
-rm -f "$ERR_LOG" "$SOCK"
+if [[ -e "$ERR_LOG" ]]; then unlink -- "$ERR_LOG"; fi
 exec 3>"$ERR_LOG"
+# Linux pathname sockets cannot fit arbitrary project paths. Only the private
+# socket is temporary, the diagnostic log stays in the project.
+SOCK_DIR="$(mktemp -d /tmp/flintwake-verify.XXXXXXXX)"
+SOCK="$SOCK_DIR/mcp.sock"
+trap 'rmdir -- "$SOCK_DIR"' EXIT
 "$FLINTWAKE_BIN" \\
   --path "$ROOT" \\
   --display-driver offscreen \\
@@ -454,6 +480,8 @@ cleanup() {
   if [[ -n "${ENG_PID:-}" ]]; then
     stop_engine_bounded "$ENG_PID" 3 || true
   fi
+  if [[ -S "$SOCK" ]]; then unlink -- "$SOCK"; fi
+  rmdir -- "$SOCK_DIR"
   exec 3>&- 2>/dev/null || true
   exec 9>&- 2>/dev/null || true
 }
@@ -556,7 +584,7 @@ if [[ "$ENG_RC" -ne 0 ]]; then
   exit "$ENG_RC"
 fi
 
-# Keep FD-9 lock held through error-fd verification so concurrent runs never clobber ERR_LOG.
+# Keep FD-7 lock held through error-fd verification so concurrent runs never clobber ERR_LOG.
 python3 - "$ERR_LOG" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -585,8 +613,10 @@ def _zero_int(d, k):
 if (
     sm.get("clean_shutdown") is not True
     or ("render_valid" in sm and sm["render_valid"] is not True)
+    or not _zero_int(sm, "exit_code")
     or not _zero_int(sm, "errors")
     or not _zero_int(sm, "shader_errors")
+    or not _zero_int(sm, "script_errors")
     or not _zero_int(sm, "dropped_errors")
     or not _zero_int(sm, "dropped_telemetry")
 ):
@@ -594,8 +624,8 @@ if (
     raise SystemExit(1)
 print(f"error-fd clean ({len(recs)} records)")
 PY
-exec 9>&-
 trap - EXIT
+cleanup
 echo "SCAFFOLD_VERIFY_PASS"
 """.replace("__BIN_HINT__", bin_hint_sh).replace("__CSPROJ__", shlex.quote(f"{pascal}.csproj"))
     verify_path = _write_scaffold_text(dest, "verify.sh", verify_sh, mode=0o755)
@@ -628,7 +658,7 @@ echo "SCAFFOLD_VERIFY_PASS"
         "slug": slug,
         "assembly_name": pascal,
         "project_dir": str(dest),
-        "godot_sharp_version": DEFAULT_FLINTWAKE_GODOTSHARP_VERSION,
+        "godot_sharp_version": version,
         "nuget_feed": str(feed_dir),
         "dotnet_sdk": sdk_ver,
         "elapsed_ms": elapsed_ms,

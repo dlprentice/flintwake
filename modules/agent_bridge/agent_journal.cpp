@@ -15,13 +15,19 @@
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/json.h"
+#include "core/io/resource_format_binary.h"
+#include "core/io/resource_importer.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
 #include "core/io/resource_uid.h"
+#include "core/object/class_db.h"
+#include "core/object/script_language.h"
 #include "core/os/os.h"
 #include "scene/main/node.h"
 #include "scene/main/scene_tree.h"
+#include "scene/main/window.h"
 #include "scene/resources/packed_scene.h"
+#include "scene/resources/resource_format_text.h"
 
 #if !defined(PHYSICS_3D_DISABLED) && !defined(_3D_DISABLED)
 #include "scene/3d/physics/rigid_body_3d.h"
@@ -399,6 +405,23 @@ void count_subtree_ownership(Node *p_node, Node *p_scene_root, int &r_total, int
 	}
 }
 
+// Script variables that no scene stores, as "node:variable".
+void find_unstored_variables(Node *p_node, Node *p_scene_root, Array &r_names, int &r_count) {
+	const Ref<Script> script = p_node->get_script();
+	List<PropertyInfo> properties;
+	if (script.is_valid()) {
+		script->get_script_property_list(&properties);
+	}
+	for (const PropertyInfo &property : properties) {
+		if ((property.usage & PROPERTY_USAGE_SCRIPT_VARIABLE) && !(property.usage & PROPERTY_USAGE_STORAGE) && r_count++ < 5) {
+			r_names.push_back(String(p_scene_root->get_path_to(p_node)) + ":" + property.name);
+		}
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		find_unstored_variables(p_node->get_child(i), p_scene_root, r_names, r_count);
+	}
+}
+
 bool is_valid_opaque_id(const String &p_id) {
 	if (p_id.is_empty() || p_id.length() > 64) {
 		return false;
@@ -432,7 +455,21 @@ String AgentJournal::sha256_hex(const uint8_t *p_data, size_t p_size) {
 	return String::hex_encode_buffer(hash, 32);
 }
 
-Error AgentJournal::write_bytes_atomic(const String &p_global_path, const uint8_t *p_data, size_t p_size, String &r_err, uint32_t p_mode) {
+Error AgentJournal::write_bytes_atomic(const String &p_global_path, const uint8_t *p_data, size_t p_size, String &r_err, uint32_t p_mode, const String *p_expected_digest) {
+	// Check after staging, as close as possible to publishing. A null pointer
+	// allows replacement. An empty digest means the destination must be new.
+	auto destination_changed = [&]() {
+		if (!p_expected_digest) {
+			return false;
+		}
+		const bool exists = FileAccess::exists(p_global_path);
+		const bool unchanged = p_expected_digest->is_empty() ? !exists : exists && FileAccess::get_sha256(p_global_path) == *p_expected_digest;
+		if (unchanged) {
+			return false;
+		}
+		r_err = vformat("scene destination '%s' changed or already exists. Save to a new path, reload, or pass force:true to replace it.", p_global_path);
+		return true;
+	};
 #if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
 	String dir = p_global_path.get_base_dir();
 	if (!dir.is_empty()) {
@@ -490,6 +527,10 @@ Error AgentJournal::write_bytes_atomic(const String &p_global_path, const uint8_
 		return ERR_UNAUTHORIZED;
 	}
 
+	if (destination_changed()) {
+		::unlink(tmp_utf8.get_data());
+		return ERR_ALREADY_IN_USE;
+	}
 	if (::rename(tmp_utf8.get_data(), dst_utf8.get_data()) != 0) {
 		int e = errno;
 		::unlink(tmp_utf8.get_data());
@@ -503,6 +544,9 @@ Error AgentJournal::write_bytes_atomic(const String &p_global_path, const uint8_
 	return OK;
 #else
 	(void)p_mode;
+	if (destination_changed()) {
+		return ERR_ALREADY_IN_USE;
+	}
 	Ref<FileAccess> f = FileAccess::open(p_global_path, FileAccess::WRITE);
 	if (f.is_null()) {
 		r_err = vformat("failed to open '%s' for writing", p_global_path);
@@ -678,9 +722,15 @@ Error AgentJournal::append_journal_entry(const Dictionary &p_entry) {
 	CharString utf8 = line.utf8();
 #if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
 	bool existed = FileAccess::exists(journal_jsonl_path);
-	int fd = ::open(journal_jsonl_path.utf8().get_data(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+	int fd = ::open(journal_jsonl_path.utf8().get_data(), O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		return ERR_CANT_OPEN;
+	}
+	// On a full disk, the last write may have stopped halfway. Reading skips such a line, but not if this entry were part of it.
+	char last = '\n';
+	const off_t size = ::lseek(fd, 0, SEEK_END);
+	if (size > 0 && ::pread(fd, &last, 1, size - 1) == 1 && last != '\n') {
+		utf8 = ("\n" + line).utf8();
 	}
 	const char *ptr = utf8.get_data();
 	size_t left = static_cast<size_t>(utf8.length());
@@ -2128,6 +2178,7 @@ Error AgentJournal::snapshot_create(SceneTree *p_tree, const String &p_label, ui
 	rec.physics_sha256 = phys_digest;
 	rec.frame = Engine::get_singleton() ? Engine::get_singleton()->get_process_frames() : 0;
 	rec.sim_ticks_usec = Engine::get_singleton() ? Engine::get_singleton()->get_sim_clock_ticks_usec() : 0;
+	rec.history = scene_edits.get_snapshot(cur);
 	rec.steps_since_load = p_steps_since_load;
 	rec.physics_steps_since_load = p_physics_steps_since_load;
 	rec.physics_query_sync_pending = p_physics_query_sync_pending;
@@ -2317,6 +2368,7 @@ Error AgentJournal::snapshot_prepare_restore(const String &p_snapshot_id, Node *
 		return ERR_CANT_CREATE;
 	}
 	inst->set_scene_file_path(r_rec.scene_file_path);
+	scene_edits.prepare(inst, r_rec.history);
 
 	// Verify every decoded physics sidecar NodePath & RigidBody class exists on the instantiated scene BEFORE swap!
 	for (int i = 0; i < decoded_phys.bodies.size(); i++) {
@@ -2579,16 +2631,123 @@ Array AgentJournal::list_snapshots() const {
 	return out;
 }
 
-Error AgentJournal::scene_save(SceneTree *p_tree, const String &p_target_path, bool p_force, uint64_t p_steps_since_load, Dictionary &r_out, String &r_err) {
+Dictionary AgentJournal::describe_not_restored(SceneTree *p_tree, Node *p_scene_root) {
+	Array autoloads;
+	for (const KeyValue<StringName, ProjectSettings::AutoloadInfo> &autoload : ProjectSettings::get_singleton()->get_autoload_list()) {
+		if (p_tree->get_root()->get_node_or_null(NodePath(String(autoload.key)))) {
+			autoloads.push_back(String(autoload.key));
+		}
+	}
+	Array variables;
+	int variable_count = 0;
+	find_unstored_variables(p_scene_root, p_scene_root, variables, variable_count);
+	Dictionary out;
+	if (!autoloads.is_empty()) {
+		out["autoload_count"] = autoloads.size();
+		out["autoloads"] = autoloads.slice(0, 5);
+	}
+	if (variable_count > 0) {
+		out["script_variable_count"] = variable_count;
+		out["script_variables"] = variables;
+	}
+	return out;
+}
+
+// The UID that the file itself has. Outside the editor, ResourceLoader answers from a list that the editor wrote last, which may be old.
+static ResourceUID::ID get_file_uid(const String &p_path) {
+	const String ext = p_path.get_extension().to_lower();
+	if (!FileAccess::exists(p_path)) {
+		return ResourceLoader::get_resource_uid(p_path);
+	}
+	if (ext == "tscn" || ext == "tres") {
+		return ResourceFormatLoaderText::singleton->get_resource_uid(p_path);
+	}
+	if (FileAccess::exists(p_path + ".import")) {
+		return ResourceFormatImporter::get_singleton()->get_resource_uid(p_path);
+	}
+	if (FileAccess::exists(p_path + ".uid")) {
+		return ResourceUID::get_singleton()->text_to_id(FileAccess::get_file_as_string(p_path + ".uid").strip_edges());
+	}
+	if (ClassDB::is_resource_extension(ext)) {
+		Ref<ResourceFormatLoaderBinary> binary;
+		binary.instantiate();
+		return binary->get_resource_uid(p_path);
+	}
+	return ResourceLoader::get_resource_uid(p_path);
+}
+
+// Outside the editor nothing tells the saver the UIDs of the files that a scene refers to, so they would be dropped.
+class ScopedFileUIDs {
+	static inline String saved_path; // The saver also asks for the file that it is writing, which is still empty then.
+	static inline ResourceUID::ID saved_uid = ResourceUID::INVALID_ID;
+	static ResourceUID::ID get_uid(const String &p_path, bool p_generate) {
+		return ProjectSettings::get_singleton()->localize_path(p_path) == saved_path ? saved_uid : get_file_uid(p_path);
+	}
+
+public:
+	ScopedFileUIDs(const String &p_saved_path, ResourceUID::ID p_saved_uid) {
+		saved_path = ProjectSettings::get_singleton()->localize_path(p_saved_path);
+		saved_uid = p_saved_uid;
+		if (!Engine::get_singleton()->is_editor_hint()) {
+			ResourceSaver::set_get_resource_id_for_path(get_uid);
+		}
+	}
+	~ScopedFileUIDs() {
+		if (!Engine::get_singleton()->is_editor_hint()) {
+			ResourceSaver::set_get_resource_id_for_path(nullptr);
+		}
+	}
+};
+
+Error AgentJournal::scene_save(SceneTree *p_tree, const String &p_target_path, bool p_force, bool p_live, uint64_t p_steps_since_load, Dictionary &r_out, String &r_err) {
 	if (!p_tree || !p_tree->get_current_scene()) {
 		r_err = "no active current_scene to save";
 		return ERR_UNCONFIGURED;
 	}
-	if (p_steps_since_load > 0 && !p_force) {
+	Node *cur = p_tree->get_current_scene();
+	const Vector<String> dropped = scene_edits.get_dropped(cur);
+	if (!dropped.is_empty() && !p_live && !p_force && scene_edits.get_history(cur).edits.is_empty()) {
+		scene_edits.forget_dropped();
+		r_err = vformat("the edits of these nodes are gone, because the game reloaded or changed its scene after them: %s. There is nothing else to save. Repeat them if you still need them", String(", ").join(dropped));
+		return ERR_UNAUTHORIZED;
+	}
+	Vector<String> lost;
+	String conflict;
+	String script;
+	Node *edited = p_live ? nullptr : scene_edits.build(cur, lost, conflict, script);
+	const bool live = edited == nullptr;
+	struct FreeEdited {
+		Node *node;
+		~FreeEdited() {
+			if (node) {
+				memdelete(node);
+			}
+		}
+	} free_edited{ edited };
+
+	if (live) {
+		script = scene_edits.find_lost_script(cur, !p_force);
+	}
+	if (!script.is_empty()) {
+		r_err = vformat("script '%s' had an error when it was needed, so the scene came without it. Saving would delete it and its values from the file. Nothing was written. Repair the script, then call scene_load and repeat your edits", script);
+		return ERR_INVALID_DATA;
+	}
+	if (!conflict.is_empty()) {
+		r_err = vformat("scene edit conflict: the file still has another node called '%s', which the game removed or renamed after loading. Give your node a different name with node_set, then save again", conflict);
+		return ERR_ALREADY_IN_USE;
+	}
+	if (!lost.is_empty() && !p_force) {
+		r_err = vformat("some edits can't be saved: %s. Either the game made, replaced or moved these nodes after loading; or the setter of a script needs the running game; or a reloaded model brought them (import it and load the scene again first); or an instanced or inherited scene brings them, which only that scene can rename or delete. Pass force:true to save only the other edits", String(", ").join(lost));
+		return ERR_UNAUTHORIZED;
+	}
+	if (!live && !p_force && !scene_edits.get_history(cur).certain && !scene_edits.get_history(cur).edits.is_empty()) {
+		r_err = "the game put this scene in place itself and may have replaced nodes before the first edit, so the edits could reach the wrong nodes of the file. Repeat them after scene_load, or pass force:true with a new path and compare the files";
+		return ERR_UNAUTHORIZED;
+	}
+	if (live && !p_live && p_steps_since_load > 0 && !p_force) {
 		r_err = vformat("refusing to overwrite scene after %d stepped simulation frames (pass force:true to override)", int64_t(p_steps_since_load));
 		return ERR_UNAUTHORIZED;
 	}
-	Node *cur = p_tree->get_current_scene();
 	String target = p_target_path.is_empty() ? cur->get_scene_file_path() : p_target_path;
 	if (target.is_empty()) {
 		r_err = "scene has no scene_file_path; specify explicit res:// or user:// target path";
@@ -2601,11 +2760,14 @@ Error AgentJournal::scene_save(SceneTree *p_tree, const String &p_target_path, b
 		return path_err;
 	}
 
+	const Vector<String> not_stored = scene_edits.get_history(cur).not_stored;
+	const Ref<AgentSceneFile> source = scene_edits.get_history(cur).file;
+	const String expected = source.is_valid() && source->path == target.simplify_path() ? source->digest : String();
 	// Preserve existing scene UID outside the editor (where EditorFileSystem UID callback is absent).
 	ResourceUID::ID existing_uid = ResourceUID::INVALID_ID;
 	if (FileAccess::exists(target)) {
-		existing_uid = ResourceLoader::get_resource_uid(target);
-		if (!p_force) {
+		existing_uid = get_file_uid(target);
+		if (live && !p_force) {
 			Ref<PackedScene> existing = ResourceLoader::load(target, "PackedScene", ResourceFormatLoader::CACHE_MODE_IGNORE);
 			if (existing.is_valid() && existing->get_state().is_valid() && existing->get_state()->get_base_scene_state().is_valid()) {
 				r_err = "refusing to overwrite inherited scene (pass force:true to override)";
@@ -2617,9 +2779,11 @@ Error AgentJournal::scene_save(SceneTree *p_tree, const String &p_target_path, b
 	Ref<PackedScene> packed;
 	packed.instantiate();
 	Error pack_err = OK;
-	{
+	if (live) {
 		AgentRenderInspect::ScopedRestoreDebugDraw dd_guard;
 		pack_err = packed->pack(cur);
+	} else {
+		pack_err = packed->pack(edited);
 	}
 	if (pack_err != OK) {
 		r_err = vformat("PackedScene::pack failed (err=%d)", pack_err);
@@ -2635,7 +2799,11 @@ Error AgentJournal::scene_save(SceneTree *p_tree, const String &p_target_path, b
 	String stage_dir = initialized ? snapshots_dir : global_path.get_base_dir();
 	String stage_path = unique_stage_path(stage_dir, ".scene_save", ext);
 
-	Error save_err = ResourceSaver::save(packed, stage_path);
+	Error save_err = OK;
+	{
+		ScopedFileUIDs file_uids(stage_path, existing_uid);
+		save_err = ResourceSaver::save(packed, stage_path);
+	}
 	if (save_err != OK) {
 		DirAccess::remove_absolute(stage_path);
 		r_err = vformat("ResourceSaver::save failed (err=%d)", save_err);
@@ -2662,21 +2830,39 @@ Error AgentJournal::scene_save(SceneTree *p_tree, const String &p_target_path, b
 		return ERR_FILE_CANT_READ;
 	}
 	// Use standard 0644 mode for project scene files.
-	Error w_err = write_bytes_atomic(global_path, bytes.ptr(), static_cast<size_t>(bytes.size()), r_err, 0644);
+	Error w_err = write_bytes_atomic(global_path, bytes.ptr(), static_cast<size_t>(bytes.size()), r_err, 0644, p_force ? nullptr : &expected);
 	if (w_err != OK) {
 		return w_err;
 	}
 
+	// The game may hold this scene in memory and open it again from there.
+	if (const Ref<Resource> in_memory = ResourceCache::get_ref(target); in_memory.is_valid()) {
+		in_memory->reload_from_file();
+	}
 	cur->set_scene_file_path(target);
+	const String digest = sha256_hex(bytes.ptr(), static_cast<size_t>(bytes.size()));
+	scene_edits.saved(cur, target, digest, live ? Ref<PackedScene>(verify_res) : Ref<PackedScene>());
 	Dictionary log_d;
 	log_d["path"] = target;
 	log_d["bytes"] = int64_t(bytes.size());
-	log_mutation("scene_save", log_d);
+	if (log_mutation("scene_save", log_d) != OK) {
+		r_out["journal_error"] = "saved, but not written to the journal";
+	}
 
 	r_out["path"] = target;
 	r_out["format"] = ext;
+	r_out["saved"] = live ? "running scene" : "edits";
+	for (const String &path : dropped) {
+		lost.push_back(path + " (edited before the game reloaded or changed its scene)");
+	}
+	for (const String &place : not_stored) {
+		lost.push_back(place + " (a scene file doesn't store this value)");
+	}
+	if (!lost.is_empty()) {
+		r_out["not_saved"] = lost;
+	}
 	r_out["bytes"] = int64_t(bytes.size());
-	r_out["sha256"] = sha256_hex(bytes.ptr(), static_cast<size_t>(bytes.size()));
+	r_out["sha256"] = digest;
 	return OK;
 }
 
@@ -2692,6 +2878,7 @@ Error AgentJournal::scene_prepare_load(const String &p_scene_path, Node *&r_load
 		return ERR_FILE_NOT_FOUND;
 	}
 	Error load_err = OK;
+	const Ref<AgentSceneFile> source = AgentSceneFile::observe(p_scene_path);
 	Ref<Resource> res = ResourceLoader::load(p_scene_path, "PackedScene", ResourceFormatLoader::CACHE_MODE_IGNORE_DEEP, &load_err);
 	Ref<PackedScene> packed = res;
 	if (load_err != OK || packed.is_null()) {
@@ -2704,6 +2891,7 @@ Error AgentJournal::scene_prepare_load(const String &p_scene_path, Node *&r_load
 		return ERR_CANT_CREATE;
 	}
 	inst->set_scene_file_path(p_scene_path);
+	scene_edits.prepare(inst, { packed, {}, source });
 	r_loaded_node = inst;
 	r_resolved_res_path = p_scene_path;
 	return OK;

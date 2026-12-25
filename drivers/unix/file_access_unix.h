@@ -42,6 +42,7 @@ class FileAccessUnix : public FileAccess {
 	int flags = 0;
 	void check_errors(bool p_write = false) const;
 	mutable Error last_error = OK;
+	mutable bool read_failed = false; // The flag of the C library doesn't tell reading from writing.
 	String save_path;
 	String path;
 	String path_src;

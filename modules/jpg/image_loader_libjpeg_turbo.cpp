@@ -194,7 +194,7 @@ static Error _jpeg_turbo_save_func(const String &p_path, const Ref<Image> &p_img
 	ERR_FAIL_COND_V(data.size() == 0, FAILED);
 	ERR_FAIL_COND_V_MSG(!file->store_buffer(data.ptr(), data.size()), FAILED, "Failed writing jpg to file");
 
-	return OK;
+	return file->finish_writing();
 }
 
 ImageLoaderLibJPEGTurbo::ImageLoaderLibJPEGTurbo() {

@@ -257,7 +257,7 @@ bool FileAccessFilesystemJAndroid::store_buffer(const uint8_t *p_src, uint64_t p
 }
 
 Error FileAccessFilesystemJAndroid::get_error() const {
-	if (eof_reached()) {
+	if (is_open() && eof_reached()) {
 		return ERR_FILE_EOF;
 	}
 	return OK;

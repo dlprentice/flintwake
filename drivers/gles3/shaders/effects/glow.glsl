@@ -56,25 +56,32 @@ in vec2 uv_interp;
 
 layout(location = 0) out vec4 frag_color;
 
+#ifdef MODE_FILTER
+// One invalid pixel would spread over a large area. A shader makes these with pow() of a negative number, for example.
+vec3 drop_invalid(vec3 color) {
+	return any(isnan(color)) ? vec3(0.0) : clamp(color, vec3(0.0), vec3(65504.0));
+}
+#endif // MODE_FILTER
+
 void main() {
 #ifdef MODE_FILTER
 	// Note, we read from an image with double resolution, so we average those out
 #ifdef USE_MULTIVIEW
 	vec2 half_pixel = pixel_size * 0.5;
 	vec3 uv = vec3(uv_interp, view);
-	vec3 color = textureLod(source_color, uv, 0.0).rgb * 4.0;
-	color += textureLod(source_color, uv - vec3(half_pixel, 0.0), 0.0).rgb;
-	color += textureLod(source_color, uv + vec3(half_pixel, 0.0), 0.0).rgb;
-	color += textureLod(source_color, uv - vec3(half_pixel.x, -half_pixel.y, 0.0), 0.0).rgb;
-	color += textureLod(source_color, uv + vec3(half_pixel.x, -half_pixel.y, 0.0), 0.0).rgb;
+	vec3 color = drop_invalid(textureLod(source_color, uv, 0.0).rgb) * 4.0;
+	color += drop_invalid(textureLod(source_color, uv - vec3(half_pixel, 0.0), 0.0).rgb);
+	color += drop_invalid(textureLod(source_color, uv + vec3(half_pixel, 0.0), 0.0).rgb);
+	color += drop_invalid(textureLod(source_color, uv - vec3(half_pixel.x, -half_pixel.y, 0.0), 0.0).rgb);
+	color += drop_invalid(textureLod(source_color, uv + vec3(half_pixel.x, -half_pixel.y, 0.0), 0.0).rgb);
 #else
 	vec2 half_pixel = pixel_size * 0.5;
 	vec2 uv = uv_interp;
-	vec3 color = textureLod(source_color, uv, 0.0).rgb * 4.0;
-	color += textureLod(source_color, uv - half_pixel, 0.0).rgb;
-	color += textureLod(source_color, uv + half_pixel, 0.0).rgb;
-	color += textureLod(source_color, uv - vec2(half_pixel.x, -half_pixel.y), 0.0).rgb;
-	color += textureLod(source_color, uv + vec2(half_pixel.x, -half_pixel.y), 0.0).rgb;
+	vec3 color = drop_invalid(textureLod(source_color, uv, 0.0).rgb) * 4.0;
+	color += drop_invalid(textureLod(source_color, uv - half_pixel, 0.0).rgb);
+	color += drop_invalid(textureLod(source_color, uv + half_pixel, 0.0).rgb);
+	color += drop_invalid(textureLod(source_color, uv - vec2(half_pixel.x, -half_pixel.y), 0.0).rgb);
+	color += drop_invalid(textureLod(source_color, uv + vec2(half_pixel.x, -half_pixel.y), 0.0).rgb);
 #endif // USE_MULTIVIEW
 	color /= luminance_multiplier * 8.0;
 

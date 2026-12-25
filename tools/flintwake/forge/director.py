@@ -380,7 +380,7 @@ class DirectorSidecar:
             return None, f"invalid_argument_type:{exc}"
 
         state_mutating = self._is_state_mutating(tool, args)
-        if (is_mut or state_mutating) and self.policy.read_only:
+        if self.policy.read_only and (state_mutating or (is_mut and tool != "capture_frame")):  # A plain picture changes nothing.
             return None, f"read_only_mode_blocks_mutation:{tool}"
 
         if state_mutating and self._mutations_executed >= self.policy.max_mutations_per_session:

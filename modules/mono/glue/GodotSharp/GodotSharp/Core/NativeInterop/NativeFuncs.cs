@@ -75,12 +75,14 @@ namespace Godot.NativeInterop
 
         internal static partial void godotsharp_internal_object_disposed(IntPtr ptr, IntPtr gcHandleToFree);
 
-        internal static partial void godotsharp_internal_refcounted_disposed(IntPtr ptr, IntPtr gcHandleToFree,
+        internal static partial godot_bool godotsharp_internal_refcounted_disposed(IntPtr ptr, IntPtr ownGCHandle,
             godot_bool isFinalizer);
 
         internal static partial Error godotsharp_internal_signal_awaiter_connect(IntPtr source,
             in godot_string_name signal,
             IntPtr target, IntPtr awaiterHandlePtr);
+
+        internal static partial IntPtr godotsharp_internal_construct(IntPtr p_constructor);
 
         internal static partial void godotsharp_internal_tie_native_managed_to_unmanaged(IntPtr gcHandleIntPtr,
             IntPtr unmanaged, in godot_string_name nativeName, godot_bool refCounted);
@@ -96,8 +98,8 @@ namespace Godot.NativeInterop
 
         internal static partial IntPtr godotsharp_internal_unmanaged_get_instance_binding_managed(IntPtr p_unmanaged);
 
-        internal static partial IntPtr godotsharp_internal_unmanaged_instance_binding_create_managed(IntPtr p_unmanaged,
-            IntPtr oldGCHandlePtr);
+        internal static partial godot_bool godotsharp_internal_unmanaged_instance_binding_let_go_of_managed(IntPtr p_unmanaged,
+            IntPtr gcHandlePtr);
 
         internal static partial void godotsharp_internal_new_csharp_script(godot_ref* r_dest);
 

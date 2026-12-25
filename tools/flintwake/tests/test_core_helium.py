@@ -17,7 +17,6 @@ Proves all 4 upgrades independently with Vulkan syncval (`--gpu-validation=sync`
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -27,6 +26,9 @@ import struct
 import subprocess
 import sys
 import zlib
+
+from gpu_queue import exclusive_card
+from test_api_compatibility import EXPECTED_CORE_HASH, EXPECTED_EDITOR_HASH
 
 from phase1b_verify import (
     FlintwakeMcpClient,
@@ -45,8 +47,6 @@ from phase2c_verify import (
 )
 
 QA_DIR = pathlib.Path("/var/tmp/flintwake-qa-helium")
-EXPECTED_CORE_HASH = "3328341454"
-EXPECTED_EDITOR_HASH = "4127424438"
 
 
 def isolated_env(extra_vk: bool = False) -> dict[str, str]:
@@ -171,7 +171,7 @@ def start_mcp_engine(editor: pathlib.Path, proj: pathlib.Path, work: pathlib.Pat
     return proc, sock_path, ev_path, ev_fd
 
 
-def test_schema_and_hashes(editor: pathlib.Path) -> None:
+def check_schema_and_hashes(editor: pathlib.Path) -> None:
     print("[HELIUM-0] Checking MCP schema budget (23/23, <=3000 tokens) & ClassDB hashes...", flush=True)
     work = QA_DIR / "schema-hashes"
     if work.exists():
@@ -754,12 +754,13 @@ def run_fog_blend_case(editor: pathlib.Path, method: str, use_vol_fog: bool, use
         "custom_disabled": "shader_type spatial;\nrender_mode unshaded, fog_blend, fog_disabled;\nvoid fragment() { ALBEDO = vec3(0.4, 0.4, 0.4); FOG = vec4(1.0, 0.0, 0.0, 0.5); }\n",
         "custom_identity": "shader_type spatial;\nrender_mode unshaded, fog_blend;\nvoid fragment() { ALBEDO = vec3(0.4, 0.4, 0.4); if (false) { FOG = vec4(1.0, 0.0, 0.0, 1.0); } }\n",
         "fog_neg_a": "shader_type spatial;\nrender_mode unshaded, fog_blend;\nvoid fragment() { ALBEDO = vec3(0.4, 0.4, 0.4); FOG = vec4(1.0, 0.0, 0.0, -2.0); }\n",
-        "fog_over_a": "shader_type spatial;\nrender_mode unshaded, fog_blend;\nvoid fragment() { ALBEDO = vec3(0.4, 0.4, 0.4); FOG = vec4(1.0, 0.0, 0.0, 2.0); }\n",
+        "fog_over_a": "shader_type spatial;\nrender_mode unshaded, fog_blend;\nvoid fragment() { ALBEDO = vec3(0.4, 0.4, 0.4); FOG = vec4(0.5, 0.0, 0.0, 2.0); }\n",
+        "fog_full_a": "shader_type spatial;\nrender_mode unshaded, fog_blend;\nvoid fragment() { ALBEDO = vec3(0.4, 0.4, 0.4); FOG = vec4(0.5, 0.0, 0.0, 1.0); }\n",
     }
     for sname, scode in shaders.items():
         (proj / f"{sname}.gdshader").write_text(scode)
 
-    # Validate all 7 shaders via headless --validate-shaders
+    # Validate all 8 shaders via headless --validate-shaders
     val = subprocess.run(
         [str(editor), "--headless", "--path", str(proj), "--validate-shaders"],
         env=isolated_env(),
@@ -833,7 +834,7 @@ def run_fog_blend_case(editor: pathlib.Path, method: str, use_vol_fog: bool, use
         "\t\tref_mi.mesh = q\n"
         "\t\tref_mi.position = Vector3(wx, -1.2, -20.0)\n"
         "\t\tvar rsm := ShaderMaterial.new()\n"
-        "\t\trsm.shader = env_shader\n"
+        "\t\trsm.shader = load('res://fog_full_a.gdshader') if names[i] == 'fog_over_a' else env_shader\n"
         "\t\tref_mi.material_override = rsm\n"
         "\t\tadd_child(ref_mi)\n"
     )
@@ -879,12 +880,17 @@ def run_fog_blend_case(editor: pathlib.Path, method: str, use_vol_fog: bool, use
             assert px["fog_over_a"][2] <= 5, f"FOG.a=2.0 failed to clamp/block unfogged blue ALBEDO: {px['fog_over_a']}"
         if not use_depth_fog:
             assert px["fog_over_a"][1] <= 5, f"FOG.a=2.0 failed to clamp/block unfogged green ALBEDO: {px['fog_over_a']}"
-        assert px["fog_over_a"][0] >= px["custom_blend"][0], (px["fog_over_a"], px["custom_blend"])
+        # The tile below has FOG.a=1.0. Without the limit red would change too: 0.5 of full red is far from both ends of the scale.
+        for c in range(3):
+            assert abs(px["fog_over_a"][c] - ref_px["fog_over_a"][c]) <= 3, (px["fog_over_a"], ref_px["fog_over_a"])
+        assert 60 <= px["fog_over_a"][0] <= 230, px["fog_over_a"]
         # 6. fog_blend preserves BOTH custom red AND active environment fog channels, AND attenuates unfogged ALBEDO
         cb_ref = ref_px["custom_blend"]
         assert px["custom_blend"][0] > cb_ref[0] + 15, (px["custom_blend"], cb_ref)
         if use_depth_fog:
-            assert cb_ref[1] > px["custom_disabled"][1] and px["custom_blend"][1] > 40, (cb_ref, px["custom_blend"])
+            # The gray of the surface alone is far above 40. Only the fog of the environment, in front of the shader's own, gives more than this.
+            assert cb_ref[1] > px["custom_disabled"][1] and px["custom_blend"][1] > px["custom_replace"][1] + 20, (cb_ref, px["custom_blend"], px["custom_replace"])
+            assert px["fog_over_a"][1] > 100, px["fog_over_a"]
         else:
             assert px["custom_blend"][1] < cb_ref[1] - 20, (px["custom_blend"], cb_ref)
         if use_vol_fog:
@@ -893,7 +899,7 @@ def run_fog_blend_case(editor: pathlib.Path, method: str, use_vol_fog: bool, use
                 # verify volumetric blue survives even when FOG.a=2.0 (clamped to 1.0) completely blocks ALBEDO.
                 assert px["custom_blend"][2] > 40 and px["fog_over_a"][2] > 40, (px["custom_blend"], px["fog_over_a"])
             else:
-                assert cb_ref[2] > px["custom_disabled"][2] and px["custom_blend"][2] > 40, (cb_ref, px["custom_blend"])
+                assert cb_ref[2] > px["custom_disabled"][2] and px["custom_blend"][2] > px["custom_replace"][2] + 20, (cb_ref, px["custom_blend"], px["custom_replace"])
         else:
             assert px["custom_blend"][2] < cb_ref[2] - 20, (px["custom_blend"], cb_ref)
         print(f"  PASS [{label}]", flush=True)
@@ -904,7 +910,7 @@ def run_fog_blend_case(editor: pathlib.Path, method: str, use_vol_fog: bool, use
     assert_clean_syncval_log(ev_path, label)
 
 
-def test_png_preserve_16bit(editor: pathlib.Path) -> None:
+def check_png_preserve_16bit(editor: pathlib.Path) -> None:
     print("[HELIUM-4] Testing opt-in png/preserve_16bit (default false vs true + live GPU R16_UNORM)...", flush=True)
     work = QA_DIR / "png-16bit"
     if work.exists():
@@ -1275,11 +1281,10 @@ def test_png_preserve_16bit(editor: pathlib.Path) -> None:
 def main() -> int:
     editor = find_editor_bin()
     QA_DIR.mkdir(parents=True, exist_ok=True)
-    test_schema_and_hashes(editor)
+    check_schema_and_hashes(editor)
 
     GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with open(GPU_LOCK, "w") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         run_shadow_and_diag_case(editor, "forward_plus")
         run_shadow_and_diag_case(editor, "mobile")
         run_volumetric_fog_shadow_toggle_test(editor)
@@ -1289,7 +1294,7 @@ def main() -> int:
         run_fog_blend_case(editor, "forward_plus", use_vol_fog=True, use_depth_fog=False, legacy_blend=False)
         run_fog_blend_case(editor, "forward_plus", use_vol_fog=True, use_depth_fog=True, legacy_blend=True)
         run_fog_blend_case(editor, "mobile", use_vol_fog=False, use_depth_fog=True, legacy_blend=False)
-        test_png_preserve_16bit(editor)
+        check_png_preserve_16bit(editor)
 
     print("CORE_HELIUM_ALL_PASS", flush=True)
     return 0

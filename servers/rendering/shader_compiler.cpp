@@ -955,7 +955,8 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 						}
 					}
 				}
-				if (!param_found && shader->uniforms.has(vnode->name)) {
+				// A local variable may share its name with a uniform that is declared further down.
+				if (!param_found && !vnode->is_local && shader->uniforms.has(vnode->name)) {
 					//its a uniform!
 					const ShaderLanguage::ShaderNode::Uniform &u = shader->uniforms[vnode->name];
 					if (u.is_texture()) {
@@ -1089,7 +1090,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 						}
 					}
 				}
-				if (!param_found && shader->uniforms.has(anode->name)) {
+				if (!param_found && !anode->is_local && shader->uniforms.has(anode->name)) {
 					//its a uniform!
 					const ShaderLanguage::ShaderNode::Uniform &u = shader->uniforms[anode->name];
 					if (u.is_texture()) {

@@ -125,6 +125,14 @@ public partial struct Variant : IDisposable
         GC.KeepAlive(_obj);
     }
 
+    // The conversions hand native code a copy of NativeVar. This keeps its owner alive until they are done with it.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private readonly T Keep<T>(T result)
+    {
+        KeepAlive();
+        return result;
+    }
+
     public void Dispose()
     {
         _disposer?.Dispose();
@@ -193,216 +201,216 @@ public partial struct Variant : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool AsBool() =>
-        VariantUtils.ConvertToBool((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToBool((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public char AsChar() =>
-        (char)VariantUtils.ConvertToUInt16((godot_variant)NativeVar);
+        Keep((char)VariantUtils.ConvertToUInt16((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public sbyte AsSByte() =>
-        VariantUtils.ConvertToInt8((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToInt8((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public short AsInt16() =>
-        VariantUtils.ConvertToInt16((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToInt16((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int AsInt32() =>
-        VariantUtils.ConvertToInt32((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToInt32((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long AsInt64() =>
-        VariantUtils.ConvertToInt64((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToInt64((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte AsByte() =>
-        VariantUtils.ConvertToUInt8((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToUInt8((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ushort AsUInt16() =>
-        VariantUtils.ConvertToUInt16((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToUInt16((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public uint AsUInt32() =>
-        VariantUtils.ConvertToUInt32((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToUInt32((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ulong AsUInt64() =>
-        VariantUtils.ConvertToUInt64((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToUInt64((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float AsSingle() =>
-        VariantUtils.ConvertToFloat32((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToFloat32((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double AsDouble() =>
-        VariantUtils.ConvertToFloat64((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToFloat64((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public string AsString() =>
-        VariantUtils.ConvertToString((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToString((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector2 AsVector2() =>
-        VariantUtils.ConvertToVector2((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToVector2((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector2I AsVector2I() =>
-        VariantUtils.ConvertToVector2I((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToVector2I((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Rect2 AsRect2() =>
-        VariantUtils.ConvertToRect2((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToRect2((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Rect2I AsRect2I() =>
-        VariantUtils.ConvertToRect2I((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToRect2I((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Transform2D AsTransform2D() =>
-        VariantUtils.ConvertToTransform2D((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToTransform2D((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector3 AsVector3() =>
-        VariantUtils.ConvertToVector3((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToVector3((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector3I AsVector3I() =>
-        VariantUtils.ConvertToVector3I((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToVector3I((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Basis AsBasis() =>
-        VariantUtils.ConvertToBasis((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToBasis((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Quaternion AsQuaternion() =>
-        VariantUtils.ConvertToQuaternion((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToQuaternion((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Transform3D AsTransform3D() =>
-        VariantUtils.ConvertToTransform3D((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToTransform3D((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector4 AsVector4() =>
-        VariantUtils.ConvertToVector4((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToVector4((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector4I AsVector4I() =>
-        VariantUtils.ConvertToVector4I((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToVector4I((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Projection AsProjection() =>
-        VariantUtils.ConvertToProjection((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToProjection((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Aabb AsAabb() =>
-        VariantUtils.ConvertToAabb((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToAabb((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Color AsColor() =>
-        VariantUtils.ConvertToColor((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToColor((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Plane AsPlane() =>
-        VariantUtils.ConvertToPlane((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToPlane((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Callable AsCallable() =>
-        VariantUtils.ConvertToCallable((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToCallable((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Signal AsSignal() =>
-        VariantUtils.ConvertToSignal((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToSignal((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte[] AsByteArray() =>
-        VariantUtils.ConvertAsPackedByteArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedByteArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int[] AsInt32Array() =>
-        VariantUtils.ConvertAsPackedInt32ArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedInt32ArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long[] AsInt64Array() =>
-        VariantUtils.ConvertAsPackedInt64ArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedInt64ArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float[] AsFloat32Array() =>
-        VariantUtils.ConvertAsPackedFloat32ArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedFloat32ArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double[] AsFloat64Array() =>
-        VariantUtils.ConvertAsPackedFloat64ArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedFloat64ArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public string[] AsStringArray() =>
-        VariantUtils.ConvertAsPackedStringArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedStringArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector2[] AsVector2Array() =>
-        VariantUtils.ConvertAsPackedVector2ArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedVector2ArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector3[] AsVector3Array() =>
-        VariantUtils.ConvertAsPackedVector3ArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedVector3ArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector4[] AsVector4Array() =>
-        VariantUtils.ConvertAsPackedVector4ArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedVector4ArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Color[] AsColorArray() =>
-        VariantUtils.ConvertAsPackedColorArrayToSystemArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertAsPackedColorArrayToSystemArray((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public T[] AsGodotObjectArray<T>()
         where T : GodotObject =>
-        VariantUtils.ConvertToSystemArrayOfGodotObject<T>((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToSystemArrayOfGodotObject<T>((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Collections.Dictionary<TKey, TValue> AsGodotDictionary<[MustBeVariant] TKey, [MustBeVariant] TValue>() =>
-        VariantUtils.ConvertToDictionary<TKey, TValue>((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToDictionary<TKey, TValue>((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Collections.Array<T> AsGodotArray<[MustBeVariant] T>() =>
-        VariantUtils.ConvertToArray<T>((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToArray<T>((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public StringName[] AsSystemArrayOfStringName() =>
-        VariantUtils.ConvertToSystemArrayOfStringName((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToSystemArrayOfStringName((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public NodePath[] AsSystemArrayOfNodePath() =>
-        VariantUtils.ConvertToSystemArrayOfNodePath((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToSystemArrayOfNodePath((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Rid[] AsSystemArrayOfRid() =>
-        VariantUtils.ConvertToSystemArrayOfRid((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToSystemArrayOfRid((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public GodotObject AsGodotObject() =>
-        VariantUtils.ConvertToGodotObject((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToGodotObject((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public StringName AsStringName() =>
-        VariantUtils.ConvertToStringName((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToStringName((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public NodePath AsNodePath() =>
-        VariantUtils.ConvertToNodePath((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToNodePath((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Rid AsRid() =>
-        VariantUtils.ConvertToRid((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToRid((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Collections.Dictionary AsGodotDictionary() =>
-        VariantUtils.ConvertToDictionary((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToDictionary((godot_variant)NativeVar));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Collections.Array AsGodotArray() =>
-        VariantUtils.ConvertToArray((godot_variant)NativeVar);
+        Keep(VariantUtils.ConvertToArray((godot_variant)NativeVar));
 
     // Explicit conversion operators to supported types
 

@@ -49,11 +49,13 @@
 #include "core/io/image_loader.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
+#include "core/math/random_pcg.h"
 #include "core/object/class_db.h"
 #include "core/object/message_queue.h"
 #include "core/object/script_language.h"
 #include "core/os/os.h"
 #include "core/os/process_id.h"
+#include "core/os/shutdown_progress.h"
 #include "core/os/time.h"
 #include "core/profiling/profiling.h"
 #include "core/register_core_types.h"
@@ -161,6 +163,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -315,8 +318,11 @@ static int audio_output_latency = 0;
 static bool disable_render_loop = false;
 static int fixed_fps = -1;
 static bool sim_clock = false;
+static uint64_t random_seed = 0;
+static bool random_seed_set = false;
 static int configured_error_fd = -1;
 static MovieWriter *movie_writer = nullptr;
+static bool movie_writer_missing = false; // A recording was asked for in a file type that nothing can write.
 static bool disable_vsync = false;
 static bool print_fps = false;
 #ifdef TOOLS_ENABLED
@@ -747,6 +753,66 @@ bool allocate_exclusive_staging_dir_win32(const String &p_tmp_root_canon, const 
 }
 #endif
 
+#ifdef UNIX_ENABLED
+// Copies with this name are locked for as long as their run lives. Older builds left the last part out and don't lock.
+constexpr const char *STAGING_NAME = "flintwake-nowrite-held-";
+int no_write_staging_fd = -1; // Holds the lock.
+
+bool is_same_dir_posix(int p_fd, const char *p_path) {
+	struct stat opened = {};
+	struct stat named = {};
+	return ::fstat(p_fd, &opened) == 0 && ::lstat(p_path, &named) == 0 && opened.st_dev == named.st_dev && opened.st_ino == named.st_ino && opened.st_uid == ::geteuid();
+}
+
+// The system lets go of the lock when this process ends, however it ends.
+bool create_locked_staging_dir_posix(const String &p_tmp_root, String &r_dir, int &r_fd) {
+	for (int attempt = 0; attempt < 16; attempt++) {
+		CharString path = p_tmp_root.path_join(String(STAGING_NAME) + "XXXXXX").utf8();
+		if (!::mkdtemp(path.ptrw())) {
+			return false;
+		}
+		const int fd = ::open(path.get_data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0) {
+			return false;
+		}
+		while (::flock(fd, LOCK_EX) != 0 && errno == EINTR) {
+		}
+		if (is_same_dir_posix(fd, path.get_data())) {
+			r_dir = String::utf8(path.get_data());
+			r_fd = fd;
+			return true;
+		}
+		::close(fd); // Another run took the new folder for an abandoned one before it was locked.
+	}
+	return false;
+}
+
+// Removes the copies of runs that were killed. If the lock is held, the run is still going on.
+void remove_abandoned_staging_dirs_posix(const String &p_tmp_root) {
+	DIR *dir = ::opendir(p_tmp_root.utf8().get_data());
+	if (!dir) {
+		return;
+	}
+	Vector<String> found;
+	while (const struct dirent *entry = ::readdir(dir)) {
+		if (strncmp(entry->d_name, STAGING_NAME, strlen(STAGING_NAME)) == 0) {
+			found.push_back(p_tmp_root.path_join(String::utf8(entry->d_name)));
+		}
+	}
+	::closedir(dir);
+	for (const String &path : found) {
+		const int fd = ::open(path.utf8().get_data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0) {
+			continue;
+		}
+		if (::flock(fd, LOCK_EX | LOCK_NB) == 0 && is_same_dir_posix(fd, path.utf8().get_data())) {
+			remove_tree_posix(path);
+		}
+		::close(fd);
+	}
+}
+#endif
+
 void cleanup_no_write_staging() {
 	if (no_write_staging_dir.is_empty()) {
 		return;
@@ -759,6 +825,8 @@ void cleanup_no_write_staging() {
 #endif
 #ifdef UNIX_ENABLED
 	remove_tree_posix(no_write_staging_dir);
+	::close(no_write_staging_fd);
+	no_write_staging_fd = -1;
 #elif defined(WINDOWS_ENABLED)
 	String stage_win = no_write_staging_dir.replace_char('/', '\\');
 	Char16String w = stage_win.utf16();
@@ -1059,12 +1127,14 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--rendering-method <renderer>", "Renderer name. Requires driver support.\n");
 	print_help_option("--rendering-driver <driver>", "Rendering driver (depends on display driver).\n");
 	print_help_option("--gpu-index <device_index>", "Use a specific GPU (only available on the Forward+/Mobile renderers; run with --verbose to get a list of available devices).\n");
+	print_help_option("--gpu <name>", "Use the GPU whose name contains this text, such as \"nvidia\", and refuse to start without it (only available on the Forward+/Mobile renderers, no effect with --headless).\n");
 	print_help_option("--text-driver <driver>", "Text driver (used for font rendering, bidirectional support and shaping).\n");
 	print_help_option("--tablet-driver <driver>", "Pen tablet input driver.\n");
 	print_help_option("--headless", "Enable headless mode (--display-driver headless --audio-driver Dummy). Useful for servers and with --script.\n");
 	print_help_option("--log-file <file>", "Write output/error log to the specified path instead of the default location defined by the project.\n");
 	print_help_option("", "<file> path should be absolute or relative to the project directory.\n");
 	print_help_option("--error-fd <fd>", "Stream structured JSONL engine/script/shader errors to an inherited writable file descriptor (>2).\n");
+	print_help_option("--fail-on-error", "Exit with code 1 if any engine, script or shader error was recorded and the project didn't set an exit code itself.\n");
 #if defined(LINUXBSD_ENABLED) || defined(WINDOWS_ENABLED)
 	print_help_option("--isolated-xdg <dir>", "Isolate user config/data/cache under <dir>/{config,data,cache} (Windows maps APPDATA=config, LOCALAPPDATA=cache).\n");
 #endif
@@ -1075,7 +1145,7 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--agent-journal <dir>", "Directory for durable Baku scene snapshots and captures (default: user://flintwake_journal).\n");
 	print_help_option("--dump-mcp-schema", "Print the exact MCP tools/list JSON schema to stdout and exit.\n");
 	print_help_option("--dump-skills <dir>", "Generate live-introspected Flintwake agent skills (SKILL.md, tools_reference.md, classdb_summary.json) into <dir> and exit.\n");
-	print_help_option("--validate-shaders [res://path]", "Headless pre-validation of project .gdshader files (JSONL to --error-fd, JSON summary to stdout, exit 1 on failure).\n");
+	print_help_option("--validate-shaders [res://path]", "Headless check of .gdshader files and of shaders inside .tscn and .tres files, for the running renderer (JSONL to --error-fd, JSON summary to stdout, exit 1 on failure).\n");
 #endif
 	print_help_option("--write-movie <file>", "Write a video to the specified path (usually with .avi or .png extension).\n");
 	print_help_option("", "--fixed-fps is forced when enabled, but it can be used to change movie FPS.\n");
@@ -1141,7 +1211,8 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--disable-render-loop", "Disable render loop so rendering only occurs when called explicitly from script.\n");
 	print_help_option("--disable-crash-handler", "Disable crash handler when supported by the platform code.\n");
 	print_help_option("--fixed-fps <fps>", "Force a fixed number of frames per second. This setting disables real-time synchronization.\n");
-	print_help_option("--sim-clock", "Enable deterministic rational SimClock (exact physics accumulator and virtualized script Time.get_ticks_*, defaults to 60 FPS if --fixed-fps is unset).\n");
+	print_help_option("--sim-clock", "Enable deterministic rational SimClock (exact physics accumulator and virtualized script Time.get_ticks_*, defaults to 60 FPS if --fixed-fps is unset). Random numbers are the same in every run.\n");
+	print_help_option("--random-seed <number>", "Same random numbers in every run with this number, also after randomize() (--sim-clock uses 0 by default).\n");
 	print_help_option("--delta-smoothing <enable>", "Enable or disable frame delta smoothing [\"enable\", \"disable\"].\n");
 	print_help_option("--print-fps", "Print the frames per second to the stdout.\n");
 #ifdef TOOLS_ENABLED
@@ -1220,7 +1291,6 @@ Error Main::test_setup() {
 	OS::get_singleton()->initialize();
 
 	CoreGlobals::print_ready = true;
-	const String startup_cwd = OS::get_singleton()->get_cwd();
 
 	engine = memnew(Engine);
 
@@ -1510,13 +1580,16 @@ int Main::test_entrypoint(int argc, char *argv[], bool &tests_need_run) {
 
 Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_phase) {
 	GodotProfileZone("setup");
+	ErrorPipe::set_fail_on_error(false);
 	Thread::make_main_thread();
 	set_current_thread_safe_for_nodes(true);
 
 	OS::get_singleton()->initialize();
 
 	CoreGlobals::print_ready = true;
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
 	const String startup_cwd = OS::get_singleton()->get_cwd();
+#endif
 
 #if !defined(OVERRIDE_PATH_ENABLED) && !defined(TOOLS_ENABLED)
 	String old_cwd = OS::get_singleton()->get_cwd();
@@ -1689,7 +1762,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			}
 		}
 		// If gpu is specified, both editor and debug instances started from editor will inherit.
-		if (arg == "--gpu-index") {
+		if (arg == "--gpu-index" || arg == "--gpu") {
 			if (N) {
 				const String &next_arg = N->get();
 				forwardable_cli_arguments[CLI_SCOPE_TOOL].push_back(arg);
@@ -1908,6 +1981,14 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				N = N->next();
 			} else {
 				OS::get_singleton()->print("Missing GPU index argument, aborting.\n");
+				goto error;
+			}
+		} else if (arg == "--gpu") {
+			if (N && !N->get().is_empty()) {
+				Engine::singleton->gpu_name = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing name for --gpu, aborting.\n");
 				goto error;
 			}
 		} else if (arg == "--gpu-validation") {
@@ -2152,6 +2233,8 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				goto error;
 			}
 			configured_error_fd = error_fd;
+		} else if (arg == "--fail-on-error") {
+			ErrorPipe::set_fail_on_error(true);
 		} else if (arg == "--mcp-socket" || arg.begins_with("--mcp-socket=")) {
 			if (arg.begins_with("--mcp-socket=")) {
 				mcp_socket_path = arg.substr(13);
@@ -2177,6 +2260,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		} else if (arg == "--dump-mcp-schema") {
 			dump_mcp_schema = true;
 		} else if (arg == "--dump-skills" || arg.begins_with("--dump-skills=")) {
+#ifndef MODULE_AGENT_BRIDGE_ENABLED
+			OS::get_singleton()->print("Error: --dump-skills requires a build with module_agent_bridge_enabled=yes. Aborting.\n");
+			goto error;
+#else
 			String raw_dir;
 			if (arg.begins_with("--dump-skills=")) {
 				raw_dir = arg.substr(14);
@@ -2187,10 +2274,6 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				OS::get_singleton()->print("Missing directory argument for --dump-skills, aborting.\n");
 				goto error;
 			}
-#ifndef MODULE_AGENT_BRIDGE_ENABLED
-			OS::get_singleton()->print("Error: --dump-skills requires a build with module_agent_bridge_enabled=yes. Aborting.\n");
-			goto error;
-#else
 			raw_dir = raw_dir.strip_edges();
 			if (raw_dir.is_empty()) {
 				OS::get_singleton()->print("Error: --dump-skills directory cannot be empty. Aborting.\n");
@@ -2741,6 +2824,15 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			}
 		} else if (arg == "--sim-clock") {
 			sim_clock = true;
+		} else if (arg == "--random-seed") {
+			if (N && N->get().is_valid_int()) {
+				random_seed = uint64_t(N->get().to_int());
+				random_seed_set = true;
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing or invalid number for --random-seed, aborting.\n");
+				goto error;
+			}
 		} else if (arg == "--write-movie") {
 			if (N) {
 				Engine::get_singleton()->set_write_movie_path(N->get());
@@ -2983,6 +3075,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		Engine::get_singleton()->set_sim_clock_ticks_usec(0);
 		Engine::get_singleton()->set_sim_clock_enabled(true);
 	}
+	if (sim_clock || random_seed_set) {
+		RandomPCG::set_run_seed(random_seed);
+	}
+	Engine::get_singleton()->set_frame_time_fixed(fixed_fps > 0);
 #ifdef MODULE_AGENT_BRIDGE_ENABLED
 	AgentBridgeHooks::set_runtime_config(fixed_fps, profile_gpu);
 	AgentBridgeHooks::set_edge_clear_callback([](bool p_bump_physics, bool p_bump_process) {
@@ -3121,18 +3217,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 					tmp_root_canon.utf8().get_data(), src_proj_canon.utf8().get_data());
 			goto error;
 		}
-		String tmpl_str = tmp_root_canon.path_join("flintwake-nowrite-XXXXXX");
-		CharString tmpl_u8 = tmpl_str.utf8();
-		Vector<char> tmpl_buf;
-		tmpl_buf.resize(tmpl_u8.length() + 1);
-		memcpy(tmpl_buf.ptrw(), tmpl_u8.get_data(), size_t(tmpl_u8.length()) + 1);
-		char *created = ::mkdtemp(tmpl_buf.ptrw());
-		if (!created) {
+		remove_abandoned_staging_dirs_posix(tmp_root_canon);
+		String stage_dir;
+		if (!create_locked_staging_dir_posix(tmp_root_canon, stage_dir, no_write_staging_fd)) {
 			OS::get_singleton()->print("Error: --no-write-project failed to exclusively allocate staging dir under '%s'. Aborting.\n",
 					tmp_root_canon.utf8().get_data());
 			goto error;
 		}
-		String stage_dir = String::utf8(created);
 		// Register ownership immediately after exclusive mkdtemp creation so goto error always cleans up.
 		original_project_path = src_proj_canon;
 		saved_initial_cwd = initial_cwd;
@@ -3143,14 +3234,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			OS::get_singleton()->print("Error: --no-write-project failed to open source project dir '%s'. Aborting.\n", src_proj_canon.utf8().get_data());
 			goto error;
 		}
-		int stage_fd = ::open(created, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-		if (stage_fd < 0) {
-			::close(src_fd);
-			OS::get_singleton()->print("Error: --no-write-project failed to open staging dir '%s'. Aborting.\n", stage_dir.utf8().get_data());
-			goto error;
-		}
-		bool copy_ok = copy_tree_writable_posix(src_fd, stage_fd, src_proj_canon, src_proj_canon, true);
-		::close(stage_fd);
+		bool copy_ok = copy_tree_writable_posix(src_fd, no_write_staging_fd, src_proj_canon, src_proj_canon, true);
 		if (!copy_ok) {
 			OS::get_singleton()->print("Error: --no-write-project failed to stage project copy at '%s'. Aborting.\n", stage_dir.utf8().get_data());
 			goto error;
@@ -4666,8 +4750,8 @@ Error Main::setup2(bool p_show_boot_logo) {
 
 			// We can't use this display server, try other ones as fallback.
 			// Never silently fall back from an explicit offscreen request to a visible desktop window,
-			// never silently fall back when --gpu-validation=sync failed, and skip headless/offscreen during normal desktop fallback.
-			if (last_name != "offscreen" && !Engine::get_singleton()->is_validation_sync_enabled()) {
+			// and skip headless/offscreen during normal desktop fallback. --gpu and --gpu-validation=sync hold for every display driver.
+			if (last_name != "offscreen" && (rendering_driver == "vulkan" || !Engine::get_singleton()->is_validation_sync_enabled())) {
 				for (int i = 0; i < DisplayServer::get_create_function_count() - 1; i++) {
 					if (i == display_driver_idx) {
 						continue; // Don't try the same twice.
@@ -4693,6 +4777,12 @@ Error Main::setup2(bool p_show_boot_logo) {
 				ERR_PRINT(vformat("--gpu-validation=sync refused silent fallback to non-Vulkan driver '%s'.", active_driver));
 				err = ERR_UNAVAILABLE;
 			}
+		}
+
+		if (err == OK && display_server != nullptr && !Engine::get_singleton()->get_gpu_name().is_empty() && OS::get_singleton()->get_current_rendering_driver_name().begins_with("opengl3")) {
+			// The OpenGL driver decides for itself which GPU it uses.
+			ERR_PRINT("--gpu can't be used with the Compatibility renderer.");
+			err = ERR_UNAVAILABLE;
 		}
 
 		if (err != OK || display_server == nullptr) {
@@ -5104,6 +5194,7 @@ Error Main::setup2(bool p_show_boot_logo) {
 			movie_writer = MovieWriter::find_writer_for_file(Engine::get_singleton()->get_write_movie_path());
 			if (movie_writer == nullptr) {
 				ERR_PRINT("Can't find movie writer for file type, aborting: " + Engine::get_singleton()->get_write_movie_path());
+				movie_writer_missing = true;
 				Engine::get_singleton()->set_write_movie_path(String());
 			}
 		}
@@ -6107,6 +6198,9 @@ int Main::start() {
 				}
 
 				ERR_FAIL_NULL_V_MSG(scene, EXIT_FAILURE, "Failed loading scene: " + local_game_path + ".");
+#ifdef MODULE_AGENT_BRIDGE_ENABLED
+				AgentBridgeHooks::on_scene_instantiated(scene);
+#endif
 				sml->add_current_scene(scene);
 
 #ifdef MACOS_ENABLED
@@ -6179,6 +6273,11 @@ int Main::start() {
 		DisplayServer::get_singleton()->set_icon(icon);
 	}
 
+	if (movie_writer_missing) {
+		OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+		return EXIT_FAILURE;
+	}
+
 	if (movie_writer) {
 		Size2i movie_size = Size2i(GLOBAL_GET("display/window/size/viewport_width"), GLOBAL_GET("display/window/size/viewport_height"));
 		String stretch_mode = GLOBAL_GET("display/window/stretch/mode");
@@ -6194,7 +6293,10 @@ int Main::start() {
 				movie_size.height = window_height_override;
 			}
 		}
-		movie_writer->begin(movie_size, fixed_fps, Engine::get_singleton()->get_write_movie_path());
+		if (movie_writer->begin(movie_size, fixed_fps, Engine::get_singleton()->get_write_movie_path()) != OK) {
+			OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+			return EXIT_FAILURE;
+		}
 	} else if (AudioCaptureTap::is_configured()) {
 		Error cap_err = AudioCaptureTap::begin(fixed_fps > 0 ? uint32_t(fixed_fps) : 60u);
 		if (cap_err != OK) {
@@ -6267,17 +6369,30 @@ static uint64_t navigation_process_max = 0;
 // Return false means iterating further, returning true means `OS::run`
 // will terminate the program. In case of failure, the OS exit code needs
 // to be set explicitly here (defaults to EXIT_SUCCESS).
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+// Goes on with the C# tests. True once all have run.
+static bool step_dotnet_tests() {
+	if (test_dotnet_dll.is_empty() || test_dotnet_executed) {
+		return false;
+	}
+	const int test_rc = CSharpLanguage::run_dotnet_tests(test_dotnet_dll, test_dotnet_filter, test_dotnet_trx, test_dotnet_allow_skip);
+	if (test_rc < 0) {
+		return false;
+	}
+	test_dotnet_executed = true;
+	if (OS::get_singleton()->get_exit_code() == EXIT_SUCCESS) { // The last test may have called quit() with a code of its own.
+		OS::get_singleton()->set_exit_code(test_rc);
+	}
+	return true;
+}
+#endif
+
 bool Main::iteration() {
 	GodotProfileZone("Main::iteration");
 	GodotProfileZoneGroupedFirst(_profile_zone, "prepare");
 #if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
-	if (!test_dotnet_dll.is_empty() && !test_dotnet_executed) {
-		int test_rc = CSharpLanguage::run_dotnet_tests(test_dotnet_dll, test_dotnet_filter, test_dotnet_trx, test_dotnet_allow_skip);
-		if (test_rc >= 0) {
-			test_dotnet_executed = true;
-			OS::get_singleton()->set_exit_code(test_rc);
-			return true;
-		}
+	if (step_dotnet_tests()) {
+		return true;
 	}
 #endif
 #ifdef MODULE_AGENT_BRIDGE_ENABLED
@@ -6649,6 +6764,12 @@ bool Main::iteration() {
 	}
 #endif
 
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+	if (exit) {
+		step_dotnet_tests(); // The last test may have ended in this frame, and called quit() itself.
+	}
+#endif
+
 #ifdef MODULE_AGENT_BRIDGE_ENABLED
 	if (exit) {
 		AgentBridgeHooks::on_shutdown();
@@ -6660,6 +6781,23 @@ bool Main::iteration() {
 
 void Main::force_redraw() {
 	force_redraw_requested = true;
+}
+
+static void _apply_fail_on_error() {
+	const uint64_t errors = ErrorPipe::errors_requiring_failure();
+	if (errors > 0 && OS::get_singleton()->get_exit_code() == EXIT_SUCCESS) {
+		OS::get_singleton()->printerr("--fail-on-error: %llu errors were recorded, exiting with code 1.\n", static_cast<unsigned long long>(errors));
+		OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+	}
+}
+
+static void _restart_if_requested() {
+	if (OS::get_singleton()->is_restart_on_exit_set()) {
+		//attempt to restart with arguments
+		List<String> args = OS::get_singleton()->get_restart_on_exit_arguments();
+		OS::get_singleton()->create_instance(args);
+		OS::get_singleton()->set_restart_on_exit(false, List<String>()); //clear list (uses memory)
+	}
 }
 
 /* Engine deinitialization
@@ -6695,6 +6833,13 @@ void Main::cleanup(bool p_force) {
 	}
 	OS::get_singleton()->_audio_capture = false;
 
+#if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+	if (!test_dotnet_dll.is_empty() && !test_dotnet_executed && OS::get_singleton()->get_exit_code() == EXIT_SUCCESS) {
+		ERR_PRINT("The engine quit before all C# tests had run. A test called quit(), or --quit or --quit-after was given.");
+		OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+	}
+#endif
+
 	GDExtensionManager::get_singleton()->shutdown();
 
 	if (TextServerManager::get_singleton()) {
@@ -6723,6 +6868,7 @@ void Main::cleanup(bool p_force) {
 	// Retire stopped voices before WorkerThreadPool/ScriptServer/GDExtension shutdown so
 	// script- or extension-backed playbacks destroyed after SceneTree teardown unwind safely.
 	if (audio_server) {
+		audio_server->fw_stop_mixing(); // The audio thread itself ends long after the script languages.
 		audio_server->fw_flush_stopped_playbacks();
 	}
 
@@ -6736,6 +6882,20 @@ void Main::cleanup(bool p_force) {
 	WorkerThreadPool::get_singleton()->exit_languages_threads();
 
 	ScriptServer::finish_languages();
+	ShutdownProgress::advance();
+
+	if (ScriptServer::is_thread_left_in_engine()) {
+		// The scene is gone and the files are written. Everything below would free what that thread is using right now.
+		cleanup_no_write_staging();
+		_apply_fail_on_error();
+		const int exit_code = OS::get_singleton()->get_exit_code();
+		ErrorPipe::emit_run_summary(exit_code, false, Engine::get_singleton()->get_process_frames());
+		ErrorPipe::shutdown();
+		_restart_if_requested();
+		fflush(stdout);
+		fflush(stderr);
+		std::_Exit(exit_code);
+	}
 
 	if (rendering_server) {
 		// Sync pending commands that may have been queued from a different thread during ScriptServer finalization
@@ -6744,6 +6904,7 @@ void Main::cleanup(bool p_force) {
 		//clear global shader variables before scene and other graphics stuff are deinitialized.
 		rendering_server->global_shader_parameters_clear();
 	}
+	ShutdownProgress::advance();
 
 #ifndef XR_DISABLED
 	if (xr_server) {
@@ -6757,11 +6918,13 @@ void Main::cleanup(bool p_force) {
 	GDExtensionManager::get_singleton()->deinitialize_extensions(GDExtension::INITIALIZATION_LEVEL_EDITOR);
 	uninitialize_modules(MODULE_INITIALIZATION_LEVEL_EDITOR);
 	unregister_editor_types();
+	ShutdownProgress::advance();
 #endif
 
 	ImageLoader::cleanup();
 
 	GDExtensionManager::get_singleton()->deinitialize_extensions(GDExtension::INITIALIZATION_LEVEL_SCENE);
+	ShutdownProgress::advance();
 	uninitialize_modules(MODULE_INITIALIZATION_LEVEL_SCENE);
 
 	unregister_platform_apis();
@@ -6788,6 +6951,7 @@ void Main::cleanup(bool p_force) {
 #endif // PHYSICS_3D_DISABLED
 
 	GDExtensionManager::get_singleton()->deinitialize_extensions(GDExtension::INITIALIZATION_LEVEL_SERVERS);
+	ShutdownProgress::advance();
 	uninitialize_modules(MODULE_INITIALIZATION_LEVEL_SERVERS);
 	unregister_server_types();
 
@@ -6809,7 +6973,9 @@ void Main::cleanup(bool p_force) {
 
 	OS::get_singleton()->finalize();
 
+	ShutdownProgress::advance();
 	finalize_display();
+	ShutdownProgress::advance();
 
 	memdelete(input);
 	input = nullptr;
@@ -6833,12 +6999,8 @@ void Main::cleanup(bool p_force) {
 	memdelete(globals);
 	globals = nullptr;
 
-	if (OS::get_singleton()->is_restart_on_exit_set()) {
-		//attempt to restart with arguments
-		List<String> args = OS::get_singleton()->get_restart_on_exit_arguments();
-		OS::get_singleton()->create_instance(args);
-		OS::get_singleton()->set_restart_on_exit(false, List<String>()); //clear list (uses memory)
-	}
+	_restart_if_requested();
+	ShutdownProgress::advance();
 
 	// Now should be safe to delete MessageQueue (famous last words).
 	message_queue->flush();
@@ -6860,6 +7022,7 @@ void Main::cleanup(bool p_force) {
 	engine = nullptr;
 
 	unregister_core_types();
+	ShutdownProgress::advance();
 
 	// Remove ephemeral --no-write-project staging directory only after all project-dependent
 	// consumers (EditorNode, SceneTree, ScriptServer, GDExtensions, globals) have shut down.
@@ -6867,6 +7030,9 @@ void Main::cleanup(bool p_force) {
 
 	OS::get_singleton()->benchmark_end_measure("Shutdown", "Main::Cleanup");
 	OS::get_singleton()->benchmark_dump();
+
+	// Last, so that errors raised while shutting down count too.
+	_apply_fail_on_error();
 
 	// Flush and close structured error pipe after movie writer, GDExtension, and ObjectDB/RID leak diagnostics finish.
 	ErrorPipe::emit_run_summary(OS::get_singleton() ? OS::get_singleton()->get_exit_code() : 0, true, final_process_frames);

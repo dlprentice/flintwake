@@ -93,12 +93,19 @@ int test_main(int argc, char *argv[]) {
 
 	WorkerThreadPool::get_singleton()->init();
 
-	{
-		const String test_path = TestUtils::get_temp_path("");
-		Ref<DirAccess> da = DirAccess::open(test_path); // get_temp_path() automatically creates the folder.
-		ERR_FAIL_COND_V(da.is_null(), 0);
-		ERR_FAIL_COND_V_MSG(da->erase_contents_recursive() != OK, 0, "Failed to delete files");
-	}
+	// An isolated cache may not exist yet. Reserve a new directory exclusively,
+	// so one runner cannot empty the directory of another runner.
+	const String test_path = TestUtils::get_temp_path("");
+	ERR_FAIL_COND_V_MSG(DirAccess::make_dir_recursive_absolute(test_path.get_base_dir()) != OK ||
+					DirAccess::make_dir_absolute(test_path) != OK,
+			EXIT_FAILURE, "Could not create test directory: " + test_path);
+	auto finish = [&test_path](int p_result) -> int {
+		Ref<DirAccess> dir = DirAccess::open(test_path);
+		ERR_FAIL_COND_V_MSG(dir.is_null() || dir->erase_contents_recursive() != OK, EXIT_FAILURE, "Could not empty test directory: " + test_path);
+		dir.unref();
+		ERR_FAIL_COND_V_MSG(DirAccess::remove_absolute(test_path) != OK, EXIT_FAILURE, "Could not remove test directory: " + test_path);
+		return p_result;
+	};
 
 	// Run custom test tools.
 	if (test_commands) {
@@ -113,7 +120,7 @@ int test_main(int argc, char *argv[]) {
 		}
 		if (!run_tests) {
 			delete test_commands;
-			return res;
+			return finish(res);
 		}
 	}
 	// Doctest runner.
@@ -149,7 +156,7 @@ int test_main(int argc, char *argv[]) {
 		delete[] doctest_args;
 	}
 
-	return test_context.run();
+	return finish(test_context.run());
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

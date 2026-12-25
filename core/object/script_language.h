@@ -55,6 +55,7 @@ class ScriptServer {
 	static ScriptLanguage *_languages[MAX_LANGUAGES];
 	static int _language_count;
 	static bool languages_ready;
+	static inline bool thread_left_in_engine = false;
 	static Mutex languages_mutex;
 	static thread_local bool thread_entered;
 
@@ -108,6 +109,9 @@ public:
 
 	static void init_languages();
 	static void finish_languages();
+	// A language reports a thread that is still inside an engine call after finish(). Freeing the servers would crash it.
+	static void set_thread_left_in_engine() { thread_left_in_engine = true; }
+	static bool is_thread_left_in_engine() { return thread_left_in_engine; }
 	static bool are_languages_initialized();
 	static bool thread_is_entered();
 };
@@ -222,6 +226,7 @@ public:
 	virtual void init() = 0;
 	virtual String get_type() const = 0;
 	virtual String get_extension() const = 0;
+	virtual void stop_threads() {} // Called for all languages before the first one finishes, because their threads may use any of them.
 	virtual void finish() = 0;
 
 	/* EDITOR FUNCTIONS */

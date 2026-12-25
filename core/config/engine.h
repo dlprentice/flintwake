@@ -62,6 +62,7 @@ private:
 	uint64_t _frame_ticks = 0;
 	double _process_step = 0;
 	SafeFlag _sim_clock_enabled;
+	bool _frame_time_fixed = false;
 	SafeNumeric<uint64_t> _sim_clock_ticks_usec{ 0 };
 
 	int ips = 60;
@@ -90,6 +91,7 @@ private:
 	bool accurate_breadcrumbs = false;
 #endif
 	int32_t gpu_idx = -1;
+	String gpu_name;
 
 	SafeNumeric<uint64_t> _process_frames{ 0 };
 	bool _in_physics = false;
@@ -149,6 +151,9 @@ public:
 	uint64_t get_frame_ticks() const { return _frame_ticks; }
 	double get_process_step() const { return _process_step; }
 	double get_physics_interpolation_fraction() const { return _physics_interpolation_fraction; }
+	// Every frame lasts equally long, however slow it is to draw: films, tests and --fixed-fps.
+	void set_frame_time_fixed(bool p_fixed) { _frame_time_fixed = p_fixed; }
+	bool is_frame_time_fixed() const { return _frame_time_fixed; }
 	void set_sim_clock_enabled(bool p_enabled) { _sim_clock_enabled.set_to(p_enabled); }
 	bool is_sim_clock_enabled() const { return _sim_clock_enabled.is_set(); }
 	void set_sim_clock_ticks_usec(uint64_t p_ticks_usec) { _sim_clock_ticks_usec.set(p_ticks_usec); }
@@ -233,6 +238,7 @@ public:
 	bool is_accurate_breadcrumbs_enabled() const;
 #endif
 	int32_t get_gpu_index() const;
+	const String &get_gpu_name() const { return gpu_name; }
 
 	void increment_frames_drawn();
 	bool notify_frame_server_synced();

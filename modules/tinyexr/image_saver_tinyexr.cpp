@@ -317,7 +317,6 @@ Error save_exr(const String &p_path, const Ref<Image> &p_img, bool p_grayscale, 
 		Ref<FileAccess> ref = FileAccess::open(p_path, FileAccess::WRITE);
 		ERR_FAIL_COND_V(ref.is_null(), ERR_FILE_CANT_WRITE);
 		ref->store_buffer(buffer.ptr(), buffer.size());
+		return ref->finish_writing();
 	}
-
-	return OK;
 }

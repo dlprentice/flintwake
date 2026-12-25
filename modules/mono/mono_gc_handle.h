@@ -69,6 +69,15 @@ struct MonoGCHandleData {
 
 	void release();
 
+	// A weak handle belongs to the managed object, which frees it. Strong ones belong to the engine.
+	void release_or_let_go() {
+		if (is_weak()) {
+			handle.value = nullptr;
+		} else {
+			release();
+		}
+	}
+
 	static void free_gchandle(GCHandleIntPtr p_gchandle);
 
 	void operator=(const MonoGCHandleData &p_other) {

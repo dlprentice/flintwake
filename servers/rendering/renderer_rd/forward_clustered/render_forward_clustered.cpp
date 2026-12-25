@@ -579,6 +579,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			continue;
 		}
 
+		if (p_params->leave_out_unfinished && (surf->left_out || (surf->without_motion && (p_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS)))) {
+			continue;
+		}
+
 		if (p_pass_mode == PASS_MODE_COLOR && surf->color_pass_inclusion_mask && (p_color_pass_flags & surf->color_pass_inclusion_mask) == 0) {
 			// Some surfaces can be repeated in multiple render lists. We exclude them from being rendered on the color pass based on the
 			// features supported by the pass compared to the exclusion mask.
@@ -1523,8 +1527,10 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		uint32_t ss_flags = 0;
 		if (p_opaque_render_buffers) {
 			ss_flags |= environment_get_ssao_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO : 0;
-			ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL : 0;
-			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
+			if (!(rd.is_valid() && rd->is_color_8bit())) {
+				ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL : 0;
+				ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
+			}
 			ss_flags |= bool(GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/contact_shadow/enabled")) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS : 0;
 
 			if (rd.is_valid()) {
@@ -1646,7 +1652,9 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(uv_scale);
 
-		scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
+		if (likely(scene_state.curr_gpu_ptr[p_render_list])) { // Null when the card's memory is full.
+			scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
+		}
 
 		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid();
 
@@ -1753,7 +1761,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 		bool uses_motion = false;
 		float fade_alpha = 1.0;
 
-		if (inst->fade_near || inst->fade_far) {
+		if ((inst->fade_near || inst->fade_far) && p_pass_mode != PASS_MODE_SDF) { // There is no distance to fade by when the scene becomes cells.
 			float fade_dist = inst->transformed_aabb.get_center().distance_to(p_render_data->scene_data->cam_transform.origin);
 			// Use `smoothstep()` to make opacity changes more gradual and less noticeable to the player.
 			if (inst->fade_far && fade_dist > inst->fade_far_begin) {
@@ -1918,6 +1926,18 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 
 				if (fade_alpha < FADE_ALPHA_PASS_THRESHOLD) {
 					force_alpha = true;
+				}
+
+				const bool always_transparent = surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA;
+				surf->left_out = false;
+				surf->without_motion = false;
+				if (early_builds.enabled && (force_alpha || always_transparent) && !_request_transparent_surface(surf, p_render_data->scene_data->view_count, uses_lightmap, force_alpha) && early_builds.leave_out_unfinished) {
+					const bool can_do_without = always_transparent ? force_alpha && _request_transparent_surface(surf, p_render_data->scene_data->view_count, uses_lightmap, false) : fade_alpha >= 0.5;
+					if (!can_do_without) {
+						surf = surf->next;
+						continue;
+					}
+					force_alpha = false; // Until the version for fading is ready, a solid object stays solid and a transparent one fades with its usual version.
 				}
 
 				if (!force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
@@ -2091,7 +2111,11 @@ void RenderForwardClustered::_debug_draw_cluster(Ref<RenderSceneBuffersRD> p_ren
 				default: {
 				}
 			}
-			current_cluster_builder->debug(elem_type);
+			if (p_render_buffers->is_color_8bit()) {
+				WARN_PRINT_ONCE("The views of the light clusters need a color buffer with floating-point values. Switch off `flintwake_color_8bit` to see them.");
+			} else {
+				current_cluster_builder->debug(elem_type);
+			}
 		}
 	}
 }
@@ -2634,6 +2658,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			if (rb_data.is_valid() && rb_data->prepare_temporal(p_render_data->scene_data)) {
 				scale_type = SCALE_FSR2;
 			} else {
+				if (p_render_data->scene_data->cam_orthogonal) {
+					WARN_PRINT_ONCE("FSR2 needs a perspective camera. Views with an orthographic camera are scaled without it and get no anti-aliasing. Use bilinear scaling with TAA or MSAA for those.");
+				}
 				using_taa = false;
 				p_render_data->scene_data->use_spatial_fallback = true;
 			}
@@ -2686,7 +2713,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_sdfgi = false;
 	bool using_voxelgi = false;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
-	bool using_ssil = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssil_enabled(p_render_data->environment);
+	if (rb->is_color_8bit()) {
+		global_pipeline_data_required.use_8bit_color = true;
+	}
+
+	// SSIL, SSR and subsurface scattering need a color buffer with floating-point values.
+	bool using_ssil = !is_reflection_probe && !rb->is_color_8bit() && p_render_data->environment.is_valid() && environment_get_ssil_enabled(p_render_data->environment);
 	bool using_motion_pass = rb_data.is_valid() && using_upscaling;
 
 	if (is_reflection_probe) {
@@ -2726,7 +2758,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			if (environment_get_sdfgi_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
 				using_sdfgi = true;
 			}
-			if (environment_get_ssr_enabled(p_render_data->environment)) {
+			if (environment_get_ssr_enabled(p_render_data->environment) && !rb->is_color_8bit()) {
 				if (!p_render_data->transparent_bg) {
 					using_ssr = true;
 				} else {
@@ -2763,6 +2795,24 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	// May have changed due to the above (light buffer enlarged, as an example).
 	_update_render_base_uniform_set();
+
+	early_builds.enabled = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
+	early_builds.may_leave_out = false;
+	early_builds.leave_out_unfinished = false;
+	if (early_builds.enabled) {
+		early_builds.transparent_flags = (color_pass_flags | uint32_t(COLOR_PASS_FLAG_TRANSPARENT)) & ~uint32_t(COLOR_PASS_FLAG_SEPARATE_SPECULAR | COLOR_PASS_FLAG_MOTION_VECTORS);
+		early_builds.transparent_format = RD::get_singleton()->framebuffer_get_format(rb_data.is_valid() ? rb_data->get_color_pass_fb(early_builds.transparent_flags) : color_only_framebuffer);
+		const uint32_t pass = hash_murmur3_one_32(early_builds.generation, hash_murmur3_one_64(early_builds.transparent_format, early_builds.transparent_flags));
+		early_builds.transparent_place = early_builds.transparent_table.find(pass);
+		if (rb_data.is_valid()) {
+			// A picture that is taken only once, or that has to be the same in every run, waits for everything. So do the editor's previews.
+			// Another anti-aliasing level needs new versions for all objects. Leaving them out would empty the picture, so that one waits too.
+			const bool changed = rb_data->last_transparent_pass != 0 && rb_data->last_transparent_pass != pass;
+			early_builds.may_leave_out = GLOBAL_GET_CACHED(bool, "rendering/flintwake/shaders/avoid_draw_stalls") && !Engine::get_singleton()->is_frame_time_fixed() && !Engine::get_singleton()->is_editor_hint();
+			early_builds.leave_out_unfinished = early_builds.may_leave_out && !changed && !p_render_data->drawn_once;
+			rb_data->last_transparent_pass = pass;
+		}
+	}
 
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
@@ -2812,7 +2862,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
-	bool using_sss = rb_data.is_valid() && !is_reflection_probe && scene_state.used_sss && ss_effects->sss_get_quality() != RSE::SUB_SURFACE_SCATTERING_QUALITY_DISABLED;
+	bool using_sss = rb_data.is_valid() && !is_reflection_probe && !rb->is_color_8bit() && scene_state.used_sss && ss_effects->sss_get_quality() != RSE::SUB_SURFACE_SCATTERING_QUALITY_DISABLED;
 
 	if (using_sss && p_render_data->transparent_bg) {
 		WARN_PRINT_ONCE("Sub-surface scattering is not supported in viewports with a transparent background. Disabling SSS in transparent viewport.");
@@ -2965,7 +3015,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	bool debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
 	bool debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
-	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil;
+	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil || using_sdfgi || using_voxelgi;
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
@@ -2973,6 +3023,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	const uint32_t opaque_color_pass_flags_early = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 	const RID opaque_framebuffer_early = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags_early) : color_framebuffer;
+
+	if (early_builds.enabled) {
+		_request_solid_surfaces(rb_data, depth_pass_mode, depth_pre_pass ? depth_framebuffer : RID(), opaque_color_pass_flags_early, opaque_framebuffer_early, color_pass_flags, color_framebuffer, p_render_data->scene_data->view_count);
+	}
 
 	const bool apex_enabled = _apex_is_enabled_for_frame();
 	const bool apex_active = !is_reflection_probe && !is_multiview && apex_enabled;
@@ -3033,6 +3087,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 		render_list_params.apex_owned_mask = apex_main_owned_mask.is_empty() ? nullptr : apex_main_owned_mask.ptr();
 		render_list_params.apex_pass_handle = apex_main_pass_handle;
+		render_list_params.leave_out_unfinished = early_builds.leave_out_unfinished;
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
@@ -3129,6 +3184,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 			render_list_params.apex_owned_mask = apex_main_owned_mask.is_empty() ? nullptr : apex_main_owned_mask.ptr();
 			render_list_params.apex_pass_handle = apex_main_pass_handle;
+			render_list_params.leave_out_unfinished = early_builds.leave_out_unfinished;
 			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
 		}
 
@@ -3159,6 +3215,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_MOTION, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, p_render_data->use_directional_shadows);
 
 			RenderListParameters render_list_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			render_list_params.leave_out_unfinished = early_builds.leave_out_unfinished;
 			_render_list_with_draw_list(&render_list_params, color_framebuffer);
 
 			RD::get_singleton()->draw_command_end_label();
@@ -3335,6 +3392,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RID alpha_framebuffer = rb_data.is_valid() ? rb_data->get_color_pass_fb(transparent_color_pass_flags) : color_only_framebuffer;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+		render_list_params.leave_out_unfinished = early_builds.leave_out_unfinished;
 		_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
 	}
 
@@ -3437,7 +3495,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	if (rb_data.is_valid()) {
 		_render_buffers_debug_draw(p_render_data);
 
-		if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI && rb->has_custom_data(RB_SCOPE_SDFGI)) {
+		if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI && rb->is_color_8bit()) {
+			WARN_PRINT_ONCE("The SDFGI view needs a color buffer with floating-point values. Switch off `flintwake_color_8bit` to see it.");
+		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI && rb->has_custom_data(RB_SCOPE_SDFGI)) {
 			Ref<RendererRD::GI::SDFGI> sdfgi = rb->get_custom_data(RB_SCOPE_SDFGI);
 			Vector<RID> view_rids;
 
@@ -4001,6 +4061,9 @@ void RenderForwardClustered::_render_sdfgi(Ref<RenderSceneBuffersRD> p_render_bu
 	RD::get_singleton()->draw_command_begin_label("Render SDFGI Voxel");
 
 	RenderSceneDataRD scene_data;
+	scene_data.opaque_prepass_threshold = 0.1f; // As for shadows.
+	scene_data.time = time;
+	scene_data.time_step = time_step;
 
 	RenderDataRD render_data;
 	render_data.scene_data = &scene_data;
@@ -5057,7 +5120,8 @@ uint32_t RenderForwardClustered::sdfgi_get_pending_region_cascade(const Ref<Rend
 }
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::_mark_dirty() {
-	if (dirty_list_element.in_list()) {
+	// Without a renderer the program is closing: a node that was never freed still hears that its material goes.
+	if (dirty_list_element.in_list() || RenderForwardClustered::get_singleton() == nullptr) {
 		return;
 	}
 
@@ -5659,6 +5723,10 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 
 				// View count is assumed to be 2 as the configuration is dependent on the viewport. It's likely a safe assumption for stereo rendering.
 				uint32_t view_count = multiview ? 2 : 1;
+				if (p_global.use_8bit_color) {
+					pipeline_key.framebuffer_format_id = _get_color_framebuffer_format_for_pipeline(RD::DATA_FORMAT_R8G8B8A8_UNORM, buffers_can_be_storage, RD::TextureSamples(p_global.texture_samples), false, false, view_count);
+					_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.mesh_surface, true, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
+				}
 				pipeline_key.framebuffer_format_id = _get_color_framebuffer_format_for_pipeline(buffers_color_format, buffers_can_be_storage, RD::TextureSamples(p_global.texture_samples), false, false, view_count);
 				_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.mesh_surface, true, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
 
@@ -5810,6 +5878,127 @@ void RenderForwardClustered::_update_dirty_geometry_pipelines() {
 			GeometryInstanceSurfaceDataCache *surface_cache = geometry_surface_compilation_dirty_list.first()->self();
 			_mesh_generate_all_pipelines_for_surface_cache(surface_cache, global_pipeline_data_compiled);
 			surface_cache->compilation_dirty_element.remove_from_list();
+		}
+	}
+}
+
+// Whether the surface can be drawn in this pass without waiting for its shader version. If it can't, the build is started.
+// Must arrive at the same key as _render_list_template(). If it doesn't, that function asks again and waits.
+bool RenderForwardClustered::_request_surface(const GeometryInstanceSurfaceDataCache *p_surface, PassMode p_pass_mode, uint32_t p_color_pass_flags, RD::FramebufferFormatID p_framebuffer_format, uint32_t p_view_count, bool p_uses_lightmap, bool p_forced_alpha, bool p_wait) {
+	SceneShaderForwardClustered::ShaderData *shader = p_pass_mode == PASS_MODE_DEPTH ? p_surface->shader_shadow : p_surface->shader;
+	void *mesh_surface = p_pass_mode == PASS_MODE_DEPTH ? p_surface->surface_shadow : p_surface->surface;
+	if (shader == nullptr || mesh_surface == nullptr) {
+		return true;
+	}
+
+	SceneShaderForwardClustered::ShaderData::PipelineKey key;
+	const bool multiview = p_view_count > 1;
+	switch (p_pass_mode) {
+		case PASS_MODE_COLOR: {
+			key.version = SceneShaderForwardClustered::PIPELINE_VERSION_COLOR_PASS;
+			key.color_pass_flags |= p_uses_lightmap ? SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_LIGHTMAP : 0;
+			key.color_pass_flags |= (p_color_pass_flags & COLOR_PASS_FLAG_SEPARATE_SPECULAR) ? SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR : 0;
+			key.color_pass_flags |= (p_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) ? SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS : 0;
+			key.color_pass_flags |= (p_color_pass_flags & COLOR_PASS_FLAG_MULTIVIEW) ? SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MULTIVIEW : 0;
+			if (p_color_pass_flags & COLOR_PASS_FLAG_TRANSPARENT) {
+				key.color_pass_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_TRANSPARENT;
+				key.forced_transparent = p_forced_alpha && shader->depth_test == SceneShaderForwardClustered::ShaderData::DEPTH_TEST_ALWAYS;
+			}
+		} break;
+		case PASS_MODE_DEPTH: {
+			key.version = multiview ? SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_MULTIVIEW : SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS;
+		} break;
+		case PASS_MODE_DEPTH_NORMAL_ROUGHNESS: {
+			key.version = multiview ? SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW : SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS;
+		} break;
+		case PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI: {
+			key.version = multiview ? SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW : SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI;
+		} break;
+		default: {
+			return true;
+		}
+	}
+
+	const bool motion_vectors = key.color_pass_flags & SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS;
+	const uint64_t input_mask = shader->get_vertex_input_mask(key.version, key.color_pass_flags, true);
+	const bool instanced = p_surface->owner->mesh_instance.is_valid(); // Drawn from its own buffers, which follow the full mesh in every pass.
+	key.vertex_format_id = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_vertex_format(instanced ? p_surface->surface : mesh_surface, input_mask, instanced, motion_vectors, shader->uses_point_size && scene_shader.emulate_point_size);
+	key.framebuffer_format_id = p_framebuffer_format;
+	key.primitive_type = p_surface->primitive;
+	key.cull_mode = RD::POLYGON_CULL_DISABLED;
+	key.ubershader = true;
+	if (p_wait) {
+		shader->pipeline_hash_map.get_pipeline(key, key.hash(), true, RSE::PIPELINE_SOURCE_DRAW);
+		return true;
+	}
+	if (shader->pipeline_hash_map.request_pipeline(key, key.hash(), early_builds.leave_out_unfinished ? RSE::PIPELINE_SOURCE_SPECIALIZATION : RSE::PIPELINE_SOURCE_DRAW)) {
+		return true;
+	}
+	if (early_builds.leave_out_unfinished) {
+		RenderingServerDefault::redraw_request(); // Low-processor mode would not draw again by itself.
+	}
+	return false;
+}
+
+bool RenderForwardClustered::_request_transparent_surface(GeometryInstanceSurfaceDataCache *p_surface, uint32_t p_view_count, bool p_uses_lightmap, bool p_forced_alpha) {
+	const uint32_t bit = early_builds.transparent_place + (p_uses_lightmap ? 2 : 0) + (p_forced_alpha ? 1 : 0);
+	if (p_surface->transparent_ready.has(early_builds.transparent_table, bit) || p_surface->owner->instance_count == 0) {
+		return true;
+	}
+	if (p_uses_lightmap) {
+		scene_shader.enable_advanced_shader_group(p_view_count > 1); // Otherwise there is no shader to build from yet.
+	}
+	if (!_request_surface(p_surface, PASS_MODE_COLOR, early_builds.transparent_flags, early_builds.transparent_format, p_view_count, p_uses_lightmap, p_forced_alpha)) {
+		return false;
+	}
+	p_surface->transparent_ready.add(early_builds.transparent_table, bit);
+	return true;
+}
+
+void RenderForwardClustered::_request_solid_surfaces(Ref<RenderBufferDataForwardClustered> p_view, PassMode p_depth_pass_mode, RID p_depth_framebuffer, uint32_t p_color_pass_flags, RID p_color_framebuffer, uint32_t p_motion_pass_flags, RID p_motion_framebuffer, uint32_t p_view_count) {
+	const RD::FramebufferFormatID depth_format = p_depth_framebuffer.is_valid() ? RD::get_singleton()->framebuffer_get_format(p_depth_framebuffer) : RD::FramebufferFormatID(RD::INVALID_ID);
+	const RD::FramebufferFormatID color_format = RD::get_singleton()->framebuffer_get_format(p_color_framebuffer);
+	const RD::FramebufferFormatID motion_format = RD::get_singleton()->framebuffer_get_format(p_motion_framebuffer);
+	uint32_t passes = hash_murmur3_one_32(early_builds.generation, hash_murmur3_one_64(depth_format, p_depth_pass_mode));
+	passes = hash_murmur3_one_32(p_color_pass_flags, hash_murmur3_one_64(color_format, passes));
+	passes = hash_murmur3_one_32(p_motion_pass_flags, hash_murmur3_one_64(motion_format, passes));
+	passes = hash_murmur3_one_32(early_builds.may_leave_out, passes); // Decides below what a moving surface needs.
+	if (p_view.is_valid()) {
+		if (p_view->last_solid_passes != 0 && p_view->last_solid_passes != passes) {
+			early_builds.leave_out_unfinished = false; // As for the transparent pass: the picture would be empty.
+		}
+		p_view->last_solid_passes = passes;
+	}
+
+	const uint32_t place = early_builds.solid_table.find(passes);
+	for (GeometryInstanceSurfaceDataCache *surf : render_list[RENDER_LIST_OPAQUE].elements) {
+		const bool only_depth = surf->color_pass_inclusion_mask == COLOR_PASS_FLAG_TRANSPARENT;
+		const bool motion = surf->color_pass_inclusion_mask == COLOR_PASS_FLAG_MOTION_VECTORS;
+		const uint32_t bit = place + (only_depth ? 4 : 0) + (motion ? 2 : 0) + (surf->sort.uses_lightmap ? 1 : 0);
+		if (surf->solid_ready.has(early_builds.solid_table, bit) || surf->owner->instance_count == 0) {
+			continue;
+		}
+
+		const bool depth_ready = p_depth_framebuffer.is_null() || _request_surface(surf, p_depth_pass_mode, 0, depth_format, p_view_count, false);
+		const bool motion_ready = !motion || _request_surface(surf, PASS_MODE_COLOR, p_motion_pass_flags, motion_format, p_view_count, surf->sort.uses_lightmap);
+		// A moving surface can be drawn like a still one for a moment. So whether a surface is left out never depends on its motion, and equal neighbours, which are drawn as one, agree.
+		const bool needs_still = !only_depth && (!motion || early_builds.may_leave_out);
+		const bool still_ready = !needs_still || _request_surface(surf, PASS_MODE_COLOR, p_color_pass_flags, color_format, p_view_count, surf->sort.uses_lightmap);
+		if (depth_ready && motion_ready && still_ready) {
+			surf->solid_ready.add(early_builds.solid_table, bit);
+		} else if (early_builds.leave_out_unfinished) {
+			surf->left_out = !depth_ready || !still_ready; // In all passes: with only its depth drawn it would be a hole in the picture.
+			surf->without_motion = !motion_ready;
+			surf->color_pass_inclusion_mask = motion_ready ? surf->color_pass_inclusion_mask : 0;
+		}
+	}
+
+	if (early_builds.may_leave_out && !early_builds.leave_out_unfinished) {
+		// This picture draws moving surfaces with motion only. The next one doesn't wait any more, and would leave them out if the still version were missing.
+		for (GeometryInstanceSurfaceDataCache *surf : render_list[RENDER_LIST_OPAQUE].elements) {
+			if (surf->color_pass_inclusion_mask == COLOR_PASS_FLAG_MOTION_VECTORS && surf->owner->instance_count != 0) {
+				_request_surface(surf, PASS_MODE_COLOR, p_color_pass_flags, color_format, p_view_count, surf->sort.uses_lightmap, false, true);
+			}
 		}
 	}
 }
@@ -6038,6 +6227,7 @@ void RenderForwardClustered::_update_shader_quality_settings() {
 	specialization.use_lightmap_bicubic_filter = lightmap_filter_bicubic_get();
 	specialization.fog_use_legacy_blending = fog_use_legacy_blending_get();
 	scene_shader.set_default_specialization(specialization);
+	early_builds.generation++;
 
 	base_uniforms_changed(); //also need this
 }

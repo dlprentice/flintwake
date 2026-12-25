@@ -91,10 +91,22 @@ bool RefCounted::reference() {
 
 bool RefCounted::unreference() {
 	dereference_count.increment();
-	uint32_t rc_val = refcount.unrefval();
-	bool die = rc_val == 0;
+	return _dereferenced(refcount.unrefval());
+}
 
-	if (rc_val <= 1 /* higher is not relevant */) {
+bool RefCounted::unreference_if_last() {
+	dereference_count.increment();
+	if (!refcount.unref_if_last()) {
+		dereference_count.decrement();
+		return false;
+	}
+	return _dereferenced(0);
+}
+
+bool RefCounted::_dereferenced(uint32_t p_count) {
+	bool die = p_count == 0;
+
+	if (p_count <= 1 /* higher is not relevant */) {
 		if (get_script_instance()) {
 			bool script_ret = get_script_instance()->refcount_decremented();
 			die = die && script_ret;

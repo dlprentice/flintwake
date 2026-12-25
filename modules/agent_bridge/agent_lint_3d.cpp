@@ -194,12 +194,16 @@ struct Scan {
 	int skipped_csg_nodes = 0;
 	int tests_left = MAX_TOTAL_TESTS;
 	bool truncated = false;
+	HashMap<String, int> finding_totals; // By code, with the ones that were left out.
+	int skipped_hierarchy_pairs = 0;
+	int skipped_same_instance_pairs = 0;
 
 	explicit Scan(const AgentLint3D::Options &p_options) :
 			options(p_options) {}
 
 	void add(const Dictionary &p_finding) {
-		if (findings.size() < options.max_findings) {
+		// Each kind has its own limit, so that many findings of one kind don't hide another.
+		if (++finding_totals[String(p_finding["code"])] <= options.max_findings) {
 			findings.push_back(p_finding);
 		} else {
 			truncated = true;
@@ -385,7 +389,7 @@ struct Scan {
 			skipped_csg_nodes++;
 		}
 		for (int i = 0; i < p_node->get_child_count(); i++) {
-			if (triangles_checked >= MAX_TOTAL_TRIANGLES || findings.size() >= options.max_findings) {
+			if (triangles_checked >= MAX_TOTAL_TRIANGLES) {
 				truncated = true;
 				break;
 			}
@@ -513,7 +517,7 @@ struct Scan {
 		for (size_t i = 0; i < meshes.size(); i++) {
 			const Geometry &a = meshes[i];
 			for (size_t j = i + 1; j < meshes.size(); j++) {
-				if (--tests_left < 0 || findings.size() >= options.max_findings) {
+				if (--tests_left < 0) {
 					truncated = true;
 					return;
 				}
@@ -531,11 +535,13 @@ struct Scan {
 					continue;
 				}
 				if (options.skip_hierarchy && (a.node->is_ancestor_of(b.node) || b.node->is_ancestor_of(a.node))) {
+					skipped_hierarchy_pairs++;
 					continue;
 				}
 				if (options.skip_same_instance) {
 					Node *inst_a = owning_instanced_scene(a.node, options.scene);
 					if (inst_a && inst_a == owning_instanced_scene(b.node, options.scene)) {
+						skipped_same_instance_pairs++;
 						continue;
 					}
 				}
@@ -594,6 +600,18 @@ Dictionary AgentLint3D::lint(SceneTree *p_tree, const Dictionary &p_args) {
 	if (scan.skipped_csg_nodes > 0) {
 		out["skipped_csg_nodes"] = scan.skipped_csg_nodes;
 	}
+	// Overlapping pairs that weren't checked because of skip_hierarchy and skip_same_instance.
+	if (scan.skipped_hierarchy_pairs > 0) {
+		out["skipped_hierarchy_pairs"] = scan.skipped_hierarchy_pairs;
+	}
+	if (scan.skipped_same_instance_pairs > 0) {
+		out["skipped_same_instance_pairs"] = scan.skipped_same_instance_pairs;
+	}
+	Dictionary finding_totals;
+	for (const KeyValue<String, int> &total : scan.finding_totals) {
+		finding_totals[total.key] = total.value;
+	}
+	out["finding_totals"] = finding_totals;
 	out["budget_truncated"] = scan.truncated;
 	out["findings"] = scan.findings;
 #else

@@ -45,7 +45,7 @@ Error save_dds(const String &p_path, const Ref<Image> &p_img) {
 
 	file->store_buffer(buffer.ptr(), buffer.size());
 
-	return OK;
+	return file->finish_writing();
 }
 
 enum DDSFormatType {

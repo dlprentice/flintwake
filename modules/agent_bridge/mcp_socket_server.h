@@ -25,6 +25,7 @@ private:
 	struct OutboundMsg {
 		uint64_t client_id = 0;
 		uint64_t client_gen = 0;
+		std::string id_json;
 		std::string payload;
 	};
 
@@ -49,7 +50,7 @@ private:
 
 	void wake_io_thread();
 	void io_thread_main();
-	void handle_json_line(uint64_t p_client_id, uint64_t p_client_gen, bool &r_initialized, const std::string &p_line, std::string &r_immediate_reply);
+	void handle_json_line(uint64_t p_client_id, uint64_t p_client_gen, bool &r_initialized, int &r_waiting, const std::string &p_line, std::string &r_immediate_reply);
 
 public:
 	Error start(AgentBridge *p_bridge, const String &p_socket_path);
@@ -57,7 +58,7 @@ public:
 	bool is_running() const { return running.load(std::memory_order_acquire); }
 
 	// Thread-safe: called from main thread or worker threads to send an async JSON-RPC reply.
-	void post_reply(uint64_t p_client_id, uint64_t p_client_gen, std::string &&p_json_line);
+	void post_reply(uint64_t p_client_id, uint64_t p_client_gen, const std::string &p_id_json, std::string &&p_json_line);
 
 	McpSocketServer() = default;
 	~McpSocketServer();

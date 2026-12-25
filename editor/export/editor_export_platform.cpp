@@ -2383,13 +2383,10 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 			*r_embedded_size = f->get_position() - embed_pos;
 		}
 	}
-	f->flush();
-	if (f->get_error() != OK) {
+	if (f->finish_writing() != OK) {
 		add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Failed to flush PCK file to disk."));
-		f->close();
 		return ERR_FILE_CANT_WRITE;
 	}
-	f->close();
 
 	return OK;
 }
@@ -2423,9 +2420,15 @@ Error EditorExportPlatform::save_zip(const Ref<EditorExportPreset> &p_preset, bo
 		return err;
 	}
 
-	zipClose(zip, nullptr);
+	const bool complete = zipClose(zip, nullptr) == ZIP_OK;
 
 	Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
+
+	if (!complete) {
+		da->remove(tmppath);
+		add_message(EXPORT_MESSAGE_ERROR, TTR("Save ZIP"), vformat(TTR("Can't write all of \"%s\"."), tmppath));
+		return ERR_FILE_CANT_WRITE;
+	}
 
 	if (zd.file_count == 0) {
 		da->remove(tmppath);

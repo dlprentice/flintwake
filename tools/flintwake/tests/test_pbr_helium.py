@@ -621,6 +621,30 @@ sys.exit(2 if cmd[0] == "exec" else 0)
             os.environ["GEMINI_API_KEY"] = prev_gem
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_slow_refusal_from_colab_is_reported(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, batch: bool) -> None:
+    """Colab needed 192 s to answer that no L4 was free. Wait for that answer and pass it on."""
+    image = tmp_path / "mat.png"
+    image.write_bytes(encode_png_rgb8(32, 32, bytes([90, 130, 80] * 1024)))
+
+    def slow_colab(cmd: list[str], *, timeout: float = 120.0, **_kwargs: object) -> tuple[int, str, str]:
+        if "new" not in cmd:
+            return 1, "", "Session not found."
+        if timeout < 192.0:
+            raise ProviderUnavailableError(f"Subprocess timed out after {timeout:.0f}s: colab")
+        return 1, "", "Backend returned HTTP 503 while allocating L4."
+
+    monkeypatch.setattr(pbr_mod, "run_subprocess_bounded", slow_colab)
+    monkeypatch.setenv("FLINTWAKE_FORGE_OFFLINE", "0")
+    budget = BudgetLedger(BudgetConfig(offline_only=False, allow_external_cli=True, max_requests=10))
+    prov = ComfyTatamiPBRProvider(backend="colab", colab_bin=sys.executable, budget=budget)
+    with pytest.raises(ProviderUnavailableError, match="503 while allocating L4"):
+        if batch:
+            prov.generate_pbr_batch([PBRBatchItem(input_image=image, output_dir=tmp_path / "out", project_root=tmp_path)])
+        else:
+            prov.generate_pbr_set(image, tmp_path / "out", project_root=tmp_path)
+
+
 def test_exr_companion_rollback_on_publish_failure(tmp_path: pathlib.Path) -> None:
     """Mid-set publish failure rolls back companion height.exr alongside PNGs and sidecars."""
     proj = tmp_path / "proj"
@@ -827,7 +851,7 @@ def test_council_p1_regressions_pbr(tmp_path: pathlib.Path) -> None:
     m_s2, _ = mock._infer_raw_maps(in_img, in_img.read_bytes(), hashlib.sha256(in_img.read_bytes()).hexdigest(), "s", tile_x=True, tile_y=True, timeout_sec=10.0, seed=2)
     assert m_s1["height"] != m_s2["height"]
 
-    # 5. Compressed gzip tar & duplicate member rejected by uncompressed 'r:' loader!
+    # 5. A compressed archive, and one that holds a name twice, are rejected.
     gz_tar = tmp_path / "bad.tar.gz"
     src_f = tmp_path / "basecolor.png"
     src_f.write_bytes(bc)
@@ -844,6 +868,11 @@ def test_council_p1_regressions_pbr(tmp_path: pathlib.Path) -> None:
     try:
         with pytest.raises(AssetValidationError, match="uncompressed"):
             prov_gz.generate_pbr_batch([PBRBatchItem(input_image=in_img, output_dir=proj / "gz_out", project_root=proj, memory_db_path=proj / ".gz.sqlite", tile_x=False, detrend_edges=False)])
+        with tarfile.open(gz_tar, "w:") as tf:
+            for role in ("basecolor", "normal", "height", "roughness", "ao", "basecolor"):
+                tf.add(src_f, arcname=f"j0000/{role}.png")
+        with pytest.raises(AssetValidationError, match="Duplicate Colab batch archive member rejected: 'j0000/basecolor.png'"):
+            prov_gz.generate_pbr_batch([PBRBatchItem(input_image=in_img, output_dir=proj / "twice_out", project_root=proj, memory_db_path=proj / ".twice.sqlite", tile_x=False, detrend_edges=False)])
     finally:
         if prev_off is None:
             os.environ.pop("FLINTWAKE_FORGE_OFFLINE", None)

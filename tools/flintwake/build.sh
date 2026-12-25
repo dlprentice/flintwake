@@ -70,7 +70,7 @@ case "$MODE" in
     ;;
   assemblies)
     NUPKG_DIR="${1:-$ROOT/local-data/nupkgs}"
-    FLINTWAKE_VER="${2:-4.8.0.1-flintwake.3}"
+    FLINTWAKE_VER="${2:-4.8.0.1-flintwake.5-dev}" # Never a released number: one number, one build.
     NUGET_CACHE_DIR="${FLINTWAKE_NUGET_PACKAGES:-$TMP_ROOT/nuget-packages}"
     NUGET_HTTP_DIR="${FLINTWAKE_NUGET_HTTP_CACHE:-$TMP_ROOT/nuget-http}"
     DOTNET_HOME_DIR="${FLINTWAKE_DOTNET_HOME:-$TMP_ROOT/dotnet-home}"

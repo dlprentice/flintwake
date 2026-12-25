@@ -2758,6 +2758,7 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	camera_data.scenario = p_scenario;
 	camera_data.raw_display_bypass = p_viewport.is_valid() && RSG::viewport->viewport_is_raw_display_bypass(p_viewport);
 	camera_data.directional_shadows_enabled = !p_viewport.is_valid() || RSG::viewport->viewport_is_directional_shadows_enabled(p_viewport);
+	camera_data.drawn_once = p_viewport.is_valid() && RSG::viewport->viewport_get_update_mode(p_viewport) == RSE::VIEWPORT_UPDATE_ONCE;
 
 	// Setup Camera(s)
 	// Normal camera
@@ -3728,7 +3729,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			//check if static lights were culled
 			bool static_lights_culled = false;
 			for (uint32_t i = 0; i < cull.sdfgi.cascade_light_count; i++) {
-				if (scene_cull_result.sdfgi_cascade_lights[i].size()) {
+				if (scene_cull_result.sdfgi_cascade_lights[cull.sdfgi.cascade_light_index[i]].size()) {
 					static_lights_culled = true;
 					break;
 				}

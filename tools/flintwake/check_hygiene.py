@@ -13,6 +13,9 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
 BASE_TAG = "upstream-4.8-stable"
 MAX_MCP_TOOLS = 23
 MAX_MCP_SCHEMA_TOKENS = 3000
@@ -376,16 +379,10 @@ def check_rebase_dryrun(fetch: bool, target_ref: str, errors: list[str]) -> None
         print(f"rebase-dryrun: CLEAN against {target_ref} (tree {tree_sha[:12]})")
 
 
-def find_newest_editor_bin() -> pathlib.Path | None:
-    bins = list((ROOT / "bin").glob("godot.linuxbsd.editor.x86_64*.mono"))
-    if not bins:
-        return None
-    bins.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return bins[0]
-
-
 def check_mcp_schema_budget(errors: list[str], require_binary: bool) -> None:
-    editor_bin = find_newest_editor_bin()
+    from tools.flintwake.tests.verification_build import optional_editor
+
+    editor_bin = optional_editor(ROOT)
     if editor_bin is None:
         if require_binary:
             errors.append("mcp-schema: editor binary missing (--require-binary)")
@@ -416,13 +413,15 @@ def check_mcp_schema_budget(errors: list[str], require_binary: bool) -> None:
 
 
 def check_skills_freshness(errors: list[str], require_binary: bool) -> None:
+    from tools.flintwake.tests.verification_build import optional_editor
+
     before = len(errors)
     skills_dir = ROOT / "docs/flintwake/skills"
     expected_files = ("SKILL.md", "tools_reference.md", "classdb_summary.json")
     for fname in expected_files:
         if not (skills_dir / fname).is_file():
             errors.append(f"missing generated skill file: docs/flintwake/skills/{fname} (run --dump-skills docs/flintwake/skills)")
-    editor_bin = find_newest_editor_bin()
+    editor_bin = optional_editor(ROOT)
     if editor_bin is None:
         if require_binary:
             errors.append("skills-freshness: editor binary missing (--require-binary)")
@@ -462,8 +461,11 @@ def main() -> int:
     check_doc_caps(errors)
     check_cleanroom_diff(errors)
     check_third_party_notices(errors)
-    check_mcp_schema_budget(errors, args.require_binary)
-    check_skills_freshness(errors, args.require_binary)
+    try:
+        check_mcp_schema_budget(errors, args.require_binary)
+        check_skills_freshness(errors, args.require_binary)
+    except RuntimeError as error:
+        errors.append(str(error))
     check_rebase_dryrun(args.fetch, args.ref, errors)
 
     if errors:

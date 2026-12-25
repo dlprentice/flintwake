@@ -28,6 +28,8 @@
 #include <fcntl.h>
 #include <mutex>
 #include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #else
@@ -55,9 +57,11 @@ uint64_t g_next_event_seq = 1; // Guarded by g_fd_mutex for strictly monotonic o
 
 // Aggregate run-lifetime severity counters (independent of ring eviction or pipe drops).
 std::atomic<uint64_t> g_total_errors{ 0 };
+std::atomic<bool> g_fail_on_error{ false };
 std::atomic<uint64_t> g_total_warnings{ 0 };
 std::atomic<uint64_t> g_total_shader_errors{ 0 };
 std::atomic<uint64_t> g_active_shader_errors{ 0 };
+std::atomic<uint64_t> g_rejected_shaders{ 0 };
 std::atomic<uint64_t> g_total_script_errors{ 0 };
 std::atomic<uint64_t> g_total_printerrs{ 0 };
 std::atomic<uint64_t> g_total_dropped_errors{ 0 };
@@ -82,11 +86,18 @@ std::deque<std::string> g_fd_telemetry_queue;
 uint64_t g_fd_dropped = 0;
 uint64_t g_fd_telemetry_dropped = 0;
 bool g_fd_stopping = false;
+enum class WatchdogState {
+	IDLE,
+	REQUESTED,
+	FINISHED,
+};
+std::atomic<WatchdogState> g_watchdog{ WatchdogState::IDLE };
 bool g_summary_pending = false;
 int g_summary_exit_code = 0;
 bool g_summary_clean = false;
 uint64_t g_summary_frame = 0;
 int g_fd = -1;
+std::atomic<bool> g_fd_is_socket{ false };
 std::thread g_writer;
 std::once_flag g_atexit_once;
 #endif
@@ -212,7 +223,8 @@ bool write_all_fd(int p_fd, const std::string &p_data, bool p_has_deadline, std:
 	const char *ptr = p_data.data();
 	size_t left = p_data.size();
 	while (left > 0) {
-		ssize_t written = ::write(p_fd, ptr, left);
+		// A socket can't be opened again for a flag of its own, so ask for "don't wait" on each write instead.
+		ssize_t written = g_fd_is_socket.load(std::memory_order_relaxed) ? ::send(p_fd, ptr, left, MSG_DONTWAIT) : ::write(p_fd, ptr, left);
 		if (written > 0) {
 			ptr += written;
 			left -= static_cast<size_t>(written);
@@ -260,6 +272,31 @@ bool write_all_fd(int p_fd, const std::string &p_data, bool p_has_deadline, std:
 	return true;
 }
 
+std::string make_summary_line(uint64_t p_seq, uint64_t p_time_usec, uint64_t p_frame, int p_exit_code, bool p_clean, bool p_watchdog) {
+	const ErrorPipe::Counts c = ErrorPipe::get_counts();
+	const char *lvl = (!p_watchdog && p_exit_code == 0 && c.errors == 0 && c.shader_errors == 0 && c.dropped_errors == 0) ? "info" : "warning";
+	char buf[640];
+	const int len = std::snprintf(buf, sizeof(buf),
+			"{\"eseq\":%llu,\"type\":\"run_summary\",\"level\":\"%s\",\"ts_usec\":%llu,\"frame\":%llu,"
+			"\"exit_code\":%d,\"clean_shutdown\":%s,\"errors\":%llu,\"warnings\":%llu,\"shader_errors\":%llu,"
+			"\"script_errors\":%llu,\"printerrs\":%llu,\"dropped_errors\":%llu,\"dropped_telemetry\":%llu%s}\n",
+			static_cast<unsigned long long>(p_seq),
+			lvl,
+			static_cast<unsigned long long>(p_time_usec),
+			static_cast<unsigned long long>(p_frame),
+			p_exit_code,
+			p_clean ? "true" : "false",
+			static_cast<unsigned long long>(c.errors),
+			static_cast<unsigned long long>(c.warnings),
+			static_cast<unsigned long long>(c.shader_errors),
+			static_cast<unsigned long long>(c.script_errors),
+			static_cast<unsigned long long>(c.printerrs),
+			static_cast<unsigned long long>(c.dropped_errors),
+			static_cast<unsigned long long>(c.dropped_telemetry),
+			p_watchdog ? ",\"reason\":\"csharp_watchdog\"" : "");
+	return len > 0 && static_cast<size_t>(len) < sizeof(buf) ? std::string(buf, static_cast<size_t>(len)) : std::string();
+}
+
 void writer_thread_main(int p_fd) {
 	sigset_t pipe_set;
 	sigemptyset(&pipe_set);
@@ -296,6 +333,17 @@ void writer_thread_main(int p_fd) {
 				telemetry_dropped_batch = g_fd_telemetry_dropped;
 				g_fd_telemetry_dropped = 0;
 			} else if (g_fd_stopping) {
+				if (g_watchdog.load(std::memory_order_relaxed) == WatchdogState::REQUESTED) {
+					// No other thread can join us safely in this case. Keep sole ownership
+					// of the stream, including the terminal line, until the caller exits.
+					const int code = g_summary_exit_code;
+					const uint64_t frame = g_summary_frame;
+					const uint64_t seq = g_next_event_seq++;
+					lock.unlock();
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+					write_all_fd(p_fd, make_summary_line(seq, 0, frame, code, false, true), true, deadline);
+					g_watchdog.store(WatchdogState::FINISHED, std::memory_order_release);
+				}
 				break;
 			}
 		}
@@ -415,7 +463,27 @@ Error ErrorPipe::initialize(int p_fd) {
 	}
 
 	::fcntl(p_fd, F_SETFD, fd_flags | FD_CLOEXEC);
-	::fcntl(p_fd, F_SETFL, fl_flags | O_NONBLOCK);
+
+	// O_NONBLOCK applies to every copy of a descriptor. If the caller passed a copy of its stdout or stderr, setting it
+	// here would make those lose output whenever the reader falls behind. Regular files don't need it.
+	struct stat fd_stat = {};
+	const bool have_stat = ::fstat(p_fd, &fd_stat) == 0;
+	const bool is_socket = have_stat && S_ISSOCK(fd_stat.st_mode);
+	bool has_own_file = false;
+#ifdef __linux__
+	if (have_stat && (S_ISFIFO(fd_stat.st_mode) || S_ISCHR(fd_stat.st_mode))) {
+		// Open the same pipe or terminal again, so that only this descriptor gets the flag.
+		const std::string path = "/proc/self/fd/" + std::to_string(p_fd);
+		const int own_fd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+		if (own_fd >= 0) {
+			has_own_file = ::dup3(own_fd, p_fd, O_CLOEXEC) == p_fd;
+			::close(own_fd);
+		}
+	}
+#endif
+	if (!has_own_file && !is_socket && !(have_stat && S_ISREG(fd_stat.st_mode))) {
+		::fcntl(p_fd, F_SETFL, fl_flags | O_NONBLOCK);
+	}
 #ifdef __APPLE__
 	::fcntl(p_fd, F_SETNOSIGPIPE, 1);
 #endif
@@ -425,7 +493,9 @@ Error ErrorPipe::initialize(int p_fd) {
 	{
 		std::lock_guard<std::mutex> lock(g_fd_mutex);
 		g_fd = p_fd;
+		g_fd_is_socket.store(is_socket, std::memory_order_relaxed);
 		g_fd_stopping = false;
+		g_watchdog.store(WatchdogState::IDLE, std::memory_order_release);
 		g_summary_pending = false;
 		g_fd_dropped = 0;
 		g_fd_telemetry_dropped = 0;
@@ -491,31 +561,25 @@ void ErrorPipe::shutdown() {
 	if (write_summary) {
 		// Write the terminal run_summary synchronously after joining g_writer so it can
 		// never be evicted by a full telemetry queue and always reflects final drop counts.
-		const Counts c = get_counts();
 		const uint64_t ts_usec = OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0;
-		const char *lvl = (summary_exit_code == 0 && c.errors == 0 && c.shader_errors == 0 && c.dropped_errors == 0) ? "info" : "warning";
-		char buf[512];
-		int len = std::snprintf(buf, sizeof(buf),
-				"{\"eseq\":%llu,\"type\":\"run_summary\",\"level\":\"%s\",\"ts_usec\":%llu,\"frame\":%llu,"
-				"\"exit_code\":%d,\"clean_shutdown\":%s,\"errors\":%llu,\"warnings\":%llu,\"shader_errors\":%llu,"
-				"\"script_errors\":%llu,\"printerrs\":%llu,\"dropped_errors\":%llu,\"dropped_telemetry\":%llu}\n",
-				static_cast<unsigned long long>(summary_eseq),
-				lvl,
-				static_cast<unsigned long long>(ts_usec),
-				static_cast<unsigned long long>(summary_frame),
-				summary_exit_code,
-				summary_clean ? "true" : "false",
-				static_cast<unsigned long long>(c.errors),
-				static_cast<unsigned long long>(c.warnings),
-				static_cast<unsigned long long>(c.shader_errors),
-				static_cast<unsigned long long>(c.script_errors),
-				static_cast<unsigned long long>(c.printerrs),
-				static_cast<unsigned long long>(c.dropped_errors),
-				static_cast<unsigned long long>(c.dropped_telemetry));
-		if (len > 0) {
-			std::string summary_line(buf, static_cast<size_t>(MIN(len, static_cast<int>(sizeof(buf) - 1))));
+		const std::string summary_line = make_summary_line(summary_eseq, ts_usec, summary_frame, summary_exit_code, summary_clean, false);
+		if (!summary_line.empty()) {
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+
+			// If the reader is gone, this write raises SIGPIPE, which would end the process and change its exit code.
+			sigset_t pipe_set, old_set, pending;
+			sigemptyset(&pipe_set);
+			sigaddset(&pipe_set, SIGPIPE);
+			pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set);
+			sigpending(&pending);
+			const bool was_pending = sigismember(&pending, SIGPIPE) == 1;
 			write_all_fd(fd_to_close, summary_line, true, deadline);
+			sigpending(&pending);
+			if (!was_pending && sigismember(&pending, SIGPIPE) == 1) {
+				int sig = 0;
+				sigwait(&pipe_set, &sig);
+			}
+			pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
 		}
 	}
 	if (fd_to_close > 2) {
@@ -577,12 +641,20 @@ void ErrorPipe::tail_ring(uint64_t p_since_seq, uint32_t p_max, Vector<String> &
 	}
 }
 
+void ErrorPipe::set_fail_on_error(bool p_enabled) {
+	g_fail_on_error.store(p_enabled, std::memory_order_relaxed);
+}
+
+uint64_t ErrorPipe::errors_requiring_failure() {
+	return g_fail_on_error.load(std::memory_order_relaxed) ? g_total_errors.load(std::memory_order_relaxed) : 0;
+}
+
 ErrorPipe::Counts ErrorPipe::get_counts() {
 	Counts c;
 	c.errors = g_total_errors.load(std::memory_order_relaxed);
 	c.warnings = g_total_warnings.load(std::memory_order_relaxed);
 	c.shader_errors = g_total_shader_errors.load(std::memory_order_relaxed);
-	c.active_shader_errors = g_active_shader_errors.load(std::memory_order_relaxed);
+	c.active_shader_errors = g_active_shader_errors.load(std::memory_order_relaxed) + g_rejected_shaders.load(std::memory_order_relaxed);
 	c.script_errors = g_total_script_errors.load(std::memory_order_relaxed);
 	c.printerrs = g_total_printerrs.load(std::memory_order_relaxed);
 	c.dropped_errors = g_total_dropped_errors.load(std::memory_order_relaxed);
@@ -590,20 +662,28 @@ ErrorPipe::Counts ErrorPipe::get_counts() {
 	return c;
 }
 
-void ErrorPipe::reset_active_shader_errors() {
-	g_active_shader_errors.store(0, std::memory_order_relaxed);
+uint64_t ErrorPipe::reset_active_shader_errors() {
+	return g_active_shader_errors.exchange(0, std::memory_order_relaxed);
+}
+
+void ErrorPipe::add_active_shader_errors(uint64_t p_count) {
+	g_active_shader_errors.fetch_add(p_count, std::memory_order_relaxed);
+}
+
+void ErrorPipe::resolve_shader_rejection() {
+	g_rejected_shaders.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void ErrorPipe::emit_error(const char *p_function, const char *p_file, int p_line,
 		const char *p_error, const char *p_message, ErrorHandlerType p_type,
-		const Vector<Ref<ScriptBacktrace>> &p_backtraces) {
+		const Vector<Ref<ScriptBacktrace>> &p_backtraces, bool p_live_shader) {
 	if (p_type == ERR_HANDLER_WARNING) {
 		g_total_warnings.fetch_add(1, std::memory_order_relaxed);
 	} else {
 		g_total_errors.fetch_add(1, std::memory_order_relaxed);
 		if (p_type == ERR_HANDLER_SHADER) {
 			g_total_shader_errors.fetch_add(1, std::memory_order_relaxed);
-			g_active_shader_errors.fetch_add(1, std::memory_order_relaxed);
+			(p_live_shader ? g_rejected_shaders : g_active_shader_errors).fetch_add(1, std::memory_order_relaxed);
 		} else if (p_type == ERR_HANDLER_SCRIPT) {
 			g_total_script_errors.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -776,6 +856,37 @@ void ErrorPipe::emit_event(const char *p_type, const char *p_level, const char *
 #endif
 }
 
+void ErrorPipe::request_watchdog_summary(int p_exit_code, uint64_t p_frame) {
+#if FLINTWAKE_ERROR_PIPE_POSIX
+	// A stopped script may own any lock. All watchdog threads give the writer
+	// the same bounded opportunity to finish, even if the reader has stalled.
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(SHUTDOWN_DRAIN_TIMEOUT_MS + 200);
+	while (std::chrono::steady_clock::now() < deadline) {
+		if (!g_fd_enabled.load(std::memory_order_acquire)) {
+			if (g_watchdog.load(std::memory_order_acquire) != WatchdogState::REQUESTED) {
+				return;
+			}
+		} else {
+			std::unique_lock<std::mutex> lock(g_fd_mutex, std::try_to_lock);
+			if (lock.owns_lock() && !g_fd_stopping && g_fd_enabled.load(std::memory_order_relaxed)) {
+				g_summary_exit_code = p_exit_code;
+				g_summary_frame = p_frame;
+				g_summary_pending = false;
+				g_fd_stopping = true;
+				g_watchdog.store(WatchdogState::REQUESTED, std::memory_order_release);
+				g_fd_enabled.store(false, std::memory_order_release);
+				lock.unlock();
+				g_fd_cv.notify_one();
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+#else
+	(void)p_exit_code;
+	(void)p_frame;
+#endif
+}
+
 void ErrorPipe::emit_run_summary(int p_exit_code, bool p_clean_shutdown, uint64_t p_frame_override) {
 #if !FLINTWAKE_ERROR_PIPE_POSIX
 	(void)p_exit_code;
@@ -784,7 +895,7 @@ void ErrorPipe::emit_run_summary(int p_exit_code, bool p_clean_shutdown, uint64_
 	return;
 #else
 	std::lock_guard<std::mutex> lock(g_fd_mutex);
-	if (g_fd <= 2 && !g_fd_enabled.load(std::memory_order_acquire)) {
+	if (g_fd_stopping || (g_fd <= 2 && !g_fd_enabled.load(std::memory_order_acquire))) {
 		return;
 	}
 	g_summary_pending = true;

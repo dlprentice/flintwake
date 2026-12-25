@@ -382,6 +382,7 @@ public:
 	void _update_dirty_item(Item *p_item);
 
 	Rect2 _debug_canvas_item_get_rect(RID p_item);
+	bool _debug_canvas_item_is_empty(RID p_item);
 
 	bool free(RID p_rid);
 

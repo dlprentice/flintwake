@@ -23,7 +23,6 @@ Proves live on RTX 4060 (zero Hyprland/X11/Wayland windows):
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -37,6 +36,10 @@ import sys
 import tempfile
 import time
 
+import verification_build
+from gpu_queue import exclusive_card
+from test_api_compatibility import EXPECTED_CORE_HASH, EXPECTED_EDITOR_HASH
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools" / "flintwake"))
 from agent_cli import FlintwakeMcpClient  # noqa: E402
@@ -45,12 +48,8 @@ QA_DIR = pathlib.Path("/var/tmp/flintwake-qa/verify-phase1c")
 GPU_LOCK = pathlib.Path("/var/tmp/godot-gpu.lock")
 
 
-def find_bin(pattern: str, label: str) -> pathlib.Path:
-    bins = list((ROOT / "bin").glob(pattern))
-    if not bins:
-        raise RuntimeError(f"Missing {label} binary matching bin/{pattern}")
-    bins.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return bins[0]
+def find_editor_bin() -> pathlib.Path:
+    return verification_build.editor(ROOT)
 
 
 def clean_env() -> dict[str, str]:
@@ -329,7 +328,7 @@ def test_skills_and_attribution(editor_bin: pathlib.Path, profile_bin: pathlib.P
         for fname in ("SKILL.md", "tools_reference.md", "classdb_summary.json"):
             assert (ed_out / fname).read_bytes() == (tracked / fname).read_bytes(), f"skills drift on {fname}"
         ed_meta = json.loads((ed_out / "classdb_summary.json").read_text())
-        assert ed_meta["build_target"] == "editor" and ed_meta["core_api_hash"] == "3328341454" and ed_meta["editor_api_hash"] == "4127424438"
+        assert ed_meta["build_target"] == "editor" and ed_meta["core_api_hash"] == EXPECTED_CORE_HASH and ed_meta["editor_api_hash"] == EXPECTED_EDITOR_HASH
 
         # 2. Trailing-slash symlink refusal
         real_dir = tmp / "real_target"
@@ -364,7 +363,8 @@ def test_skills_and_attribution(editor_bin: pathlib.Path, profile_bin: pathlib.P
     del lic_probe
     # Verify COPYRIGHT.txt + compiled binary string for NVlabs FLIP
     assert "NVlabs FLIP" in (ROOT / "COPYRIGHT.txt").read_text(), "missing NVlabs FLIP in COPYRIGHT.txt"
-    r_str = subprocess.run(["rg", "-a", "-q", "NVlabs FLIP", str(profile_bin)], check=False)
+    # Only the licence data has this line. The name itself also stands in the text of a tool.
+    r_str = subprocess.run(["rg", "-a", "-q", "-F", "2020-2025, NVIDIA CORPORATION & AFFILIATES", str(profile_bin)], check=False)
     assert r_str.returncode == 0, "NVlabs FLIP BSD-3 license notice missing from compiled profile binary!"
     print("  PASS 1C-SKILLS (editor byte-match, symlink/conflict guards, honest profile hashes, embedded BSD-3 FLIP notice)")
 
@@ -492,10 +492,10 @@ def test_flip_and_full_exit_gate(bin_path: pathlib.Path, label: str) -> None:
         assert not is_err and vd_same["identical"] is True and vd_same["mean_flip"] == 0.0 and vd_same["max_flip"] == 0.0
 
         # Heatmap must refuse overwriting input ref/test (by name AND by artifact backing path!)
-        vd_col1, is_err, _ = client.call_tool("visual_diff", {"ref": "gate_a.png", "test": art_a, "heatmap": "gate_a.png"})
-        assert is_err, f"visual_diff allowed heatmap overwrite of bare ref: {vd_col1}"
-        vd_col2, is_err, _ = client.call_tool("visual_diff", {"ref": art_a, "test": art_a, "heatmap": "gate_a.png"})
-        assert is_err, f"visual_diff allowed heatmap overwrite of artifact backing file: {vd_col2}"
+        vd_col1, is_err, _ = client.call_tool("visual_diff", {"ref": "gate_a.png", "test": art_a, "heatmap": "gate_a.png", "overwrite": True})
+        assert is_err and "input capture" in str(vd_col1), f"visual_diff allowed heatmap overwrite of bare ref: {vd_col1}"
+        vd_col2, is_err, _ = client.call_tool("visual_diff", {"ref": art_a, "test": art_a, "heatmap": "gate_a.png", "overwrite": True})
+        assert is_err and "input capture" in str(vd_col2), f"visual_diff allowed heatmap overwrite of artifact backing file: {vd_col2}"
         assert hashlib.sha256(gate_a_path.read_bytes()).hexdigest() == gate_a_sha, "gate_a.png was modified!"
 
         # Path traversal refusal
@@ -573,14 +573,15 @@ def test_flip_and_full_exit_gate(bin_path: pathlib.Path, label: str) -> None:
 
 
 def main() -> int:
-    editor_bin = find_bin("godot.linuxbsd.editor.x86_64*.mono", "editor")
-    profile_bin = find_bin("godot.linuxbsd.template_release.x86_64*.profile.mono", "template_release_profile")
+    editor_bin = find_editor_bin()
+    _, profile_bin = verification_build.templates(ROOT)
+    if not profile_bin:
+        raise RuntimeError("Missing template_release_profile. Set FLINTWAKE_TEST_PROFILE or build it beside the editor")
     QA_DIR.mkdir(parents=True, exist_ok=True)
     GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
 
     test_skills_and_attribution(editor_bin, profile_bin)
-    with GPU_LOCK.open("w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with exclusive_card(GPU_LOCK):
         test_lint_matrix(editor_bin)
         test_profile_vulkan_telemetry(profile_bin)
         test_flip_and_full_exit_gate(editor_bin, "editor")

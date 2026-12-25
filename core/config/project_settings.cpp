@@ -1156,7 +1156,7 @@ Error ProjectSettings::_save_settings_binary(const String &p_file, const RBMap<S
 		}
 	}
 
-	return OK;
+	return file->finish_writing();
 }
 
 Error ProjectSettings::_save_settings_text(const String &p_file, const RBMap<String, List<String>> &p_props, const CustomMap &p_custom, const String &p_custom_features) {
@@ -1206,7 +1206,7 @@ Error ProjectSettings::_save_settings_text(const String &p_file, const RBMap<Str
 		}
 	}
 
-	return OK;
+	return file->finish_writing();
 }
 
 Error ProjectSettings::_save_custom_bnd(const String &p_file) { // add other params as dictionary and array?
@@ -1850,7 +1850,7 @@ ProjectSettings::ProjectSettings() {
 	GLOBAL_DEF("debug/settings/crash_handler/message",
 			String("Please include this when reporting the bug to the project developer."));
 	GLOBAL_DEF("debug/settings/crash_handler/message.editor",
-			String("Please include this when reporting the bug on: https://github.com/godotengine/godot/issues"));
+			String("Please include this when reporting the bug on: https://github.com/dlprentice/flintwake/issues"));
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/bvh_build_quality", PROPERTY_HINT_ENUM, "Low,Medium,High"), 2);
 	GLOBAL_DEF_RST("rendering/occlusion_culling/jitter_projection", true);
 
@@ -1893,6 +1893,8 @@ ProjectSettings::ProjectSettings() {
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/rendering_device/d3d12/agility_sdk_version", PROPERTY_HINT_RANGE, "0,10000,1,or_greater,hide_control"), 618);
 
 	GLOBAL_DEF(PropertyInfo(Variant::STRING, "rendering/flintwake/scaling_3d/temporal_backend", PROPERTY_HINT_ENUM_SUGGESTION, "fsr2,fsr3_1"), "fsr2");
+
+	GLOBAL_DEF(PropertyInfo(Variant::BOOL, "rendering/flintwake/shaders/avoid_draw_stalls"), false);
 
 	// Flintwake adaptive VRAM residency settings (hash-neutral ProjectSettings).
 	GLOBAL_DEF(PropertyInfo(Variant::STRING, "rendering/flintwake/vram/mode", PROPERTY_HINT_ENUM, "adaptive,telemetry,off"), "adaptive");

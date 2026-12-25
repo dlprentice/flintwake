@@ -146,6 +146,9 @@ _EXTERNAL_ENV_ALLOWLIST = (
     "XDG_RUNTIME_DIR",
     "VK_ICD_FILENAMES",
     "VK_DRIVER_FILES",
+    "VK_LOADER_DRIVERS_DISABLE",  # These three keep programs away from a card that this machine doesn't want used.
+    "LIBGL_ALWAYS_SOFTWARE",
+    "GBM_ALWAYS_SOFTWARE",
     "CUDA_VISIBLE_DEVICES",
     "LD_LIBRARY_PATH",
 )
@@ -620,6 +623,12 @@ def contains_secret_in_obj(obj: Any) -> bool:
     return False
 
 
+def refuse_secret_input(*inputs: Any) -> None:
+    """A new asset whose record holds a secret is refused. Say so before anything is paid or reserved."""
+    if contains_secret_pattern(json.dumps(inputs, sort_keys=True, default=str)) or contains_secret_in_obj(inputs):
+        raise AssetValidationError("The prompt or an option looks like it holds a secret, which the asset's record must not keep")
+
+
 def validate_asset_extension(asset_kind: str, path: pathlib.Path) -> None:
     """Reject unknown asset_kinds and unsafe/unexpected extensions (blocks override.cfg, *.gd, etc.)."""
     allowed = ALLOWED_EXTENSIONS_BY_KIND.get(asset_kind)
@@ -705,7 +714,7 @@ def run_subprocess_bounded(
     input_text: str | None = None,
     timeout: float = 120.0,
 ) -> tuple[int, str, str]:
-    """Run subprocess in its own session and kill the entire process group on timeout."""
+    """Run subprocess in its own session and kill the entire process group on timeout or when Forge is stopped."""
     import signal
     import subprocess
 
@@ -722,13 +731,15 @@ def run_subprocess_bounded(
     try:
         out, err = proc.communicate(input=input_text, timeout=timeout)
         return proc.returncode, out, err
-    except subprocess.TimeoutExpired:
+    except BaseException as exc:  # Also Ctrl+C and SIGTERM: in its own session, the program would go on alone.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
         proc.communicate()
-        raise ProviderUnavailableError(f"Subprocess timed out after {timeout:.0f}s: {cmd[0]}") from None
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise ProviderUnavailableError(f"Subprocess timed out after {timeout:.0f}s: {cmd[0]}") from None
+        raise
 
 
 def validate_destination_path(

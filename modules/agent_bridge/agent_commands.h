@@ -33,7 +33,7 @@ Dictionary execute_io_thread_tool(const String &p_name, const Dictionary &p_args
 Dictionary execute_main_thread_tool(AgentBridge *p_bridge, SceneTree *p_tree, const String &p_name, const Dictionary &p_args, bool &r_is_error);
 
 // Compact Variant <-> JSON conversion helpers (shared by commands & 1C extensions).
-Variant variant_to_compact_json(const Variant &p_val);
+Variant variant_to_compact_json(const Variant &p_val, bool *r_cut = nullptr); // `r_cut`: whether entries were left out.
 bool json_to_variant_for_property(const Variant &p_json, const PropertyInfo &p_pi, const AgentJournal *p_journal, Variant &r_out, String &r_err);
 
 // Default structural scene lint (can be augmented/replaced by Milestone 1C 3D clipping/UV provider).

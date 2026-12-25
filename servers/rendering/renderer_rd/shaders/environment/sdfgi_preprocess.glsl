@@ -166,7 +166,7 @@ layout(push_constant, std430) uniform Params {
 	bool half_size;
 	uint occlusion_index;
 	int cascade;
-	uint pad;
+	uint solid_cell_count; // Room in dst_process_voxels, a multiple of 64.
 }
 params;
 
@@ -1041,7 +1041,7 @@ void main() {
 
 	if (local == ivec3(0) && store_position_count > 0) {
 		store_from_index = atomicAdd(dispatch_data.total_count, store_position_count);
-		uint group_count = (store_from_index + store_position_count - 1) / 64 + 1;
+		uint group_count = min((store_from_index + store_position_count - 1) / 64 + 1, params.solid_cell_count / 64);
 		atomicMax(dispatch_data.x, group_count);
 	}
 
@@ -1051,7 +1051,7 @@ void main() {
 	uint read_index = uint(local.z * 4 * 4 + local.y * 4 + local.x);
 	uint write_index = store_from_index + read_index;
 
-	if (read_index < store_position_count) {
+	if (read_index < store_position_count && write_index < params.solid_cell_count) {
 		dst_process_voxels.data[write_index] = store_positions[read_index];
 	}
 

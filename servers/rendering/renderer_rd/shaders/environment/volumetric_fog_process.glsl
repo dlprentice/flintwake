@@ -727,9 +727,10 @@ void main() {
 		{
 			float blend = -1.0;
 			vec3 ambient_total = vec3(0.0);
+			vec3 stretched_pos = vec3(world_pos.x, world_pos.y * sdfgi.y_mult, world_pos.z);
 
 			for (uint i = 0; i < sdfgi.max_cascades; i++) {
-				vec3 cascade_pos = (world_pos - sdfgi.cascades[i].position) * sdfgi.cascades[i].to_probe;
+				vec3 cascade_pos = (stretched_pos - sdfgi.cascades[i].position) * sdfgi.cascades[i].to_probe;
 
 				if (any(lessThan(cascade_pos, vec3(0.0))) || any(greaterThanEqual(cascade_pos, sdfgi.cascade_probe_size))) {
 					continue; //skip cascade

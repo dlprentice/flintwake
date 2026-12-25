@@ -36,6 +36,12 @@ TEST_FORCE_LINK(test_file_access)
 #include "core/io/file_access.h"
 #include "tests/test_utils.h"
 
+#if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
+#include <sys/resource.h>
+
+#include <csignal>
+#endif
+
 namespace TestFileAccess {
 
 TEST_CASE("[FileAccess] CSV read") {
@@ -296,5 +302,89 @@ TEST_CASE("[FileAccess] Cursor positioning") {
 		CHECK(f->get_position() == 5);
 	}
 }
+
+#if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
+TEST_CASE("[FileAccess] A file that the disk cuts off does not replace the old one") {
+	const String path = TestUtils::get_temp_path("cut_off.txt");
+	const Vector<uint8_t> old_data = String("old").to_utf8_buffer();
+	Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+	REQUIRE(f.is_valid());
+	f->store_buffer(old_data);
+	f.unref();
+
+	struct rlimit before = {};
+	getrlimit(RLIMIT_FSIZE, &before);
+	void (*old_handler)(int) = signal(SIGXFSZ, SIG_IGN); // So that the write fails, as on a full disk.
+	const struct rlimit small = { 10, before.rlim_max };
+	const bool was_enabled = FileAccess::is_backup_save_enabled();
+	FileAccess::set_backup_save(true);
+
+	f = FileAccess::open(path, FileAccess::WRITE);
+	setrlimit(RLIMIT_FSIZE, &small);
+	ERR_PRINT_OFF;
+	SUBCASE("When closing") {
+		f->store_string("a new text that is too long");
+		CHECK(f->get_error() == OK); // It's still in the buffer.
+	}
+	SUBCASE("When flushing") {
+		f->store_string("a new text that is too long");
+		f->flush();
+		CHECK(f->get_error() == ERR_FILE_CANT_WRITE);
+	}
+	f.unref();
+	ERR_PRINT_ON;
+	setrlimit(RLIMIT_FSIZE, &before);
+
+	FileAccess::set_backup_save(was_enabled);
+	signal(SIGXFSZ, old_handler);
+	CHECK(FileAccess::get_file_as_bytes(path) == old_data);
+	for (const String &file : DirAccess::get_files_at(path.get_base_dir())) {
+		CHECK_FALSE(file.begins_with("cut_off.txt-")); // The unfinished new one.
+	}
+}
+
+TEST_CASE("[FileAccess] An error that comes up only when closing is reported") {
+	const String path = TestUtils::get_temp_path("not_replaced");
+	const bool was_enabled = FileAccess::is_backup_save_enabled();
+	FileAccess::set_backup_save(true);
+	Ref<FileAccess> f;
+	SUBCASE("Plain") {
+		f = FileAccess::open(path, FileAccess::WRITE);
+	}
+	SUBCASE("Compressed") {
+		f = FileAccess::open_compressed(path, FileAccess::WRITE);
+	}
+	SUBCASE("Encrypted") {
+		f = FileAccess::open_encrypted_pass(path, FileAccess::WRITE, "password");
+	}
+	REQUIRE(f.is_valid());
+	f->store_string("text");
+	REQUIRE(DirAccess::make_dir_absolute(path) == OK); // The new file can't take the place of a folder.
+	ERR_PRINT_OFF;
+	CHECK(f->finish_writing() == ERR_FILE_CANT_WRITE);
+	ERR_PRINT_ON;
+	FileAccess::set_backup_save(was_enabled);
+
+	DirAccess::remove_absolute(path);
+	for (const String &file : DirAccess::get_files_at(path.get_base_dir())) {
+		if (file.begins_with("not_replaced-")) {
+			DirAccess::remove_absolute(path.get_base_dir().path_join(file));
+		}
+	}
+}
+
+TEST_CASE("[FileAccess] Reading from a file that is open for writing does not make it incomplete") {
+	const String path = TestUtils::get_temp_path("write_only.txt");
+	Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+	REQUIRE(f.is_valid());
+	f->store_string("text");
+	f->flush();
+	uint8_t byte = 0;
+	CHECK(f->get_buffer(&byte, 1) == 0);
+	f->close();
+	CHECK(FileAccess::get_file_as_string(path) == "text");
+	CHECK(f->get_error() != ERR_FILE_CANT_WRITE);
+}
+#endif
 
 } // namespace TestFileAccess

@@ -1350,7 +1350,7 @@ void FindInFilesResultsPanel::_apply_replaces_in_file(const String &p_fpath, con
 		Error err = f->reopen(p_fpath, FileAccess::WRITE);
 		ERR_FAIL_COND_MSG(err != OK, "Cannot create file in path '" + p_fpath + "'.");
 		f->store_string(final_text);
-		f->close();
+		ERR_FAIL_COND_MSG(f->finish_writing() != OK, vformat("Can't save the replacements in '%s'.", p_fpath));
 
 		Ref<Resource> res = ResourceCache::get_ref(p_fpath);
 		if (res.is_valid()) {

@@ -39,6 +39,8 @@ class RefCounted : public Object {
 	SafeRefCount refcount_init;
 	SafeNumeric<uint32_t> dereference_count;
 
+	bool _dereferenced(uint32_t p_count);
+
 protected:
 	static void _bind_methods();
 
@@ -50,6 +52,7 @@ public:
 	void deinit_ref(); // Effectively decrements refcount by increasing refcount_init by one.
 	bool reference(); // returns false if refcount is at zero and didn't get increased
 	bool unreference();
+	bool unreference_if_last(); // Returns true if this was the last reference, so the caller must delete the object. Otherwise nothing changes.
 	int get_reference_count() const;
 
 	RefCounted();

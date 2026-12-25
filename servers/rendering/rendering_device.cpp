@@ -935,6 +935,10 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 		// Otherwise, use a transfer worker.
 		uint32_t transfer_worker_offset;
 		TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align, transfer_worker_offset);
+		if (!transfer_worker->staging_buffer) {
+			_release_transfer_worker(transfer_worker);
+			return ERR_OUT_OF_MEMORY;
+		}
 		p_buffer->transfer_worker_index = transfer_worker->index;
 
 		{
@@ -944,7 +948,10 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 
 		// Copy to the worker's staging buffer.
 		uint8_t *data_ptr = driver->buffer_map(transfer_worker->staging_buffer);
-		ERR_FAIL_NULL_V(data_ptr, ERR_CANT_CREATE);
+		if (data_ptr == nullptr) {
+			_release_transfer_worker(transfer_worker);
+			return ERR_CANT_CREATE;
+		}
 
 		memcpy(data_ptr + transfer_worker_offset, p_data.ptr(), p_data.size());
 		driver->buffer_unmap(transfer_worker->staging_buffer);
@@ -960,6 +967,15 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 	}
 
 	return OK;
+}
+
+bool RenderingDevice::_buffer_initialize_or_free(Buffer &p_buffer, Span<uint8_t> p_data) {
+	if (p_data.is_empty() || _buffer_initialize(&p_buffer, p_data) == OK) {
+		return true;
+	}
+	RDG::resource_tracker_free(p_buffer.draw_tracker);
+	driver->buffer_free(p_buffer.driver_id);
+	ERR_FAIL_V_MSG(false, vformat("Couldn't upload %d bytes to a new buffer.", p_data.size()));
 }
 
 Error RenderingDevice::_insert_staging_block(StagingBuffers &p_staging_buffers) {
@@ -1658,7 +1674,11 @@ Vector<uint8_t> RenderingDevice::buffer_get_data(RID p_buffer, uint32_t p_offset
 
 	// Size of buffer to retrieve.
 	if (!p_size) {
-		p_size = buffer->size;
+		ERR_FAIL_COND_V_MSG(p_offset > buffer->size, Vector<uint8_t>(), "Offset is larger than the buffer.");
+		p_size = buffer->size - p_offset;
+		if (!p_size) {
+			return Vector<uint8_t>();
+		}
 	} else {
 		ERR_FAIL_COND_V_MSG(p_size + p_offset > buffer->size, Vector<uint8_t>(),
 				"Size is larger than the buffer.");
@@ -1888,8 +1908,8 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	buffer.draw_tracker = RDG::resource_tracker_create();
 	buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
 
-	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+	if (!_buffer_initialize_or_free(buffer, p_data)) {
+		return RID();
 	}
 
 	buffer_memory.add(buffer.size);
@@ -1932,8 +1952,8 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat 
 		ERR_FAIL_V(RID());
 	}
 
-	if (p_data.size()) {
-		_buffer_initialize(&texture_buffer, p_data);
+	if (!_buffer_initialize_or_free(texture_buffer, p_data)) {
+		return RID();
 	}
 
 	buffer_memory.add(size_bytes);
@@ -4385,8 +4405,8 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 		buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
 	}
 
-	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+	if (!_buffer_initialize_or_free(buffer, p_data)) {
+		return RID();
 	}
 
 	buffer_memory.add(buffer.size);
@@ -4609,8 +4629,8 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 		index_buffer.draw_tracker->buffer_driver_id = index_buffer.driver_id;
 	}
 
-	if (p_data.size()) {
-		_buffer_initialize(&index_buffer, p_data);
+	if (!_buffer_initialize_or_free(index_buffer, p_data)) {
+		return RID();
 	}
 
 	buffer_memory.add(index_buffer.size);
@@ -4881,8 +4901,8 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 		buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
 	}
 
-	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+	if (!_buffer_initialize_or_free(buffer, p_data)) {
+		return RID();
 	}
 
 	buffer_memory.add(buffer.size);
@@ -7502,6 +7522,7 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 			}
 			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
+			ERR_FAIL_NULL(uniform_set);
 			_uniform_set_update_shared(uniform_set);
 			_uniform_set_update_clears(uniform_set);
 
@@ -7639,6 +7660,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 			last_set_index = i;
 
 			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
+			ERR_FAIL_NULL(uniform_set);
 			_uniform_set_update_shared(uniform_set);
 			_uniform_set_update_clears(uniform_set);
 
@@ -7842,6 +7864,7 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 			if (!transfer_worker->staging_buffer) {
 				transfer_worker->staging_buffer_size_allocated = 0;
 				transfer_worker->staging_buffer_size_in_use = 0;
+				transfer_worker->max_transfer_size = 0; // A smaller upload may still fit.
 				r_staging_offset = 0;
 				return transfer_worker;
 			}
@@ -8011,7 +8034,9 @@ void RenderingDevice::_free_transfer_workers() {
 	for (uint32_t i = 0; i < transfer_worker_pool_size; i++) {
 		TransferWorker *worker = transfer_worker_pool[i];
 		driver->fence_free(worker->command_fence);
-		driver->buffer_free(worker->staging_buffer);
+		if (worker->staging_buffer) { // Empty when there was no memory for it.
+			driver->buffer_free(worker->staging_buffer);
+		}
 		driver->command_pool_free(worker->command_pool);
 		memdelete(worker);
 	}
@@ -9234,9 +9259,13 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	int32_t device_index = Engine::get_singleton()->get_gpu_index();
 	const uint32_t device_count = context->device_get_count();
 	const bool device_index_out_of_range = (device_index >= int32_t(device_count));
-	const bool detect_device = (device_index < 0) || device_index_out_of_range;
+	const String &gpu_name = Engine::get_singleton()->get_gpu_name();
+	const bool detect_device = (device_index < 0) || device_index_out_of_range || !gpu_name.is_empty();
+	String found_names;
 
-	if (device_index_out_of_range) {
+	if (!gpu_name.is_empty()) {
+		device_index = -1;
+	} else if (device_index_out_of_range) {
 		WARN_PRINT(vformat("The specified GPU index %d is out of range on this system (0-%d). Falling back to automatic device selection.", device_index, device_count - 1));
 	}
 
@@ -9248,7 +9277,9 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		String type = _get_device_type_name(device_option);
 		bool present_supported = main_surface != 0 ? context->device_supports_present(i, main_surface) : false;
 		print_verbose("  #" + itos(i) + ": " + vendor + " " + name + " - " + (present_supported ? "Supported" : "Unsupported") + ", " + type);
-		if (detect_device && (present_supported || main_surface == 0)) {
+		found_names += "\n  " + vendor + " " + name;
+		const bool name_matches = gpu_name.is_empty() || (vendor + " " + name).containsn(gpu_name);
+		if (detect_device && name_matches && (present_supported || main_surface == 0)) {
 			// If a window was specified, present must be supported by the device to be available as an option.
 			// Assign a score for each type of device and prefer the device with the higher score.
 			uint32_t option_score = _get_device_type_score(device_option);
@@ -9259,6 +9290,7 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		}
 	}
 
+	ERR_FAIL_COND_V_MSG(device_index < 0 && !gpu_name.is_empty(), ERR_CANT_CREATE, vformat("No usable GPU matches --gpu \"%s\". These were found:%s", gpu_name, found_names));
 	ERR_FAIL_COND_V_MSG((device_index < 0) || (device_index >= int32_t(device_count)), ERR_CANT_CREATE, "None of the devices supports both graphics and present queues.");
 
 	uint32_t frame_count = 1;

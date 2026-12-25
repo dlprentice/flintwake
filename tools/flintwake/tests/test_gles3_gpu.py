@@ -30,6 +30,7 @@ import subprocess
 import sys
 import zlib
 
+import intel_chip
 from phase1b_verify import (
     FlintwakeMcpClient,
     clean_env,
@@ -172,7 +173,7 @@ def launch_gles3_mcp(
             text=True,
         )
     try:
-        wait_for_socket(sock_path, proc, timeout=180.0)
+        wait_for_socket(sock_path, proc, timeout=7200.0)  # The wrapper may wait for the card first.
     except BaseException:
         stop_engine(proc)
         raise
@@ -273,7 +274,7 @@ def _cleanup_gles3(
         raise
 
 
-def test_gles3_fog_blend(editor: pathlib.Path, use_depth_fog: bool, legacy_blend: bool) -> None:
+def check_gles3_fog_blend(editor: pathlib.Path, use_depth_fog: bool, legacy_blend: bool) -> None:
     label = f"gles3-fog-d{int(use_depth_fog)}-leg{int(legacy_blend)}"
     print(f"[GLES3-FOG] Running {label} on real OpenGL3 RTX 4060...", flush=True)
     work = QA_DIR / label
@@ -442,7 +443,7 @@ def test_gles3_fog_blend(editor: pathlib.Path, use_depth_fog: bool, legacy_blend
             stop_engine(proc)
 
 
-def test_gles3_directional_shadow_mode(editor: pathlib.Path) -> None:
+def check_gles3_directional_shadow_mode(editor: pathlib.Path) -> None:
     label = "gles3-shadow-mode"
     print(f"[GLES3-SHADOW] Running {label} on real OpenGL3 RTX 4060...", flush=True)
     work = QA_DIR / label
@@ -692,7 +693,7 @@ def test_gles3_directional_shadow_mode(editor: pathlib.Path) -> None:
             stop_engine(proc)
 
 
-def test_gles3_rgba16(
+def check_gles3_rgba16(
     editor: pathlib.Path,
     *,
     label: str = "gles3-rgba16-gl3",
@@ -867,8 +868,7 @@ def test_gles3_rgba16(
 
 
 def main() -> int:
-    env_bin = os.environ.get("FLINTWAKE_EDITOR_BIN")
-    editor = pathlib.Path(env_bin) if env_bin else find_editor_bin()
+    editor = find_editor_bin()
     offscreen = resolve_godot_offscreen()
     if offscreen is None or not offscreen.is_file():
         raise SystemExit(
@@ -876,15 +876,15 @@ def main() -> int:
         )
     QA_DIR.mkdir(parents=True, exist_ok=True)
 
-    test_gles3_fog_blend(editor, use_depth_fog=True, legacy_blend=False)
+    check_gles3_fog_blend(editor, use_depth_fog=True, legacy_blend=False)
     # use_legacy_blending is RD-only (volumetric fog); verify it stays a harmless no-op on GLES3.
-    test_gles3_fog_blend(editor, use_depth_fog=True, legacy_blend=True)
-    test_gles3_fog_blend(editor, use_depth_fog=False, legacy_blend=False)
-    test_gles3_directional_shadow_mode(editor)
-    test_gles3_rgba16(editor)
+    check_gles3_fog_blend(editor, use_depth_fog=True, legacy_blend=True)
+    check_gles3_fog_blend(editor, use_depth_fog=False, legacy_blend=False)
+    check_gles3_directional_shadow_mode(editor)
+    check_gles3_rgba16(editor)
 
-    if "--try-rgbah-fallback" in sys.argv[1:]:
-        test_gles3_rgba16(
+    if "--try-rgbah-fallback" in sys.argv[1:] and not intel_chip.skipped("--try-rgbah-fallback"):
+        check_gles3_rgba16(
             editor,
             label="gles3-rgba16-rgbah-fallback",
             rendering_driver="opengl3_es",

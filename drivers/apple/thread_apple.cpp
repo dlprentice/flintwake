@@ -36,6 +36,7 @@
 
 SafeNumeric<uint64_t> Thread::id_counter(1); // The first value after .increment() is 2, hence by default the main thread ID should be 1.
 thread_local Thread::ID Thread::caller_id = Thread::id_counter.increment();
+thread_local bool Thread::started_by_engine = false;
 
 struct ThreadData {
 	Thread::Callback callback;
@@ -48,6 +49,7 @@ void *Thread::thread_callback(void *p_data) {
 
 	// Set the caller ID for this thread
 	caller_id = thread_data->caller_id;
+	started_by_engine = true;
 
 	ScriptServer::thread_enter(); // Scripts may need to attach a stack.
 

@@ -68,6 +68,13 @@ vec3 screen_space_dither(vec2 frag_coord, float bit_alignment_diviser) {
 
 layout(location = 0) out vec4 frag_color;
 
+#ifdef MODE_GLOW_GATHER
+// One invalid pixel would spread over a large area. A shader makes these with pow() of a negative number, for example.
+vec4 drop_invalid(vec4 color) {
+	return any(isnan(color)) ? vec4(0.0) : clamp(color, vec4(0.0), vec4(65504.0));
+}
+#endif // MODE_GLOW_GATHER
+
 #ifdef MODE_GLOW_DOWNSAMPLE
 
 // https://www.shadertoy.com/view/mdsyDf
@@ -187,10 +194,10 @@ void main() {
 
 	// We skipped a level, so gather 16 closest samples now.
 
-	vec4 color = textureLod(source_color, (block_pos + vec2(1.0, 1.0)) * blur.source_pixel_size, 0.0);
-	color += textureLod(source_color, (block_pos + vec2(1.0, 3.0)) * blur.source_pixel_size, 0.0);
-	color += textureLod(source_color, (block_pos + vec2(3.0, 1.0)) * blur.source_pixel_size, 0.0);
-	color += textureLod(source_color, (block_pos + vec2(3.0, 3.0)) * blur.source_pixel_size, 0.0);
+	vec4 color = drop_invalid(textureLod(source_color, (block_pos + vec2(1.0, 1.0)) * blur.source_pixel_size, 0.0));
+	color += drop_invalid(textureLod(source_color, (block_pos + vec2(1.0, 3.0)) * blur.source_pixel_size, 0.0));
+	color += drop_invalid(textureLod(source_color, (block_pos + vec2(3.0, 1.0)) * blur.source_pixel_size, 0.0));
+	color += drop_invalid(textureLod(source_color, (block_pos + vec2(3.0, 3.0)) * blur.source_pixel_size, 0.0));
 	frag_color = color * 0.25;
 
 	// Apply strength a second time since it usually gets added at each level.

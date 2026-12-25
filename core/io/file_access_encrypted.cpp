@@ -38,6 +38,7 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 
 	pos = 0;
 	eofed = false;
+	write_error = OK;
 	use_magic = p_with_magic;
 
 	if (p_mode == MODE_WRITE_AES256) {
@@ -117,6 +118,7 @@ void FileAccessEncrypted::_close() {
 	}
 
 	if (writing) {
+		write_error = ERR_FILE_CANT_WRITE; // Until everything has arrived.
 		LocalVector<uint8_t> compressed;
 		uint64_t len = data.size();
 		if (len % 16) {
@@ -142,6 +144,12 @@ void FileAccessEncrypted::_close() {
 
 		file->store_buffer(compressed.ptr(), compressed.size());
 		data.clear();
+
+		// A pack goes on writing to its file, and sees at its own end what is still in the buffer.
+		write_error = file->get_reference_count() == 1 ? file->finish_writing() : file->get_error();
+		if (write_error == ERR_FILE_EOF) {
+			write_error = OK;
+		}
 	}
 
 	file.unref();
@@ -214,6 +222,9 @@ uint64_t FileAccessEncrypted::get_buffer(uint8_t *p_dst, uint64_t p_length) cons
 }
 
 Error FileAccessEncrypted::get_error() const {
+	if (write_error != OK) {
+		return write_error;
+	}
 	return eofed ? ERR_FILE_EOF : OK;
 }
 

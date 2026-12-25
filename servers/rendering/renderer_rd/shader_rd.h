@@ -88,6 +88,7 @@ private:
 		Vector<RID> variants;
 
 		bool valid;
+		bool failed; // At least one group didn't compile.
 		bool dirty;
 		bool initialize_needed;
 		bool embedded;
@@ -224,11 +225,7 @@ public:
 			_compile_version_end(version, group);
 		}
 
-		if (!version->valid) {
-			return RID();
-		}
-
-		return version->variants[p_variant];
+		return version->variants[p_variant]; // Null if its group didn't compile.
 	}
 
 	bool version_is_valid(RID p_version);

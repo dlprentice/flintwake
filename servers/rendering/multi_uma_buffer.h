@@ -291,24 +291,22 @@ class MultiUmaBuffer : public MultiUmaBufferBase {
 	bool can_upload[NUM_BUFFERS] = {};
 #endif
 
-	void push() {
+	RID create(const BufferInfo &p_info) {
 		RenderingDevice *rd = RD::RenderingDevice::get_singleton();
+		switch (p_info.type) {
+			case MultiUmaBufferType::STORAGE:
+				return rd->storage_buffer_create(p_info.size_bytes, Vector<uint8_t>(), BitField<RenderingDevice::StorageBufferUsage>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
+			case MultiUmaBufferType::VERTEX:
+				return rd->vertex_buffer_create(p_info.size_bytes, Vector<uint8_t>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
+			case MultiUmaBufferType::UNIFORM:
+			default:
+				return rd->uniform_buffer_create(p_info.size_bytes, Vector<uint8_t>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
+		}
+	}
+
+	void push() {
 		for (uint32_t i = 0u; i < NUM_BUFFERS; ++i) {
-			const BufferInfo &info = buffer_info[i];
-			RID buffer;
-			switch (info.type) {
-				case MultiUmaBufferType::STORAGE:
-					buffer = rd->storage_buffer_create(info.size_bytes, Vector<uint8_t>(), BitField<RenderingDevice::StorageBufferUsage>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
-					break;
-				case MultiUmaBufferType::VERTEX:
-					buffer = rd->vertex_buffer_create(info.size_bytes, Vector<uint8_t>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
-					break;
-				case MultiUmaBufferType::UNIFORM:
-				default:
-					buffer = rd->uniform_buffer_create(info.size_bytes, Vector<uint8_t>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
-					break;
-			}
-			buffers.push_back(buffer);
+			buffers.push_back(create(buffer_info[i]));
 		}
 	}
 
@@ -373,6 +371,15 @@ public:
 		last_frame_mapped = frames_drawn;
 		if (curr_idx * NUM_BUFFERS >= buffers.size()) {
 			push();
+		} else {
+			// Try again if there was no memory for a buffer the last time.
+			for (uint32_t i = 0u; i < NUM_BUFFERS; ++i) {
+				RID &buffer = buffers[curr_idx * NUM_BUFFERS + i];
+				if (unlikely(buffer.is_null())) {
+					buffer = create(buffer_info[i]);
+					p_append = false;
+				}
+			}
 		}
 
 #ifdef DEV_ENABLED
@@ -389,6 +396,7 @@ public:
 		prepare_for_map(false);
 	}
 
+	/// Returns nullptr when there was no memory for the buffer.
 	void *map_raw_for_upload(uint32_t p_idx) {
 #ifdef DEV_ENABLED
 		DEV_ASSERT(can_upload[p_idx] && "Forgot to prepare_for_upload first! Or called get_for_upload/upload() twice.");

@@ -21,6 +21,7 @@
 #include "core/templates/hash_set.h"
 #include "core/variant/array.h"
 #include "core/variant/dictionary.h"
+#include "scene/resources/shader_include.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/shader_language.h"
@@ -35,10 +36,11 @@
 #if defined(UNIX_ENABLED) && !defined(WEB_ENABLED)
 #define FLINTWAKE_SHADER_VALIDATE_POSIX 1
 #define FLINTWAKE_SHADER_VALIDATE_WIN32 0
+#include <sys/stat.h>
+
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
-#include <sys/stat.h>
 #elif defined(WINDOWS_ENABLED)
 #define FLINTWAKE_SHADER_VALIDATE_POSIX 0
 #define FLINTWAKE_SHADER_VALIDATE_WIN32 1
@@ -515,6 +517,66 @@ struct DiscoveryStats {
 	Vector<DiscoveryError> errors;
 };
 
+bool is_text_scene_or_resource(const String &p_path) {
+	const String extension = p_path.get_extension().to_lower();
+	return extension == "tscn" || extension == "tres";
+}
+
+bool may_hold_shaders(const String &p_path) {
+	return p_path.get_extension().to_lower() == "gdshader" || is_text_scene_or_resource(p_path);
+}
+
+struct ShaderSource {
+	String name; // Like the path of the resource: res://enemy.tscn::Shader_a1b2c for one inside a scene.
+	bool embedded = false;
+	String code; // Only of an embedded one. The others are read when it's their turn.
+};
+
+// Adds the shaders whose code stands in a scene or resource file. Reads the text, because loading a scene could run scripts.
+void collect_embedded_shaders(const String &p_res_path, Vector<ShaderSource> &r_sources) {
+	const String text = FileAccess::get_file_as_string(p_res_path);
+	int at = 0;
+	while ((at = text.find("type=\"Shader\"", at)) >= 0) {
+		const int line_start = text.rfind_char('\n', at) + 1;
+		const int line_end = text.find_char('\n', at);
+		const String header = text.substr(line_start, line_end - line_start);
+		at += 1;
+		if (line_end < 0 || !(header.begins_with("[sub_resource ") || header.begins_with("[gd_resource "))) {
+			continue;
+		}
+		const int code_start = text.find("\ncode = \"", line_end);
+		int next_section = text.find("\n[", line_end);
+		if (next_section >= 0 && text.substr(next_section, 11) == "\n[resource]") {
+			next_section = text.find("\n[", next_section + 11);
+		}
+		if (code_start < 0 || (next_section >= 0 && next_section < code_start)) {
+			continue; // A shader without code.
+		}
+		ShaderSource source;
+		source.embedded = true;
+		source.name = p_res_path;
+		if (const int id = header.find(" id=\""); header.begins_with("[sub_resource ") && id >= 0) {
+			source.name += "::" + header.substr(id + 5).get_slicec('"', 0);
+		}
+		int end = code_start + 9;
+		while (end < text.length() && text[end] != '"') {
+			end += text[end] == '\\' ? 2 : 1;
+		}
+		Vector<char32_t> code;
+		for (int i = code_start + 9; i < MIN(end, text.length()); i++) {
+			char32_t c = text[i];
+			if (c == '\\' && i + 1 < end) {
+				c = text[++i];
+				c = c == 'n' ? '\n' : (c == 't' ? '\t' : c);
+			}
+			code.push_back(c);
+		}
+		source.code = String::utf32(Span<char32_t>(code.ptr(), code.size()));
+		r_sources.push_back(source);
+		at = end;
+	}
+}
+
 void collect_gdshaders_recursive(
 		const String &p_res_dir,
 		const String &p_real_root,
@@ -585,7 +647,7 @@ void collect_gdshaders_recursive(
 				continue;
 			}
 			subdirs.push_back(child_res);
-		} else if (item.to_lower().ends_with(".gdshader")) {
+		} else if (may_hold_shaders(item)) {
 			files.push_back(child_res);
 		}
 	}
@@ -1342,10 +1404,20 @@ Error AgentShaderValidate::run_cli(const String &p_target_path) {
 	if (target_is_dir) {
 		collect_gdshaders_recursive(target_res, real_root, fs_confined, shader_files, disc);
 	} else {
-		if (!target_res.to_lower().ends_with(".gdshader")) {
-			return fail_early(target_res, vformat("target file must have .gdshader extension (got '%s')", target_res));
+		if (!may_hold_shaders(target_res)) {
+			return fail_early(target_res, vformat("target file must be a .gdshader, .tscn or .tres (got '%s')", target_res));
 		}
 		shader_files.push_back(target_res);
+	}
+	Vector<ShaderSource> sources;
+	for (const String &file : shader_files) {
+		if (is_text_scene_or_resource(file)) {
+			collect_embedded_shaders(file, sources);
+		} else {
+			ShaderSource source;
+			source.name = file;
+			sources.push_back(source);
+		}
 	}
 
 	// Build safe global shader uniform lookup ONCE from RenderingServer.
@@ -1364,7 +1436,9 @@ Error AgentShaderValidate::run_cli(const String &p_target_path) {
 	int passed = 0;
 	int failed = 0;
 	int total_warnings = 0;
+	Array invalid_numbers;
 	Array failures;
+	Array renderer_specific; // These ask which renderer is running, and only the answer for this one was checked.
 
 	// Propagate any directory-discovery errors so partial scans never silently exit 0.
 	for (const DiscoveryError &de : disc.errors) {
@@ -1383,7 +1457,8 @@ Error AgentShaderValidate::run_cli(const String &p_target_path) {
 
 	HashSet<String> validated_includes;
 
-	for (const String &res_path : shader_files) {
+	for (const ShaderSource &source : sources) {
+		const String &res_path = source.name;
 		String shader_type;
 		String stage = "ok";
 		String err_file = res_path;
@@ -1394,12 +1469,12 @@ Error AgentShaderValidate::run_cli(const String &p_target_path) {
 		int warn_count = 0;
 		bool ok = true;
 
-		Ref<FileAccess> f = FileAccess::open(res_path, FileAccess::READ);
-		if (f.is_null()) {
+		Ref<FileAccess> f = source.embedded ? Ref<FileAccess>() : FileAccess::open(res_path, FileAccess::READ);
+		if (!source.embedded && f.is_null()) {
 			ok = false;
 			stage = "read";
 			err_msg = vformat("cannot open shader file '%s'", res_path);
-		} else if (f->get_length() > MAX_SHADER_FILE_BYTES) {
+		} else if ((source.embedded ? uint64_t(source.code.length()) : f->get_length()) > MAX_SHADER_FILE_BYTES) {
 			ok = false;
 			stage = "read";
 			err_msg = "shader file exceeds 4 MiB bound";
@@ -1407,7 +1482,7 @@ Error AgentShaderValidate::run_cli(const String &p_target_path) {
 
 		String raw_code;
 		if (ok) {
-			raw_code = f->get_as_utf8_string();
+			raw_code = source.embedded ? source.code : f->get_as_utf8_string();
 			HashSet<String> visiting;
 			visiting.insert(res_path);
 			if (!preflight_includes_recursive(res_path, raw_code, root_global, real_root, fs_confined, 0, visiting, validated_includes, err_file, err_line, err_msg)) {
@@ -1446,6 +1521,19 @@ Error AgentShaderValidate::run_cli(const String &p_target_path) {
 				err_msg = "Shader preprocessor failed (exact diagnostic location requires editor/TOOLS_ENABLED build)";
 			}
 #endif
+		}
+
+		if (ok) {
+			HashSet<Ref<ShaderInclude>> includes;
+			String unused;
+			ShaderPreprocessor().preprocess(raw_code, res_path, unused, &includes);
+			bool asks_for_renderer = raw_code.contains("CURRENT_RENDERER");
+			for (const Ref<ShaderInclude> &include : includes) {
+				asks_for_renderer = asks_for_renderer || (include.is_valid() && include->get_code().contains("CURRENT_RENDERER"));
+			}
+			if (asks_for_renderer) {
+				renderer_specific.push_back(res_path);
+			}
 		}
 
 		RSE::ShaderMode mode = RSE::SHADER_SPATIAL;
@@ -1528,6 +1616,16 @@ Error AgentShaderValidate::run_cli(const String &p_target_path) {
 				if (ok) {
 					for (List<ShaderWarning>::Element *W = sl.get_warnings_ptr(); W; W = W->next()) {
 						warn_count++;
+						const ShaderWarning &warning = W->get();
+						if (warning.get_code() == ShaderWarning::UNCLAMPED_INTERPOLATION) {
+							const String included_from = warning.get_extra_args()[0];
+							Dictionary found;
+							found["shader"] = res_path;
+							found["file"] = included_from.is_empty() ? res_path : included_from;
+							found["line"] = warning.get_line();
+							found["message"] = warning.get_message();
+							invalid_numbers.push_back(found);
+						}
 					}
 					total_warnings += warn_count;
 				}
@@ -1561,13 +1659,15 @@ Error AgentShaderValidate::run_cli(const String &p_target_path) {
 	Dictionary summary;
 	summary["ok"] = (failed == 0);
 	summary["target"] = target_res;
-	summary["scanned"] = shader_files.size();
+	summary["scanned"] = sources.size();
 	summary["passed"] = passed;
 	summary["failed"] = failed;
 	summary["warnings"] = total_warnings;
+	summary["possible_invalid_numbers"] = invalid_numbers;
 	summary["skipped_dirs"] = disc.skipped_dirs;
 	summary["skipped_symlinks"] = disc.skipped_symlinks;
 	summary["renderer"] = renderer;
+	summary["checked_for_this_renderer_only"] = renderer_specific;
 	summary["project_rendering_method"] = proj_method;
 	summary["validation"] = "shader_language";
 	summary["failures"] = failures;
@@ -1653,12 +1753,35 @@ bool AgentShaderValidate::validate_source_for_reload(const String &p_res_path, c
 		}
 	} else if (ProjectSettings *ps = ProjectSettings::get_singleton()) {
 		static const char *const GLOBAL_VAR_TYPE_NAMES[RSE::GLOBAL_VAR_TYPE_MAX] = {
-			"bool", "bvec2", "bvec3", "bvec4",
-			"int", "ivec2", "ivec3", "ivec4", "rect2i",
-			"uint", "uvec2", "uvec3", "uvec4",
-			"float", "vec2", "vec3", "vec4", "color", "rect2",
-			"mat2", "mat3", "mat4", "transform_2d", "transform",
-			"sampler2D", "sampler2DArray", "sampler3D", "samplerCube", "samplerExternalOES",
+			"bool",
+			"bvec2",
+			"bvec3",
+			"bvec4",
+			"int",
+			"ivec2",
+			"ivec3",
+			"ivec4",
+			"rect2i",
+			"uint",
+			"uvec2",
+			"uvec3",
+			"uvec4",
+			"float",
+			"vec2",
+			"vec3",
+			"vec4",
+			"color",
+			"rect2",
+			"mat2",
+			"mat3",
+			"mat4",
+			"transform_2d",
+			"transform",
+			"sampler2D",
+			"sampler2DArray",
+			"sampler3D",
+			"samplerCube",
+			"samplerExternalOES",
 		};
 		List<PropertyInfo> settings;
 		ps->get_property_list(&settings);

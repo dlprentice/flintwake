@@ -52,6 +52,7 @@ from . import (
     is_offline_env,
     minimal_external_env,
     redact_secrets,
+    refuse_secret_input,
     run_subprocess_bounded,
     validate_api_key_format,
     validate_asset_extension,
@@ -283,8 +284,8 @@ def _validate_ogg_container(raw: bytes) -> str | None:
                 has_audio_data = True
         pos = hdr_end + body_len
         page_idx += 1
-        if page_idx > 4096:
-            break
+    if pos != len(raw):
+        return f"Ogg file is cut off or has stray bytes after page {page_idx - 1}"
     if not has_codec_hdr:
         return "Ogg missing codec identification page"
     if not has_audio_data:
@@ -1061,6 +1062,8 @@ class ElevenLabsAudioProvider(AudioProvider):
                 audio_bytes = resp.read(MAX_AUDIO_FILE_BYTES + 1)
             if len(audio_bytes) > MAX_AUDIO_FILE_BYTES:
                 raise AssetValidationError("ElevenLabs response exceeded MAX_AUDIO_FILE_BYTES")
+            if resp.length:  # Python says nothing when the connection ends too early.
+                raise AssetValidationError(f"ElevenLabs answer was cut off: {resp.length} of {len(audio_bytes) + resp.length} bytes are missing")
             if output_format.startswith("pcm_"):
                 # Even under `application/octet-stream`, reject mislabeled encoded containers, strict offset-0 3-frame MP3,
                 # or ANY valid UTF-8 (with optional BOM) JSON value (dict, list, string, etc.)!
@@ -1140,6 +1143,7 @@ class ElevenLabsAudioProvider(AudioProvider):
         voice_id = (voice or self.default_voice_id).strip()
         if not voice_id or not all(c.isalnum() or c in "_-" for c in voice_id) or len(voice_id) > 64:
             raise AssetValidationError(f"Invalid ElevenLabs voice_id: {voice_id!r}")
+        refuse_secret_input(text, style)
         endpoint = f"/text-to-speech/{voice_id}"
         payload: dict[str, Any] = {
             "text": text,
@@ -1182,6 +1186,7 @@ class ElevenLabsAudioProvider(AudioProvider):
     ) -> ProviderResult:
         dest = validate_destination_path(output_path, project_root=project_root)
         out_fmt, accept, wrap_wav = self._negotiate_format(dest)
+        refuse_secret_input(prompt)
         endpoint = "/sound-generation"
         clamped_dur = max(0.5, min(float(duration_sec), 22.0))
         payload: dict[str, Any] = {
@@ -1226,6 +1231,7 @@ class ElevenLabsAudioProvider(AudioProvider):
     ) -> ProviderResult:
         dest = validate_destination_path(output_path, project_root=project_root)
         out_fmt, accept, wrap_wav = self._negotiate_format(dest)
+        refuse_secret_input(prompt, stems)
         endpoint = "/music"
         music_ms = int(max(3000, min(float(duration_sec) * 1000.0, 300000.0)))
         # ElevenLabs /music accepts EITHER `composition_plan` OR `prompt` (mutually exclusive).
@@ -1356,6 +1362,8 @@ class Lyria4AudioProvider(AudioProvider):
         if stems:
             stem_desc = ", ".join(f"{k}={v}" for k, v in sorted(stems.items()))
             effective_prompt = f"{prompt}. Stem arrangement: {stem_desc}."
+        validate_asset_extension("audio_music", dest)
+        refuse_secret_input(effective_prompt)
 
         if dry_run:
             cmd = [
@@ -1479,6 +1487,7 @@ class GeminiFlashTTSProvider(AudioProvider):
             raise AssetValidationError(
                 f"GeminiFlashTTSProvider always emits 24 kHz WAV; destination must end in .wav, got {dest.name!r}"
             )
+        refuse_secret_input(text, style, language, multi_speaker)
         base_flags = [
             "tts",
             "-m",

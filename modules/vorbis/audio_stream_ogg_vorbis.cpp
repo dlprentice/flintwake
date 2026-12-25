@@ -191,13 +191,14 @@ int AudioStreamPlaybackOggVorbis::_mix_frames_vorbis(AudioFrame *p_buffer, int p
 			return -1;
 		}
 
+		have_packets_left = !packet->e_o_s;
+
+		// A damaged packet is left out, and the music goes on with the next one.
 		err = vorbis_synthesis(&block, packet);
-		ERR_FAIL_COND_V_MSG(err != 0, -1, "Error during vorbis synthesis " + itos(err));
+		ERR_FAIL_COND_V_MSG(err != 0, 0, "Error during vorbis synthesis " + itos(err));
 
 		err = vorbis_synthesis_blockin(&dsp_state, &block);
-		ERR_FAIL_COND_V_MSG(err != 0, -1, "Error during vorbis block processing " + itos(err));
-
-		have_packets_left = !packet->e_o_s;
+		ERR_FAIL_COND_V_MSG(err != 0, 0, "Error during vorbis block processing " + itos(err));
 	}
 
 	float **pcm; // Accessed with pcm[channel_idx][sample_idx].

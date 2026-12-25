@@ -46,7 +46,9 @@ void main() {
 	highp vec3 source_color = vec3(0.0);
 	for (int i = src_pos.x; i < next_pos.x; i++) {
 		for (int j = src_pos.y; j < next_pos.y; j++) {
-			source_color += texelFetch(source_exposure, ivec2(i, j), 0).rgb;
+			highp vec3 color = texelFetch(source_exposure, ivec2(i, j), 0).rgb;
+			// One invalid pixel would make the average of the whole picture invalid.
+			source_color += any(isnan(color)) ? vec3(0.0) : clamp(color, vec3(0.0), vec3(65504.0));
 		}
 	}
 

@@ -167,6 +167,7 @@ Error ConfigFile::save_encrypted(const String &p_path, const Vector<uint8_t> &p_
 	if (err) {
 		return err;
 	}
+	f.unref(); // So that closing the encrypted file also closes this one, and tells whether everything arrived.
 	return _internal_save(fae);
 }
 
@@ -185,6 +186,7 @@ Error ConfigFile::save_encrypted_pass(const String &p_path, const String &p_pass
 		return err;
 	}
 
+	f.unref(); // As above.
 	return _internal_save(fae);
 }
 
@@ -207,7 +209,7 @@ Error ConfigFile::_internal_save(Ref<FileAccess> p_file) {
 		}
 	}
 
-	return OK;
+	return p_file->finish_writing();
 }
 
 Error ConfigFile::load(const String &p_path) {

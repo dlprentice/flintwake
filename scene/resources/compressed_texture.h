@@ -91,6 +91,7 @@ public:
 	virtual int get_mipmap_count() const override;
 	virtual bool has_mipmaps() const override;
 	Error load(const String &p_path);
+	void replace_image(const Ref<Image> &p_image); // Until the next load. Everything that uses this texture shows the image.
 	String get_load_path() const;
 
 	int get_width() const override;

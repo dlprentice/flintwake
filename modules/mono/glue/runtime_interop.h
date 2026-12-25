@@ -35,7 +35,8 @@
 namespace godotsharp {
 const void **get_runtime_interop_funcs(int32_t &r_size);
 void set_runtime_shutting_down(bool p_shutting_down);
-bool begin_shutdown_and_wait(uint32_t p_timeout_ms);
-bool is_runtime_shutting_down();
+bool stop_calls_and_wait(uint32_t p_timeout_ms); // Threads of .NET that call the engine later wait until the process ends.
+bool stop_releases_and_wait(uint32_t p_timeout_ms); // Later releases do nothing.
 uint64_t get_late_finalizer_count();
+uint64_t get_held_thread_count();
 }

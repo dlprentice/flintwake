@@ -388,7 +388,9 @@ void Fog::FogShaderData::set_code(const String &p_code) {
 	}
 
 	fog_singleton->volumetric_fog.shader.version_set_compute_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_COMPUTE], gen_code.defines);
-	ERR_FAIL_COND(!fog_singleton->volumetric_fog.shader.version_is_valid(version));
+	if (!check_compiled(fog_singleton->volumetric_fog.shader.version_is_valid(version))) {
+		return;
+	}
 
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;

@@ -34,6 +34,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/object/class_db.h"
+#include "core/os/os.h"
 #include "core/os/time.h"
 #include "core/templates/rb_set.h"
 #include "scene/main/window.h"
@@ -100,7 +101,7 @@ void MovieWriter::get_supported_extensions(List<String> *r_extensions) const {
 	}
 }
 
-void MovieWriter::begin(const Size2i &p_movie_size, uint32_t p_fps, const String &p_base_path) {
+Error MovieWriter::begin(const Size2i &p_movie_size, uint32_t p_fps, const String &p_base_path) {
 	project_name = GLOBAL_GET("application/config/name");
 	movie_size = p_movie_size;
 
@@ -119,11 +120,13 @@ void MovieWriter::begin(const Size2i &p_movie_size, uint32_t p_fps, const String
 
 	begun = false;
 	frames_written = 0;
+	frames_lost = 0;
+	end_failed = false;
 	cpu_time = 0.0f;
 	gpu_time = 0.0f;
 	encoding_time_usec = 0;
 
-	ERR_FAIL_COND_MSG(p_fps == 0, "MovieWriter FPS must be greater than 0.");
+	ERR_FAIL_COND_V_MSG(p_fps == 0, ERR_INVALID_PARAMETER, "MovieWriter FPS must be greater than 0.");
 	mix_rate = get_audio_mix_rate();
 	AudioDriverDummy::get_dummy_singleton()->set_mix_rate(mix_rate);
 	AudioDriverDummy::get_dummy_singleton()->set_speaker_mode(AudioDriver::SpeakerMode(get_audio_speaker_mode()));
@@ -140,8 +143,9 @@ void MovieWriter::begin(const Size2i &p_movie_size, uint32_t p_fps, const String
 	audio_mix_buffer.resize(max_audio_frames * audio_channels);
 
 	Error err = write_begin(movie_size, p_fps, p_base_path);
-	ERR_FAIL_COND_MSG(err != OK, vformat("MovieWriter failed to begin recording '%s' (error %d).", p_base_path, err));
+	ERR_FAIL_COND_V_MSG(err != OK, err, vformat("MovieWriter failed to begin recording '%s' (error %d).", p_base_path, err));
 	begun = true;
+	return OK;
 }
 
 void MovieWriter::_bind_methods() {
@@ -190,6 +194,12 @@ void MovieWriter::set_extensions_hint() {
 		ext_hint += "*." + S;
 	}
 	ProjectSettings::get_singleton()->set_custom_property_info(PropertyInfo(Variant::STRING, "editor/movie_writer/movie_file", PROPERTY_HINT_GLOBAL_SAVE_FILE, ext_hint));
+}
+
+Error MovieWriter::check_written(const Ref<FileAccess> &p_file) {
+	p_file->flush();
+	const Error err = p_file->get_error();
+	return err == ERR_FILE_EOF ? OK : err;
 }
 
 void MovieWriter::add_frame() {
@@ -267,13 +277,13 @@ void MovieWriter::add_frame() {
 	AudioDriverDummy::get_dummy_singleton()->mix_audio(current_audio_frames, audio_mix_buffer.ptr());
 
 	uint64_t encoding_start_usec = Time::get_singleton()->get_ticks_usec();
-	Error frame_err = write_frame(vp_tex, audio_mix_buffer.ptr());
+	Error frame_err = frames_lost > 0 ? FAILED : write_frame(vp_tex, audio_mix_buffer.ptr());
 	uint64_t encoding_end_usec = Time::get_singleton()->get_ticks_usec();
 	encoding_time_usec += encoding_end_usec - encoding_start_usec;
 	if (frame_err == OK) {
 		frames_written++;
-	} else {
-		ERR_PRINT(vformat("MovieWriter failed writing frame %d (error %d).", int64_t(frames_written), frame_err));
+	} else if (++frames_lost == 1) {
+		ERR_PRINT(vformat("MovieWriter failed writing frame %d (error %d). The film ends here.", int64_t(frames_written), frame_err));
 	}
 }
 
@@ -295,7 +305,8 @@ void MovieWriter::end() {
 		// and to make it clickable in terminal emulators that support this.
 		movie_path = ProjectSettings::get_singleton()->globalize_path("res://").path_join(movie_path);
 	}
-	print_line(vformat("Done recording movie at path: %s", movie_path));
+	const bool complete = frames_lost == 0 && !end_failed;
+	print_line(vformat(complete ? "Done recording movie at path: %s" : "INCOMPLETE movie at path: %s", movie_path));
 
 	const uint64_t total_frames = frames_written;
 	const int movie_time_seconds = total_frames / fps;
@@ -318,4 +329,17 @@ void MovieWriter::end() {
 	print_line(vformat("GPU render time: %.2f seconds (average: %.2f ms/frame)", gpu_time / 1000, gpu_time / denom_frames));
 	print_line(vformat("Encoding time: %.2f seconds (average: %.2f ms/frame)", encoding_time_usec / 1000000.f, encoding_time_usec / 1000.f / denom_frames));
 	print_line("--------------------------------------------------------------------------------");
+
+	if (frames_written == 0 || !complete) {
+		if (frames_written == 0) {
+			ERR_PRINT("MovieWriter recorded no frames.");
+		} else if (frames_lost > 0) {
+			ERR_PRINT(vformat("The movie is incomplete. Its last %d of %d frames (%.1f seconds) are missing.", int64_t(frames_lost), int64_t(frames_written + frames_lost), double(frames_lost) / fps));
+		} else {
+			ERR_PRINT("The movie is incomplete. Its end could not be written.");
+		}
+		if (OS::get_singleton()->get_exit_code() == EXIT_SUCCESS) {
+			OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+		}
+	}
 }

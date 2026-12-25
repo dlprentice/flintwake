@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/io/file_access.h"
 #include "core/io/image.h"
 #include "core/templates/local_vector.h"
 #include "servers/audio/audio_server.h" // IWYU pragma: keep. Bind GDVIRTUAL0RC_REQUIRED.
@@ -45,6 +46,7 @@ class MovieWriter : public Object {
 	uint32_t current_audio_frames = 0;
 	bool begun = false;
 	uint64_t frames_written = 0;
+	uint64_t frames_lost = 0; // From the first one that could not be written. A film with a gap would be worse than a short one.
 
 	// The output resolution, which can differ from the window size.
 	// Used as a base for resizing all subsequent frames if their resolution differs.
@@ -70,6 +72,9 @@ protected:
 	virtual bool supports_variable_audio_frame_block() const { return false; }
 	uint32_t get_current_frame_audio_frames() const { return current_audio_frames; }
 
+	bool end_failed = false; // For write_end(): the end of the film could not be written.
+	static Error check_written(const Ref<FileAccess> &p_file);
+
 	virtual Error write_begin(const Size2i &p_movie_size, uint32_t p_fps, const String &p_base_path);
 	virtual Error write_frame(const Ref<Image> &p_image, const int32_t *p_audio_data);
 	virtual void write_end();
@@ -93,7 +98,7 @@ public:
 	static void add_writer(MovieWriter *p_writer);
 	static MovieWriter *find_writer_for_file(const String &p_file);
 
-	void begin(const Size2i &p_movie_size, uint32_t p_fps, const String &p_base_path);
+	Error begin(const Size2i &p_movie_size, uint32_t p_fps, const String &p_base_path);
 	void add_frame();
 
 	static void set_extensions_hint();

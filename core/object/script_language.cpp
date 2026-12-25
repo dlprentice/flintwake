@@ -336,6 +336,12 @@ void ScriptServer::finish_languages() {
 		if (CoreBind::OS::get_singleton()) {
 			CoreBind::OS::get_singleton()->remove_script_loggers(E); // Unregister loggers using this script language.
 		}
+		E->stop_threads();
+	}
+	if (thread_left_in_engine) {
+		return; // The process ends now. That thread may still use any of the languages.
+	}
+	for (ScriptLanguage *E : langs_to_finish) {
 		E->finish();
 	}
 
